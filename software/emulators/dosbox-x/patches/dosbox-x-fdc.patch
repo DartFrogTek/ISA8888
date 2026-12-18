@@ -1,0 +1,58 @@
+diff --git a/src/dos/dos_programs.cpp b/src/dos/dos_programs.cpp
+index 17a5df8..33e4c73 100644
+--- a/src/dos/dos_programs.cpp
++++ b/src/dos/dos_programs.cpp
+@@ -10203,6 +10203,7 @@ static void FLAGSAVE_ProgramStart(Program** make)
+ }
+ #endif
+ 
++void ISA8888_FDC_AddVFiles(void); /* ISA8888: ISAFLOP.COM (isa8888_fdc.cpp) */
+ void Add_VFiles(bool usecp) {
+ #if !defined(OSFREE)
+ 	VFILE_Register("PATCHING", nullptr, 0, "/");
+@@ -10262,6 +10263,7 @@ void Add_VFiles(bool usecp) {
+ 	if (machine == MCH_CGA) PROGRAMS_MakeFile("CGASNOW.COM",CGASNOW_ProgramStart,"/TEXTUTIL/");
+ #endif
+ 	PROGRAMS_MakeFile("VFRCRATE.COM",VFRCRATE_ProgramStart,"/DEBUG/");
++	ISA8888_FDC_AddVFiles();
+ 
+ 	if (IS_VGA_ARCH && svgaCard != SVGA_None)
+ 		PROGRAMS_MakeFile("VESAMOED.COM",VESAMOED_ProgramStart,"/DEBUG/");
+diff --git a/src/hardware/Makefile.am b/src/hardware/Makefile.am
+index ad53b1a..d91af0d 100644
+--- a/src/hardware/Makefile.am
++++ b/src/hardware/Makefile.am
+@@ -7,7 +7,8 @@ EXTRA_DIST = opl.cpp opl.h adlib.h dbopl.h hardopl.h pci_devices.h voodoo_types.
+ 
+ noinst_LIBRARIES = libhardware.a
+ 
+-libhardware_a_SOURCES = isa8888.cpp isa8888_bridge.c isa8888_backend_win32.c isa8888_backend_sim.c adlib.cpp dma.cpp gameblaster.cpp hardware.cpp imfc.cpp iohandler.cpp joystick.cpp keyboard.cpp \
++libhardware_a_SOURCES = isa8888.cpp isa8888_bridge.c isa8888_backend_win32.c isa8888_backend_sim.c \
++			isa8888_fdc.cpp isa8888core/cards/isa8888_floppy.c isa8888core/fdc/fdc.c isa8888core/backends/sim/isa8888_fdc_sim.c adlib.cpp dma.cpp gameblaster.cpp hardware.cpp imfc.cpp iohandler.cpp joystick.cpp keyboard.cpp \
+ 			memory.cpp mixer.cpp pcspeaker.cpp pci_bus.cpp pic.cpp sblaster.cpp tandy_sound.cpp timer.cpp \
+ 			vga.cpp vga_attr.cpp vga_crtc.cpp vga_dac.cpp vga_draw.cpp vga_gfx.cpp vga_other.cpp \
+ 			vga_memory.cpp vga_misc.cpp vga_seq.cpp vga_xga.cpp vga_s3.cpp vga_s3d.cpp vga_tseng.cpp vga_paradise.cpp \
+diff --git a/vs/dosbox-x.vcxproj b/vs/dosbox-x.vcxproj
+index e957e9d..303c9ea 100644
+--- a/vs/dosbox-x.vcxproj
++++ b/vs/dosbox-x.vcxproj
+@@ -1539,6 +1539,19 @@ for /d %%i in ("$(SolutionDir)\..\contrib\translations\*") do copy "%%i\*.lng" "
+       <CompileAs>CompileAsC</CompileAs>
+       <PrecompiledHeader>NotUsing</PrecompiledHeader>
+     </ClCompile>
++    <ClCompile Include="..\src\hardware\isa8888_fdc.cpp" />
++    <ClCompile Include="..\src\hardware\isa8888core\cards\isa8888_floppy.c">
++      <CompileAs>CompileAsC</CompileAs>
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
++    <ClCompile Include="..\src\hardware\isa8888core\fdc\fdc.c">
++      <CompileAs>CompileAsC</CompileAs>
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
++    <ClCompile Include="..\src\hardware\isa8888core\backends\sim\isa8888_fdc_sim.c">
++      <CompileAs>CompileAsC</CompileAs>
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
+     <ClCompile Include="..\src\hardware\esfmu\esfm.c" />
+     <ClCompile Include="..\src\hardware\esfmu\esfm_registers.c" />
+     <ClCompile Include="..\src\hardware\floppy.cpp" />

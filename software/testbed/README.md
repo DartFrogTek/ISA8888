@@ -1,0 +1,14 @@
+# software/testbed
+
+Test programs, disk images, and card and program profiles, the same for every emulator and for real DOS. How to use it: [docs/isa8888/testbed.md](../../docs/isa8888/testbed.md).
+
+| Path | What |
+| --- | --- |
+| `catalog.psd1` | every third-party item: source, license, SHA-256 |
+| `fetch.ps1` | downloads or takes "bring your own" files, checks them, puts them in `hdd/` |
+| `hdd/` | the DOS files the runners mount; only our config files are tracked |
+| `disks/*.psd1` | disk profiles: which `hdd/` folders go where on a disk image |
+| `mkdisk.ps1` | raw FAT16 hard disk image from a disk profile, no emulator needed |
+| `cards/`, `programs/` | card and program profiles |
+| `testkit.ps1`, `sb_games.ps1` | profile loading and per-game sound setup, used by the runners |
+| `cache/`, `byo/`, `out/` | downloads, your own files, built images (not in git) |

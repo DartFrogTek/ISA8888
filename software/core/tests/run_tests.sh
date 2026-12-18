@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Build and run the core tests with the host C compiler (gcc or clang).
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+core="$here/.."
+out="${OUT:-$here/build}"
+mkdir -p "$out"
+cflags="-std=c99 -O1 -g -Wall -Wextra"
+${CC:-cc} $cflags -I"$core/cards" \
+  "$here/test_bridge.c" "$core/cards/isa8888_bridge.c" -o "$out/test_bridge"
+${CC:-cc} $cflags \
+  "$here/test_vdma8237.c" "$core/hw/vdma8237.c" -o "$out/test_vdma8237"
+${CC:-cc} $cflags \
+  "$here/test_fdc.c" "$core/fdc/fdc.c" -o "$out/test_fdc"
+${CC:-cc} $cflags \
+  "$here/test_floppy.c" "$core/cards/isa8888_floppy.c" "$core/backends/sim/isa8888_fdc_sim.c" \
+  "$core/fdc/fdc.c" -o "$out/test_floppy"
+${CC:-cc} $cflags \
+  "$here/test_ddma.c" "$core/hw/ddma.c" -o "$out/test_ddma"
+${CC:-cc} $cflags \
+  "$here/test_safety.c" "$core/hw/safety.c" -o "$out/test_safety"
+${CC:-cc} $cflags \
+  "$here/test_it8888_cfg.c" "$core/hw/it8888_cfg.c" -o "$out/test_it8888_cfg"
+${CC:-cc} $cflags \
+  "$here/test_service_hw.c" "$core/hw/service_hw.c" "$core/hw/ddma.c" "$core/hw/it8888_cfg.c" \
+  -o "$out/test_service_hw"
+"$out/test_bridge"
+"$out/test_vdma8237"
+"$out/test_fdc"
+"$out/test_floppy"
+"$out/test_ddma"
+"$out/test_safety"
+"$out/test_it8888_cfg"
+"$out/test_service_hw"

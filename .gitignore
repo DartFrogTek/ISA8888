@@ -1,0 +1,67 @@
+# Build output
+x64/
+Win32/
+# ...but not the win32 backend source (Windows matches Win32/ without case)
+!software/core/backends/win32/
+Debug/
+Release/
+obj/
+obj_direct/
+build/
+dist/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.pch
+*.ipch
+*.tlog
+*.lastbuildstate
+*.exe
+*.sys
+*.cat
+*.cer
+*.pfx
+*.dll
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.suo
+*.user
+*.sdf
+*.ncb
+*.opt
+*.VC.db
+*.VC.opendb
+
+# Logs and run output
+*.log
+trace*.txt
+last-report.txt
+report-only.txt
+software/emulators/dosbox-x/sim/runs/
+software/emulators/dosbox-x/sim/fakectl/
+
+# Tools a build script downloads (it8dos build.ps1: Open Watcom)
+/tools/watcom/
+
+# Testbed: downloads, bring-your-own files, built images
+software/testbed/cache/
+software/testbed/byo/
+software/testbed/out/
+
+# Captures
+*.wav
+*.img
+*.dmp
+
+# KiCad
+*-backups/
+*.kicad_prl
+*.lck
+fp-info-cache
+*.bak
+*-bak

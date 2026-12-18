@@ -1,0 +1,22 @@
+# Only our own config files are tracked here: fetch.ps1 fills in the programs.
+*
+!*/
+!.gitignore
+!.gitignore
+!apps/duke3d/c/DUKE3D/DUKE3D.CFG
+!apps/duke3d/c/DUKE3D/DUKE3D.SB
+!apps/duke3d/c/DUKE3D/ULTRAMID.INI
+!apps/rott/c/ROTT/CONFIG.ROT
+!apps/rott/c/ROTT/GUSMIDI.INI
+!apps/rott/c/ROTT/SOUND.GUS
+!apps/rott/c/ROTT/SOUND.ROT
+!apps/rott/c/ROTT/SOUND.SB
+!apps/rott/c/ROTT/SOUND.SPK
+!apps/st3/c/ST3.SET
+!doom/DEFAULT.CFG
+!doom/DOOMGUS.CFG
+!doom/DOOMGUSM.CFG
+!doom/DOOMOPL.CFG
+!doom/DOOMSB.CFG
+!doom/DOOMSBM.CFG
+!net/MTCP.CFG

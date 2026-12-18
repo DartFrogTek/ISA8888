@@ -1,0 +1,31 @@
+name: Card report
+description: An ISA card that works, partly works or fails on the ISA8888
+labels: [card-report]
+body:
+  - type: input
+    id: card
+    attributes: { label: Card, description: "Make, model and firmware (e.g. PicoGUS v4.1.1 in SB 2.0 mode)" }
+    validations: { required: true }
+  - type: input
+    id: board
+    attributes: { label: Board revision, description: "e.g. isa8888-rev0 build A" }
+    validations: { required: true }
+  - type: input
+    id: software
+    attributes: { label: Software version, description: "Tag or commit (it8888ctl info prints the driver version)" }
+    validations: { required: true }
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where it was run
+      options: [Windows tools (it8888ctl), DOSBox-X, Real DOS, Other]
+    validations: { required: true }
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options: [Works, Partly works, Fails, Hangs the machine]
+    validations: { required: true }
+  - type: textarea
+    id: details
+    attributes: { label: What happened, description: "Program, settings (IRQ/DMA/port), what you saw or heard. Attach logs from testbed/hdd or the runner." }

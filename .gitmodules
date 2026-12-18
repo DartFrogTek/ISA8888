@@ -1,0 +1,4 @@
+[submodule "software/emulators/dosbox-x/upstream"]
+	path = software/emulators/dosbox-x/upstream
+	url = https://github.com/joncampbell123/dosbox-x.git
+	ignore = dirty

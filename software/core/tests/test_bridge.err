@@ -1,0 +1,39 @@
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(435): Error! E1058: Cannot use typedef 'uint16_t' as a variable
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(435): Error! E1009: Expecting ';' but found 'p'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(435): Error! E1011: Symbol 'p' has not been declared
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2207): Error! E1058: Cannot use typedef 'uint64_t' as a variable
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2207): Error! E1009: Expecting ';' but found 'mis'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2207): Error! E1011: Symbol 'mis' has not been declared
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2208): Error! E1058: Cannot use typedef 'int64_t' as a variable
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2208): Error! E1009: Expecting ';' but found 'pe'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2208): Error! E1011: Symbol 'pe' has not been declared
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2210): Error! E1176: Parameter 4, pointer type mismatch
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2210): Note! I2003: source conversion type is 'int *'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2210): Note! I2004: target conversion type is 'unsigned __int64 *'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2210): Error! E1176: Parameter 5, pointer type mismatch
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2210): Note! I2003: source conversion type is 'int *'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2210): Note! I2004: target conversion type is '__int64 *'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2238): Error! E1077: Missing '}'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2236): Warning! W202: Symbol 'r1' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2236): Warning! W202: Symbol 'r0' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2235): Warning! W202: Symbol 'm1' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2235): Warning! W202: Symbol 'm0' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2235): Warning! W202: Symbol 'w1' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2235): Warning! W202: Symbol 'w0' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2238): Error! E1077: Missing '}'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2230): Warning! W202: Symbol 'runs' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2230): Warning! W202: Symbol 'irqs' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2229): Warning! W202: Symbol 'wb' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2229): Warning! W202: Symbol 'mis' has been defined, but not referenced
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Error! E1009: Expecting ')' but found '0'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Warning! W304: Return type 'int' assumed for function 'sb_refill_run'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Error! E1062: Inconsistent return type for function 'sb_refill_run'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Note! I2003: source conversion type is 'int'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Note! I2004: target conversion type is 'void'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Note! I2002: 'sb_refill_run' defined in: C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2037)
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Error! E1034: Symbol 'sb_refill_run' already defined
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Error! E1026: Invalid declarator
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Error! E1009: Expecting ',' but found '0'
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Error! E1026: Invalid declarator
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Error! E1026: Invalid declarator
+C:\Users\Neptune\Documents\GitHub\ISA8888\software\core\tests\..\tests\test_bridge.c(2239): Error! E1147: Too many errors: compilation aborted

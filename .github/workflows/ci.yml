@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  core:
+    name: core tests (gcc, clang)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - run: CC=${{ matrix.cc }} software/core/tests/run_tests.sh
+
+  dosbox-x-patch:
+    name: DOSBox-X hook patch applies to the pinned commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: fetch the pinned DOSBox-X commit
+        run: |
+          pin=05b0cfa68f9a95aacc0d462e96e3911cd597c98d
+          git init -q /tmp/dbx
+          git -C /tmp/dbx fetch -q --depth 1 https://github.com/joncampbell123/dosbox-x.git "$pin"
+          git -C /tmp/dbx checkout -q FETCH_HEAD
+      - run: git -C /tmp/dbx apply --check --ignore-whitespace "$GITHUB_WORKSPACE/software/emulators/dosbox-x/patches/dosbox-x-hooks.patch"
+
+  powershell:
+    name: PowerShell parse and disk image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: parse every script
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -Include *.ps1,*.psd1 software | ForEach-Object {
+            $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$e)
+            if ($e) { $bad++; Write-Host "::error file=$($_.FullName),line=$($e[0].Extent.StartLineNumber)::$($e[0].Message)" }
+          }
+          if ($bad) { exit 1 }
+      - name: build a disk image from the tracked configs
+        shell: pwsh
+        run: pwsh software/testbed/mkdisk.ps1 -SizeMB 32
+      - name: check the image
+        run: |
+          sudo apt-get install -y -qq dosfstools mtools > /dev/null
+          dd if=software/testbed/out/hdd.img of=/tmp/p.img bs=512 skip=63 status=none
+          fsck.fat -n /tmp/p.img
+          MTOOLS_SKIP_CHECK=1 mdir -i /tmp/p.img ::/DOOM
