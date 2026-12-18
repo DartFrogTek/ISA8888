@@ -223,6 +223,11 @@ int it8_cmd_gussetup(void);
 int it8_cmd_gusup(int argc, char **argv);
 int it8_cmd_clock(void);
 
+/* the high alias block (dos_pci.c): card port P is at P + it8_alias, the
+   IT8888's DDMA registers at it8_alias + 380h.  8000h unless -a / IT8ALIAS
+   gives another 4 KB block (a PC whose root bus owns no 8000-8FFF). */
+extern u16 it8_alias;
+
 /* helpers */
 void it8_zero_context(IT8_CONTEXT *ctx);
 void it8_print_ddma_status(const IT8_DDMA_STATUS *s);

@@ -101,6 +101,8 @@ void it8_refresh_ddma_bases(IT8_CONTEXT *ctx) {
   }
 }
 
+u16 it8_alias = 0x8000u;
+
 IT8_STATUS it8_apply_default_init(IT8_CONTEXT *ctx) {
   isa8888_cfg_write w[ISA8888_CFG_DEFAULT_COUNT];
   int i, n;
@@ -111,8 +113,9 @@ IT8_STATUS it8_apply_default_init(IT8_CONTEXT *ctx) {
   if (e != IT8_OK)
     return e;
 
-  /* The same values as the Windows driver (core: isa8888_cfg_default_init). */
-  n = isa8888_cfg_default_init(w);
+  /* The same values as the Windows driver (core: isa8888_cfg_default_init),
+     DDMA windows in the alias block. */
+  n = isa8888_cfg_default_init_at(w, it8_alias);
   for (i = 0; i < n; ++i)
     it8_pci_write(ctx->pci.bus, ctx->pci.dev, ctx->pci.fn, w[i].offset,
                   w[i].width, w[i].value);

@@ -23,6 +23,7 @@ static void usage(void) {
   puts("  it8dos gusup [bytes] [dram_addr]     ; one GUS DDMA upload + read-back (8192 at 100h)");
   puts("  it8dos clock                         ; check the microsecond clock");
   puts("  it8dos -sim[:mode] <command>         ; run on a simulated machine, no real port");
+  puts("  it8dos -a <aliashex> <command>       ; alias block other than 8000 (also: set IT8ALIAS=A000)");
   puts("                                         modes: ok notc nocard gone slow");
   puts("  it8dos <command> + <command> ...     ; several commands in one run, stop at a failure");
   puts("notes:");
@@ -77,6 +78,23 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  {
+    const char *env = getenv("IT8ALIAS");
+    if (env && *env) it8_alias = (u16)strtoul(env, NULL, 16);
+  }
+  if (argc >= 3 && !strcmp(argv[1], "-a")) {
+    it8_alias = (u16)strtoul(argv[2], NULL, 16);
+    argv += 2;
+    argc -= 2;
+  }
+  if ((it8_alias & 0x0FFFu) != 0 || it8_alias < 0x1000u) {
+    printf("alias %04X: must be a 4 KB block from 1000 to F000\n", it8_alias);
+    return 1;
+  }
+  if (argc < 2) {
+    usage();
+    return 1;
+  }
   if (!strncmp(argv[1], "-sim", 4)) {
     if (!it8_sim_start(argv[1]))
       return 1;

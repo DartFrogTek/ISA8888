@@ -25,11 +25,14 @@
 #include <string.h>
 
 /* ---- the windows Windows uses for the GUS (start_isa8888.ps1, dev_gus_doom.ps1) ---- */
-#define GUS_BASE        0x8240u   /* 240h at 8240h */
-#define GUS_IOWIN_BASE  0x8000ul  /* both bridges forward 8000h-8FFFh */
-#define GUS_IOWIN_LIMIT 0x8FFFul
-#define GUS_CFG5C       0xE3008340ul /* GF1 340h-347h at 8340h */
-#define GUS_CFG60       0xE4008240ul /* 240h-24Fh at 8240h */
+/* All in the alias block (it8_alias, 8000h by default): */
+#define GUS_BASE        ((u16)(it8_alias + 0x240u))   /* 240h at 8240h */
+#define GUS_IOWIN_BASE  ((u32)it8_alias)              /* both bridges forward 8000h-8FFFh */
+#define GUS_IOWIN_LIMIT ((u32)it8_alias + 0xFFFul)
+#define GUS_CFG5C       (0xE3000000ul | (u32)(u16)(it8_alias + 0x340u)) /* GF1 340h-347h at 8340h */
+#define GUS_CFG60       (0xE4000000ul | (u32)(u16)(it8_alias + 0x240u)) /* 240h-24Fh at 8240h */
+/* cfg40 after the default init: channels 0/1 at alias + 380h/390h (83918381) */
+#define IT8_CFG40_INIT  (((u32)(u16)(it8_alias | 0x391u) << 16) | (u32)(u16)(it8_alias | 0x381u))
 #define GUS_DMA_CH      1u
 #define DDMA_RATE       120000ul  /* bytes/s: the first TC poll at this rate (bridge default) */
 #define TC_TIMEOUT_MS   3000ul
@@ -120,7 +123,7 @@ static int bridge_ok(const IT8_PCI_DEV *d, int print, const char *name) {
   if (print)
     printf("%-6s %02X:%02X.%u %04X:%04X cmd=%04X I/O window %05lX-%05lX%s\n", name,
            d->bus, d->dev, d->fn, d->vendor, d->device, cmd, base, limit,
-           ok ? "" : "   <- needs 8000-8FFF, I/O and bus master on");
+           ok ? "" : "   <- needs the alias block (it8dos -a), I/O and bus master on");
   return ok;
 }
 
@@ -140,9 +143,9 @@ static int path_ok(const dos_path *p, int print) {
   if (print)
     printf("IT8888 %02X:%02X.%u rev %02X cmd=%04X cfg40=%08lX cfg5C=%08lX cfg60=%08lX\n",
            p->it8888.bus, p->it8888.dev, p->it8888.fn, p->it8888.revision, cmd, c40, c5c, c60);
-  if ((cmd & 0x0007u) != 0x0007u || c40 != 0x83918381ul) {
+  if ((cmd & 0x0007u) != 0x0007u || c40 != IT8_CFG40_INIT) {
     if (print)
-      puts("  IT8888 default init not done (cfg40 should be 83918381, cmd bits 7)");
+      printf("  IT8888 default init not done (cfg40 should be %08lX, cmd bits 7)\n", IT8_CFG40_INIT);
     ok = 0;
   }
   if (c5c != GUS_CFG5C || c60 != GUS_CFG60) {
@@ -182,7 +185,7 @@ int it8_cmd_gussetup(void) {
      Windows (2026-12-11).  The bridge window already in place means this
      boot was set up. */
   bridge_window(&p.it8893, &base, &limit);
-  if (rd(&p.it8888, 0x40, 4) == 0x83918381ul && base <= GUS_IOWIN_BASE &&
+  if (rd(&p.it8888, 0x40, 4) == IT8_CFG40_INIT && base <= GUS_IOWIN_BASE &&
       limit >= GUS_IOWIN_LIMIT) {
     path_ok(&p, 1);
     puts("This boot is set up already: nothing written.  (Never set up twice in one boot.)");

@@ -99,12 +99,16 @@ static sdev *lookup(void) {
 
 static sdev *it88(void) { return &devs[3]; }
 
+/* the simulated card answers in any alias block: ports are taken as
+   8000h + their low 12 bits, windows by their low 12 bits */
+static u16 unalias(u16 p) { return p >= 0x1000u ? (u16)((p & 0x0FFFu) | 0x8000u) : p; }
+
 static int gus_on(void) {
-  return mode != SIM_NOCARD && it88()->c[0x5C / 4] == 0xE3008340ul &&
-         it88()->c[0x60 / 4] == 0xE4008240ul;
+  return mode != SIM_NOCARD && (it88()->c[0x5C / 4] & 0xFFFF0FFFul) == 0xE3000340ul &&
+         (it88()->c[0x60 / 4] & 0xFFFF0FFFul) == 0xE4000240ul;
 }
 
-static int window_on(void) { return (it88()->c[0x40 / 4] >> 16) == 0x8391u; }
+static int window_on(void) { return ((it88()->c[0x40 / 4] >> 16) & 0x0FFFu) == 0x391u; }
 
 static u32 cfg_read(void) {
   sdev *d = lookup();
@@ -204,6 +208,7 @@ static u8 gf1_read(u16 p) {
 }
 
 u8 sim_in8(u16 p) {
+  p = unalias(p);
   if (p >= 0xCFCu && p <= 0xCFFu)
     return (u8)(cfg_read() >> ((p & 3u) * 8u));
   if (p >= 0x8340u && p <= 0x8347u && gus_on())
@@ -226,6 +231,7 @@ u32 sim_in32(u16 p) {
 }
 
 void sim_out8(u16 p, u8 v) {
+  p = unalias(p);
   if (p >= 0xCFCu && p <= 0xCFFu) {
     cfg_write((u8)(p & 3u), 1, v);
     return;
