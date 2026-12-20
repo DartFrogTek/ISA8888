@@ -65,4 +65,3 @@ software/testbed/out/
 fp-info-cache
 *.bak
 *-bak
-/hardware/ISA8888_PCIe

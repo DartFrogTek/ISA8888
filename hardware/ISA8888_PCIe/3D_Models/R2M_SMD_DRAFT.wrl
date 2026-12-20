@@ -1,0 +1,9 @@
+#VRML V2.0 utf8
+# Approximate mechanical visualization; verify actual part drawings. Units 2.54 mm.
+Transform { translation 0.000000 0.000000 1.279528 children [ Shape { appearance Appearance { material Material { diffuseColor 0.08 0.085 0.09 } } geometry Box { size 5.196850 3.582677 2.559055 } } ] }
+Transform { translation -2.440945 1.181102 0.078740 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 1.496063 0.551181 0.137795 } } ] }
+Transform { translation -2.440945 0.393701 0.078740 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 1.496063 0.551181 0.137795 } } ] }
+Transform { translation -2.440945 -1.181102 0.078740 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 1.496063 0.551181 0.137795 } } ] }
+Transform { translation 2.440945 -1.181102 0.078740 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 1.496063 0.551181 0.137795 } } ] }
+Transform { translation 2.440945 -0.393701 0.078740 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 1.496063 0.551181 0.137795 } } ] }
+Transform { translation 2.440945 0.393701 0.078740 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 1.496063 0.551181 0.137795 } } ] }

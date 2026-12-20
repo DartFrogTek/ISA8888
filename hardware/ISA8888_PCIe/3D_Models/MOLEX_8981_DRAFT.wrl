@@ -1,0 +1,11 @@
+#VRML V2.0 utf8
+# Approximate mechanical visualization; verify actual part drawings. Units 2.54 mm.
+Transform { translation 0.000000 -1.181102 1.574803 children [ Shape { appearance Appearance { material Material { diffuseColor 0.85 0.83 0.75 } } geometry Box { size 9.448819 4.724409 3.149606 } } ] }
+Transform { translation -3.000000 0.000000 0.000000 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.393701 0.393701 1.377953 } } ] }
+Transform { translation -3.000000 -3.149606 1.614173 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.551181 1.574803 0.551181 } } ] }
+Transform { translation -1.000000 0.000000 0.000000 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.393701 0.393701 1.377953 } } ] }
+Transform { translation -1.000000 -3.149606 1.614173 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.551181 1.574803 0.551181 } } ] }
+Transform { translation 1.000000 0.000000 0.000000 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.393701 0.393701 1.377953 } } ] }
+Transform { translation 1.000000 -3.149606 1.614173 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.551181 1.574803 0.551181 } } ] }
+Transform { translation 3.000000 0.000000 0.000000 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.393701 0.393701 1.377953 } } ] }
+Transform { translation 3.000000 -3.149606 1.614173 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.551181 1.574803 0.551181 } } ] }

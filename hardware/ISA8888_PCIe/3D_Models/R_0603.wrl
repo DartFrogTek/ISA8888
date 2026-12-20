@@ -1,0 +1,6 @@
+#VRML V2.0 utf8
+# Approximate visualization geometry. Units 2.54 mm.
+Transform { translation 0.000000 0.000000 0.088583 children [ Shape { appearance Appearance { material Material { diffuseColor 0.74 0.72 0.66 } } geometry Box { size 0.409449 0.314961 0.177165 } } ] }
+Transform { translation 0.000000 0.000000 0.166535 children [ Shape { appearance Appearance { material Material { diffuseColor 0.08 0.085 0.09 } } geometry Box { size 0.409449 0.296063 0.031496 } } ] }
+Transform { translation -0.259843 0.000000 0.088583 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.110236 0.314961 0.177165 } } ] }
+Transform { translation 0.259843 0.000000 0.088583 children [ Shape { appearance Appearance { material Material { diffuseColor 0.69 0.71 0.72 } } geometry Box { size 0.110236 0.314961 0.177165 } } ] }

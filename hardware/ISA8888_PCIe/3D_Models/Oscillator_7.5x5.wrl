@@ -1,0 +1,9 @@
+#VRML V2.0 utf8
+# Units: 2.54 mm per VRML unit. Approximate visualization only.
+Transform { translation 0.000000 0.000000 0.216535 children [ Shape { appearance Appearance { material Material { diffuseColor 0.60 0.61 0.62 } } geometry Box { size 2.952756 1.968504 0.413386 } } ] }
+Transform { translation 0.000000 0.000000 0.425197 children [ Shape { appearance Appearance { material Material { diffuseColor 0.73 0.75 0.76 } } geometry Box { size 2.814961 1.830709 0.074803 } } ] }
+Transform { translation -1.003937 -0.748031 0.029528 children [ Shape { appearance Appearance { material Material { diffuseColor 0.78 0.59 0.24 } } geometry Box { size 0.629921 0.551181 0.059055 } } ] }
+Transform { translation -1.003937 0.748031 0.029528 children [ Shape { appearance Appearance { material Material { diffuseColor 0.78 0.59 0.24 } } geometry Box { size 0.629921 0.551181 0.059055 } } ] }
+Transform { translation 1.003937 -0.748031 0.029528 children [ Shape { appearance Appearance { material Material { diffuseColor 0.78 0.59 0.24 } } geometry Box { size 0.629921 0.551181 0.059055 } } ] }
+Transform { translation 1.003937 0.748031 0.029528 children [ Shape { appearance Appearance { material Material { diffuseColor 0.78 0.59 0.24 } } geometry Box { size 0.629921 0.551181 0.059055 } } ] }
+Transform { translation -1.102362 -0.669291 0.468504 children [ Shape { appearance Appearance { material Material { diffuseColor 0.07 0.075 0.08 } } geometry Box { size 0.177165 0.177165 0.011811 } } ] }
