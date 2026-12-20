@@ -7,8 +7,8 @@ The ISA8888 are PCIe and PCI cards built around the ITE IT8888 PCI-to-ISA bridge
 The PCI Behind a PCIe-to-PCI bridge it gives a current Windows 10 machine a working 8/16-bit ISA slot.
 Sound cards (Sound Blaster, Gravis UltraSound, via PicoGUS), floppy controllers and NE2000 network cards have been run on it, including bus-master DMA, from Windows tools and from DOS games running in DOSBox-X.
 
-![ISA8888 PCI](ISA8888_PCI_FrontBack.png)]
-![ISA8888 PCIe](ISA8888_PCIe_FrontBack.png)]
+![ISA8888 PCI](ISA8888_PCI_FrontBack.png)
+![ISA8888 PCIe](ISA8888_PCIe_FrontBack.png)
 
 ---
 
