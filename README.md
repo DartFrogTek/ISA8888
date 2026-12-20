@@ -1,8 +1,14 @@
 # ISA8888
+👷‍♂️🚧🏗️👷‍♂️WIP👷‍♂️🏗️🚧👷‍♂️
 
 A real ISA bus, with ISA DMA, on a modern PC.
 
 The ISA8888 is a PCI card built around the ITE IT8888 PCI-to-ISA bridge. Behind a PCIe-to-PCI bridge it gives a current Windows 10 machine a working 8/16-bit ISA slot. Sound cards (Sound Blaster, Gravis UltraSound, via PicoGUS), floppy controllers and NE2000 network cards have been run on it, including bus-master DMA, from Windows tools and from DOS games running in DOSBox-X.
+
+![ISA8888 PCI](ISA8888_PCI_FrontBack.png)]
+
+---
+
 
 [![PCIe to PCI to ISA: PicoGUS playing PCM audio on Windows 10](docs/images/thumbnail.png)](https://youtu.be/vemvmwXZD8I?t=32)
 
