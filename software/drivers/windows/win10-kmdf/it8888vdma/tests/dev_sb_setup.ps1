@@ -194,14 +194,14 @@ if (Select-String -Path $ctl -SimpleMatch -Quiet "bridge-open") {
 if ($Cfg58Layout) {
     Say "WARNING -Cfg58Layout (diagnostic): this layout made the first config read after one SB port read take 45 ms (2026-12-12 08:34) and the stage 3 preflight froze the PC twice. Use it only for an agreed diagnostic, with port-cfg-probe as the only card access."
     Say "SB window: cfg58 = E4008220 (SB 220h-22Fh at 8220h). cfg5C and cfg60 are left as the chip has them (E3000330, E2000388)."
-    Ctl $ctl @("cfgwrite", "0x58", "4", "0xe4008220") | Out-Null
+    Ctl $ctl @("window", "0x58", "0x8220", "16") | Out-Null
 } else {
     Say "Windows (GUS-like, proven 2026-12-12 E3): cfg5C = E3008340 (as GUS), cfg60 = E4008220 (SB 220h-22Fh at 8220h). cfg58 is not written."
-    Ctl $ctl @("cfgwrite", "0x5C", "4", "0xe3008340") | Out-Null
-    Ctl $ctl @("cfgwrite", "0x60", "4", "0xe4008220") | Out-Null
+    Ctl $ctl @("window", "0x5C", "0x8340", "8") | Out-Null
+    Ctl $ctl @("window", "0x60", "0x8220", "16") | Out-Null
     if ($Opl) {
         Say "OPL window (-Opl, UNPROVEN): cfg64 = E2008788 (OPL 388h-38Bh at 8788h, 4 ports, fast, no alias)."
-        Ctl $ctl @("cfgwrite", "0x64", "4", "0xe2008788") | Out-Null
+        Ctl $ctl @("window", "0x64", "0x8788", "4") | Out-Null
     }
 }
 if (-not $DryRun) { "$boot sb" | Set-Content $mark }

@@ -200,8 +200,8 @@ if ($doSetup) {
         Ctl $ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
     }
     Say "Windows: cfg5C = E3008340 (unchanged from the GUS/SB layout), cfg60 = E30087F0 (FDC 3F0h-3F7h at 87F0h). cfg58 is not written."
-    Ctl $ctl @("cfgwrite", "0x5C", "4", "0xe3008340") | Out-Null
-    Ctl $ctl @("cfgwrite", "0x60", "4", "0xe30087f0") | Out-Null
+    Ctl $ctl @("window", "0x5C", "0x8340", "8") | Out-Null
+    Ctl $ctl @("window", "0x60", "0x87F0", "8") | Out-Null
     Ctl $ctl @("cfgread", "0x60", "4") | Out-Null
     if (-not $DryRun) { "$boot fdc" | Set-Content $mark }
     Say "marker: $boot fdc"

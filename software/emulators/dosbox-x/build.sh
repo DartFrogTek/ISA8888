@@ -14,7 +14,15 @@ drv="$repo/software/drivers/windows/win10-kmdf/it8888vdma/driver"
 pin=05b0cfa68f9a95aacc0d462e96e3911cd597c98d
 sub=software/emulators/dosbox-x/upstream
 if git -C "$repo" config -f .gitmodules --get "submodule.$sub.path" >/dev/null 2>&1; then
-  git -C "$repo" submodule update --init "$sub"
+  if [ -z "$(git -C "$repo" ls-files --stage -- "$sub")" ] && [ -f "$dbx/src/dosbox.cpp" ]; then
+    # tree present, no index entry (after a reset): use the tree as it is
+    head=$(git -C "$dbx" rev-parse HEAD 2>/dev/null || true)
+    echo "upstream is not in git's index; using the tree as it is (HEAD $head)"
+    [ "$head" = "$pin" ] || echo "WARNING: upstream HEAD is not the pin $pin"
+    echo "to record it: git update-index --add --cacheinfo 160000,$pin,$sub"
+  else
+    git -C "$repo" submodule update --init "$sub"
+  fi
 else
   echo "adding the DOSBox-X submodule (first run)"
   git -C "$repo" submodule add https://github.com/joncampbell123/dosbox-x.git "$sub"
@@ -36,17 +44,25 @@ else
   git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-fdc.patch"
   echo "fdc build entries applied"
 fi
+# core it8888_cfg.c as a compile unit (2026-12-20): the glue's window checks
+if grep -q it8888_cfg.c "$dbx/vs/dosbox-x.vcxproj"; then
+  echo "core build entries already applied"
+else
+  git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-core.patch"
+  echo "core build entries applied"
+fi
 
 cp "$here/glue/isa8888.cpp" "$here/glue/isa8888_fdc.cpp" "$hw/"
-cp "$core/cards/isa8888_bridge.c" "$core/cards/isa8888_bridge.h" "$hw/"
+cp "$core/cards/isa8888_bridge.c" "$core/cards/isa8888_bridge.h" "$core/cards/isa8888_gf1.h" "$hw/"
 cp "$core/backends/win32/isa8888_backend_win32.c" "$core/backends/win32/isa8888_backend_win32.h" "$hw/"
 cp "$core/backends/sim/isa8888_backend_sim.c" "$core/backends/sim/isa8888_backend_sim.h" "$hw/"
 cp "$drv/public.h" "$hw/it8888_public.h"
 # the floppy core keeps its folder layout (its includes are relative)
 ic="$hw/isa8888core"
-mkdir -p "$ic/cards" "$ic/fdc" "$ic/include/isa8888" "$ic/backends/sim"
+mkdir -p "$ic/cards" "$ic/fdc" "$ic/hw" "$ic/include/isa8888" "$ic/backends/sim"
 cp "$core/cards/isa8888_floppy.c" "$core/cards/isa8888_floppy.h" "$core/cards/isa8888_bridge.h" "$ic/cards/"
 cp "$core/fdc/fdc.c" "$ic/fdc/"
-cp "$core/include/isa8888/fdc.h" "$core/include/isa8888/types.h" "$ic/include/isa8888/"
+cp "$core/include/isa8888/fdc.h" "$core/include/isa8888/types.h" "$core/include/isa8888/it8888_cfg.h" "$ic/include/isa8888/"
+cp "$core/hw/it8888_cfg.c" "$ic/hw/"
 cp "$core/backends/sim/isa8888_fdc_sim.c" "$core/backends/sim/isa8888_fdc_sim.h" "$ic/backends/sim/"
 echo "copied bridge files into $hw"

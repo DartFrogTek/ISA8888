@@ -89,6 +89,13 @@ uint8_t isa8888_cfg_ddma_reg(uint8_t channel);
 uint32_t isa8888_cfg_pos_decode(uint16_t base, uint8_t size_log2, uint8_t speed,
                                 int alias);
 
+/* 1 when value (a 58h-6Ch register as read) is that window, enabled, with a
+   positive decode speed (slow, medium or fast: behind an ASM1083 the drivers
+   write fast windows as slow) and no alias bit.  Speed 0 (subtractive) is
+   not a positive window. */
+#define ISA8888_POS_IO_SPEED_MASK 0x60000000ul
+int isa8888_cfg_pos_matches(uint32_t value, uint16_t base, uint8_t size_log2);
+
 /* PCI-PCI bridge I/O window (type 1 header). */
 #define ISA8888_BRIDGE_IO_BASE        0x1Cu /* 8 bits: A15:12 in bits 7:4 */
 #define ISA8888_BRIDGE_IO_LIMIT       0x1Du

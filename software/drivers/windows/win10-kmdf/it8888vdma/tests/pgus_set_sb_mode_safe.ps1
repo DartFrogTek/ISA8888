@@ -152,7 +152,7 @@ if ($opened) {
         Ctl $Ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
     }
     Log "step 2: map the PicoGUS control port 1D0h at 81D0h (cfg60; nothing else uses cfg60 this boot)"
-    Ctl $Ctl @("cfgwrite", "0x60", "4", "0xe20081d0") | Out-Null
+    Ctl $Ctl @("window", "0x60", "0x81D0", "4") | Out-Null
 }
 
 # --- 2. read-only check -----------------------------------------------------

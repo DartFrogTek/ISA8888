@@ -22,6 +22,10 @@ ${CC:-cc} $cflags \
 ${CC:-cc} $cflags \
   "$here/test_it8888_cfg.c" "$core/hw/it8888_cfg.c" -o "$out/test_it8888_cfg"
 ${CC:-cc} $cflags \
+  "$here/test_pci_path.c" "$core/hw/pci_path.c" -o "$out/test_pci_path"
+${CC:-cc} $cflags \
+  "$here/test_gf1.c" "$core/cards/isa8888_gf1.c" -o "$out/test_gf1"
+${CC:-cc} $cflags \
   "$here/test_service_hw.c" "$core/hw/service_hw.c" "$core/hw/ddma.c" "$core/hw/it8888_cfg.c" \
   -o "$out/test_service_hw"
 "$out/test_bridge"
@@ -31,4 +35,6 @@ ${CC:-cc} $cflags \
 "$out/test_ddma"
 "$out/test_safety"
 "$out/test_it8888_cfg"
+"$out/test_pci_path"
+"$out/test_gf1"
 "$out/test_service_hw"

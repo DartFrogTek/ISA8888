@@ -15,6 +15,8 @@ $tests = @(
     @{ Name = "test_ddma";     Src = @("tests/test_ddma.c", "hw/ddma.c");               Inc = @() },
     @{ Name = "test_safety";   Src = @("tests/test_safety.c", "hw/safety.c");           Inc = @() },
     @{ Name = "test_it8888_cfg"; Src = @("tests/test_it8888_cfg.c", "hw/it8888_cfg.c");  Inc = @() },
+    @{ Name = "test_pci_path"; Src = @("tests/test_pci_path.c", "hw/pci_path.c");      Inc = @() },
+    @{ Name = "test_gf1";      Src = @("tests/test_gf1.c", "cards/isa8888_gf1.c");      Inc = @("cards") },
     @{ Name = "test_service_hw"; Src = @("tests/test_service_hw.c", "hw/service_hw.c", "hw/ddma.c", "hw/it8888_cfg.c"); Inc = @() }
 )
 

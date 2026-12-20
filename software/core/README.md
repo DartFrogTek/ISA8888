@@ -5,7 +5,8 @@ Portable C99, MIT licensed. Everything about the IT8888, the ISA bus and the car
 ```
 core/
   include/isa8888/  headers for hw/ and fdc/ code (types.h, vdma8237.h, fdc.h,
-               ddma.h, safety.h, it8888_cfg.h, platform.h, service_hw.h)
+               ddma.h, safety.h, it8888_cfg.h, pci_path.h, platform.h,
+               service_hw.h)
   hw/          hardware logic shared by the drivers; only service_hw does I/O,
                through the platform contract
     vdma8237.c   the 8237 shadow (Windows driver, DOS tool)
@@ -13,15 +14,25 @@ core/
                  config word, read and unmask rules (all three drivers)
     safety.c     rule 6 and slow-access decisions, no clock (Windows driver)
     it8888_cfg.c config values: command bits, default init, DDMA window
-                 bases, positive decode words, bridge I/O window (all three)
+                 bases, positive decode words and their match, bridge I/O
+                 window (all three, DOSBox-X glue)
+    pci_path.c   the bridges above the IT8888: the walk, the bridge right
+                 above it, names, subtractive decode, window decode, what a
+                 bridge needs for the alias block, alias choice, ASM1083 slow
+                 decode (it8888vdma, it8888ctl bridge-*, it8dos path/gussetup)
     service_hw.c the service contract (isa8888_backend) straight on the
                  hardware through the platform contract: the bus cycles of
                  the Windows backend plus it8888vdma, with no driver (it8dos
                  gusup; later Linux)
   fdc/         floppy controller logic with no I/O: geometry, C/H/S, command
-               bytes, result checks (dftfdc driver, it8888ctl fdc-read/fdc-image)
+               bytes, result checks (dftfdc driver, it8888ctl, core floppy)
   cards/       card-level logic: Sound Blaster, GUS and NE2000 stream mapping,
-               IRQ synthesis, the DDMA rules on the guest side (isa8888_bridge)
+               IRQ synthesis, the DDMA rules on the guest side (isa8888_bridge);
+               a real floppy drive read, written and formatted through the
+               service (isa8888_floppy: it8888ctl fdc-*, DOSBox-X card = fdc);
+               the GF1 and PicoGUS registers, DRAM peek/poke and the GUS DDMA
+               upload sequence (isa8888_gf1: it8888ctl gus-*/pgus-*, it8dos
+               gusup; the bridge takes its register layout from it)
   backends/    implementations of the service contract (isa8888_backend in
                cards/isa8888_bridge.h)
     win32/     user mode on Windows: IOCTLs to it8888vdma.sys
@@ -55,3 +66,6 @@ The Windows drivers still carry their own copies of the IT8888 code. They move h
 3. `hw/ddma.c` and `hw/safety.c`: DDMA arm/finish and the hang rules. Done, on hardware 2026-12-15: the rebuilt it8888vdma ran GUS Doom with 1,116 DDMA uploads, 0 fallbacks to PIO, 0 slow accesses. it8888vdma, dftfdc and it8dos build their DDMA writes from core, and it8888vdma takes its rule 6 and slow-access decisions from it. it8888vdma was checked against its old code over 1.5 million random steps (arm, start, finish, poll, raw window access, port I/O, rule 6 checks, safety settings, with slow accesses and config read failures) in five settings of its safety switches: every port access, config cycle, trace entry and result identical. dftfdc: identical over 300,000 random arms. it8dos: identical except the command byte, now 00h as in Windows (was 04h/08h).
 4. `hw/it8888_cfg.c`: default init and I/O windows. Done, on hardware 2026-12-15: the rebuilt it8888vdma ran its init and GUS Doom with 1,299 DDMA uploads, 0 fallbacks to PIO, 0 slow accesses. it8888vdma, dftfdc and it8dos take their config values from core. Each was checked against its old code over 300,000 random calls (command bits, default init, DDMA bases, bridge window, FDC decode) with failing and all-ones config reads: every config cycle and result identical, except that it8dos now refuses to write the command register back when it reads all ones, as Windows does.
 5. `hw/service_hw.c`: the service contract directly on `hw/`, so DOS and later Linux need no IPC. Code done (2026-12-15); its first user, it8dos `gusup` (a GUS DDMA upload from real DOS), is waiting on a run on the card: a program that fills in `isa8888_platform` (port I/O, config space, clock, DMA buffer) gets an `isa8888_backend` that makes, call for call, the bus cycles of `backends/win32` plus it8888vdma with its default switches: rule 6 guard read and gate, settle reads, mask 04h at finish, the 20 config retries, the 54h clear, the channel allow mask and port allowlist. Checked against that code itself (the win32 backend over the driver's DDMA, port and config code, with a mock bus) over 60 million random calls in 1,200 runs, with slow and failing accesses and a device that stops answering: every bus cycle and result identical. Of six planted changes, five were caught; the sixth changes nothing a bus can see. Two differences, on purpose: the watchdog runs when the owner calls `isa8888_svc_poll()` (no thread), and after `stop_all` every call is refused, also without a guard port. Default init at open is optional and matches `It8888ApplyDefaultInit` (300,000 random runs). The Windows driver is unchanged. The host tests also pass built as 16-bit DOS code.
+6. `cards/isa8888_floppy.c` writes too (2026-12-20): format, write, read back, write protect. it8888ctl's four floppy commands are now thin wrappers on it (no FDC code of their own left). Dry runs on the simulated FDC: a whole disk read byte for byte, written and verified, write protect refused, a slow access stops everything. Waiting on a run on the card.
+7. `hw/pci_path.c` (2026-12-20): the bridge walk and the ASM1083 rules, from it8888ctl, it8888vdma and it8dos. Checked against the three old copies over 200,000 random topologies (the walk, the bridge right above the IT8888, the ASM1083 test) and random window writes (slow decode): identical. it8dos gussetup now also turns off ISA Enable, skips the window on a subtractive bridge and writes the GUS windows as slow decode behind an ASM1083, as Windows does (new `-sim:asm` mode; tried in DOSBox-X). Waiting on a run on the card.
+8. `cards/isa8888_gf1.c` (2026-12-20): GF1 register access, DRAM peek/poke, voice stop, PicoGUS control port, and the GUS DDMA upload (arm, kick, wait off the bus, poll 41h for TC, finish). it8888ctl's 34 GUS and PicoGUS helpers and it8dos gusup use it. Checked: every it8888ctl GUS command makes the same port accesses as before on the simulated card, and the upload matches gusup's old code over 300,000 random runs (TC, no TC, slow reads, failed writes, a watchdog finishing first). One change on purpose: `gus-dram-dump`, `ddma-step-test` and the landing tests put DRAM address bits 23-16 in 44h's high byte, the layout confirmed on the PicoGUS; their old helper put them in the low byte, which only matters at 64 KB and above. Waiting on a run with the PicoGUS.

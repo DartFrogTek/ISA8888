@@ -128,8 +128,8 @@ Run @("clear-errors") | Out-Null
 Run @("init") | Out-Null
 Run @("bridge-iowin", $Root[0], $Root[1], $Root[2], "0x8000", "0x8fff") | Out-Null
 Run @("bridge-iowin", $It8893[0], $It8893[1], $It8893[2], "0x8000", "0x8fff") | Out-Null
-Run @("cfgwrite", "0x5C", "4", "0xe3008340") | Out-Null
-Run @("cfgwrite", "0x60", "4", "0xe2008240") | Out-Null
+Run @("window", "0x5C", "0x8340", "8") | Out-Null
+Run @("window", "0x60", "0x8240", "4") | Out-Null
 $cfgCh = CfgRead (0x40 + 4 * [int][math]::Floor($Channel / 2)) 4
 $field = if ($Channel % 2) { $cfgCh -shr 16 } else { $cfgCh -band 0xFFFF }
 Write-Host ("ch{0} cfg field = 0x{1:X4}  base=0x{2:X4} enable={3} extaddr={4} width={5}" -f $Channel, $field, ($field -band 0xFFF0), `

@@ -364,9 +364,22 @@ static int w_cfg_gate(win32_ctx *c) {
    throw-away config read, 8237 command register = 00h (the installed driver
    writes 04h, controller disable, for ISA->RAM; fdc-read cmdfix=1), then
    DDMA_START.  Channel 2 only. */
+/* The floppy arm, both directions (it8888ctl fdc_dma_xfer / fdc_dma_out):
+   gate read, DDMA_ARM masked, gate read, command register 00h (the driver
+   writes 04h for ISA->RAM and 08h for RAM->ISA), DDMA_START.  read_armed
+   makes the finish start with a gate read (sbst_finish). */
+static int arm_fdc(win32_ctx *c, unsigned ch, int to_isa, uint32_t off, uint32_t count,
+                   uint64_t deadline_us);
 static int w_ddma_arm_read(void *ctx, unsigned ch, uint32_t off, uint32_t count,
                            uint64_t deadline_us) {
-  win32_ctx *c = (win32_ctx *)ctx;
+  return arm_fdc((win32_ctx *)ctx, ch, 0, off, count, deadline_us);
+}
+static int w_ddma_arm_write(void *ctx, unsigned ch, uint32_t off, uint32_t count,
+                            uint64_t deadline_us) {
+  return arm_fdc((win32_ctx *)ctx, ch, 1, off, count, deadline_us);
+}
+static int arm_fdc(win32_ctx *c, unsigned ch, int to_isa, uint32_t off, uint32_t count,
+                   uint64_t deadline_us) {
   IT8888_DDMA_REQUEST q;
   IT8888_DDMA_STATUS st;
   IT8888_PORT_ACCESS pa;
@@ -376,7 +389,7 @@ static int w_ddma_arm_read(void *ctx, unsigned ch, uint32_t off, uint32_t count,
     return -1;
   memset(&q, 0, sizeof(q));
   q.Channel = (uint8_t)ch;
-  q.Direction = IT8888_DIR_ISA_TO_RAM;
+  q.Direction = to_isa ? IT8888_DIR_RAM_TO_ISA : IT8888_DIR_ISA_TO_RAM;
   q.BufferOffset = off;
   q.Count = count;
   q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
@@ -752,6 +765,7 @@ static int open_impl(isa8888_backend *be, char *err, size_t errlen, int no_confi
       be->dma_read = w_dma_read;           /* floppy (isa8888_floppy): ISA->RAM on channel 2 */
       be->dma_isa_offset = w_dma_isa_offset;
       be->ddma_arm_read = w_ddma_arm_read;
+      be->ddma_arm_write = w_ddma_arm_write;
     }
   }
   be->ddma_finish = w_ddma_finish;

@@ -542,8 +542,8 @@ if ($doSetup) {
         Ctl $ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
     }
     Say ("Windows: cfg5C = E3008340, cfg60 = E30087F0 (unchanged), cfg64 = {0:X8} (NE2000 {1:X}h-{2:X}h at {3:X4}h, 32 ports). cfg58 is not written." -f $cfg64, $Base, ($Base + 0x1F), $B)
-    Ctl $ctl @("cfgwrite", "0x5C", "4", "0xe3008340") | Out-Null
-    Ctl $ctl @("cfgwrite", "0x60", "4", "0xe30087f0") | Out-Null
+    Ctl $ctl @("window", "0x5C", "0x8340", "8") | Out-Null
+    Ctl $ctl @("window", "0x60", "0x87F0", "8") | Out-Null
     Ctl $ctl @("cfgwrite", "0x64", "4", ("0x{0:x8}" -f $cfg64)) | Out-Null
     Ctl $ctl @("cfgread", "0x64", "4") | Out-Null
     if (-not $DryRun) { "$boot $tag" | Set-Content $mark }

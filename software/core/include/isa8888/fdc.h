@@ -58,6 +58,12 @@ extern "C" {
 #define ISA8888_FDC_CMD_READ_DATA       0x46u   /* MFM + READ DATA, single track */
 #define ISA8888_FDC_CMD_READ_DATA_MT    0xC6u   /* MT + MFM + READ DATA */
 #define ISA8888_FDC_CMD_WRITE_DATA      0xC5u   /* MT + MFM + WRITE DATA */
+#define ISA8888_FDC_CMD_WRITE_DATA_1T   0x45u   /* MFM + WRITE DATA, single track */
+#define ISA8888_FDC_CMD_FORMAT_TRACK    0x4Du   /* MFM + FORMAT TRACK */
+#define ISA8888_FDC_CMD_SENSE_DRIVE     0x04u   /* SENSE DRIVE STATUS: one result byte, ST3 */
+#define ISA8888_FDC_ST3_WRITE_PROTECT   0x40u
+#define ISA8888_FDC_ST1_NOT_WRITABLE    0x02u
+#define ISA8888_FDC_FORMAT_FILL         0xF6u   /* the data byte FORMAT writes (DOS FORMAT's) */
 
 #define ISA8888_FDC_SIZE_CODE_512       2u      /* N: 128 << 2 = 512 bytes */
 #define ISA8888_FDC_SECTOR_BYTES        512u
@@ -129,6 +135,17 @@ int isa8888_fdc_cmd_read_data(uint8_t out[9], uint32_t drive, uint32_t cylinder,
    after it (no multi-track, no read past the sector). */
 int isa8888_fdc_cmd_read_sector(uint8_t out[9], uint32_t drive, uint32_t cylinder, uint32_t head,
                                 uint32_t sector, uint8_t gap);
+/* WRITE DATA (45h, single track, MFM) of 512-byte sectors first..eot. */
+int isa8888_fdc_cmd_write_data(uint8_t out[9], uint32_t drive, uint32_t cylinder, uint32_t head,
+                               uint32_t first_sector, uint32_t eot, uint8_t gap);
+/* FORMAT TRACK (4Dh, MFM): N = 2, `sectors` sectors, gap = the geometry's
+   format_gap, data byte `fill`.  The controller then takes sectors * 4 ID
+   bytes (C H R N) over DMA: isa8888_fdc_format_ids builds them. */
+int isa8888_fdc_cmd_format_track(uint8_t out[6], uint32_t drive, uint32_t head, uint32_t sectors,
+                                 uint8_t gap, uint8_t fill);
+/* The ID table for FORMAT TRACK: sectors 1..sectors, in order (no interleave). */
+uint32_t isa8888_fdc_format_ids(uint8_t *out, uint32_t cylinder, uint32_t head, uint32_t sectors);
+int isa8888_fdc_cmd_sense_drive(uint8_t out[2], uint32_t drive, uint32_t head);
 /* DOR value: running (reset released), DMA/IRQ gate as given, the drive
    selected, and its motor on or off. */
 uint8_t isa8888_fdc_dor(uint32_t drive, int motor_on, int dma_irq_gate);

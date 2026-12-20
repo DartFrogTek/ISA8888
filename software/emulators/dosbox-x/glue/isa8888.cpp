@@ -39,6 +39,7 @@
 #include "isa8888_bridge.h"
 #include "isa8888_backend_win32.h"
 #include "isa8888_backend_sim.h"
+#include "isa8888core/include/isa8888/it8888_cfg.h" /* window words: core hw/it8888_cfg.c */
 
 void Null_Init(Section *sec);
 
@@ -856,11 +857,11 @@ static void isa8888_start(Section *sec) {
         /* 2026-12-17: the DEVSEL speed (bits 30:29) is not part of the layout.  Behind an
            ASM1083 the driver writes fast windows as slow (A3008340, A4008220); medium also
            works there.  Speed 0 (subtractive) is not a positive window: refused. */
-        const uint32_t spd = 0x60000000u;
-        /* 2026-12-18: the windows sit in the alias block (8000h unless init moved it) */
-        const uint32_t w5c = 0x83000000u | (uint16_t)(alias + 0x340u), w60 = 0x84000000u | (uint16_t)(alias + 0x220u);
-        if (!rd || c58 == 0xFFFFFFFFu || (c5c & ~spd) != w5c || (c60 & ~spd) != w60 ||
-            !(c5c & spd) || !(c60 & spd) || ((c58 & 0x80000000u) && (c58 & ~spd) == w60)) {
+        /* 2026-12-18: the windows sit in the alias block (8000h unless init moved it).
+           The window values and the match: core it8888_cfg (isa8888_cfg_pos_*). */
+        const uint16_t b5c = (uint16_t)(alias + 0x340u), b60 = (uint16_t)(alias + 0x220u);
+        if (!rd || c58 == 0xFFFFFFFFu || !isa8888_cfg_pos_matches(c5c, b5c, 3) || !isa8888_cfg_pos_matches(c60, b60, 4) ||
+            ((c58 & ISA8888_POS_IO_ENABLE) && (c58 & ~ISA8888_POS_IO_SPEED_MASK) == isa8888_cfg_pos_decode(b60, 4, 0, 0))) {
             LOG_MSG("ISA8888: %s is not the proven SB layout (cfg5C E3008340, cfg60 E4008220 or their slow forms A3.., A4.., 8220h not in cfg58). "
                     "Run dev_sb_setup.ps1 once after a full power-on. Bridge not started: no SB in this session.", msg + 4);
             trace_line("SB: window layout refused, bridge not started");

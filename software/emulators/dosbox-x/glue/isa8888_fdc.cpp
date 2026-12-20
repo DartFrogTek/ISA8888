@@ -40,6 +40,7 @@
 #include "isa8888_backend_win32.h"
 #include "isa8888core/cards/isa8888_floppy.h"
 #include "isa8888core/backends/sim/isa8888_fdc_sim.h"
+#include "isa8888core/include/isa8888/it8888_cfg.h" /* window words: core hw/it8888_cfg.c */
 
 /* dos_programs.cpp */
 bool AttachToBiosByLetter(imageDisk *image, const char drive);
@@ -337,7 +338,7 @@ void ISA8888_FDC_Start(Section_prop *section) {
         }
         /* the FDC's window: cfg60 = E30087F0 (dev_fdc_readid.ps1 sets it once per boot) */
         uint32_t c60 = 0;
-        if (isa8888_win32_cfg_read(&fdc.be, 0x60, &c60) != 0 || (c60 & 0xFFFFu) != base || !(c60 & 0x80000000u)) {
+        if (isa8888_win32_cfg_read(&fdc.be, 0x60, &c60) != 0 || !isa8888_cfg_pos_matches(c60, (uint16_t)base, 3)) {
             LOG_MSG("ISA8888 FDC: cfg60 = %08X does not open %04Xh (want E300%04X): run dev_fdc_readid.ps1 once this boot. No floppy.",
                     (unsigned)c60, base, base);
             fdc.start_err = "the FDC window is not open (cfg60): run dev_fdc_readid.ps1 once this boot";

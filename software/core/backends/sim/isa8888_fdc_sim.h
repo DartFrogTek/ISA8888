@@ -7,9 +7,12 @@
 
    An 82077-style FDC at `base` (MSR, DOR, CCR, FIFO) with one 1.2 MB drive
    and a disk made from a raw image file (or bytes): SPECIFY, SENSE
-   INTERRUPT, RECALIBRATE, SEEK, READ ID, READ DATA.  READ DATA moves the
-   sectors into the host DMA buffer only while channel 2 is armed ISA->RAM,
-   as the IT8888's DDMA does.  The disk's sector headers answer only at the
+   INTERRUPT, RECALIBRATE, SEEK, READ ID, READ DATA, WRITE DATA, FORMAT
+   TRACK, SENSE DRIVE STATUS.  READ DATA moves the sectors into the host DMA
+   buffer only while channel 2 is armed ISA->RAM, WRITE DATA and FORMAT take
+   theirs only while it is armed RAM->ISA, as the IT8888's DDMA does.  A
+   format fills the track's sectors with the fill byte (its ID table must
+   name sectors 1..spt of this cylinder and head).  The disk's sector headers answer only at the
    image geometry's data rate and stepping, so a wrong guess reads as "no
    address mark" the way a real disk does.
 
@@ -48,12 +51,14 @@ typedef struct isa8888_fdc_sim_opts {
   uint32_t slow_at;            /* 0 = never; else port access number N (from 1) takes 25 ms */
   int dead;                    /* every port read answers FFh */
   int real_time;               /* 1 = real clock and real sleeps */
+  int write_protect;           /* 1 = the notch is covered: WRITE DATA and FORMAT fail, ST3 bit 6 */
 } isa8888_fdc_sim_opts;
 
 typedef struct isa8888_fdc_sim_stats {
   uint32_t port_reads, port_writes;
   uint32_t resets, specifies, recals, seeks, read_ids, read_datas;
   uint32_t sectors_moved, crc_errors, not_found;
+  uint32_t write_datas, formats, sectors_written, sense_drives;
   uint32_t arms, finishes;
   uint32_t accesses_after_stop;
   uint32_t rule_breaks;
@@ -65,6 +70,8 @@ typedef struct isa8888_fdc_sim_stats {
 int isa8888_fdc_sim_open(isa8888_backend *be, const isa8888_fdc_sim_opts *o, char *err, size_t errlen);
 void isa8888_fdc_sim_close(isa8888_backend *be);
 void isa8888_fdc_sim_get_stats(const isa8888_backend *be, isa8888_fdc_sim_stats *st);
+/* The disk's bytes now (after writes), in the image geometry; NULL if none. */
+const uint8_t *isa8888_fdc_sim_disk(const isa8888_backend *be, uint32_t *len);
 /* Another disk in the drive (same rules as open's image/data/geometry); the
    fault list is cleared.  0 on success. */
 int isa8888_fdc_sim_change_disk(isa8888_backend *be, const char *image, const uint8_t *data, uint32_t len,

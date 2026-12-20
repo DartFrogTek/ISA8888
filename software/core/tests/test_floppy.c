@@ -314,6 +314,127 @@ static void test_create_checks(void)
   CHECK(f == NULL);
 }
 
+
+static void test_write_disk(void)
+{
+  rig r;
+  uint8_t *nimg, s[512], chrn[4], trk[9 * 512];
+  uint32_t len = 0, l;
+  unsigned c, h, passes = 0, bad = 0, i;
+  const uint8_t *disk;
+  isa8888_floppy_stats fs;
+  isa8888_fdc_sim_stats ss;
+  printf("write a whole 360K disk: format, write, read back\n");
+  if (rig_open(&r, "360k", 720, NULL, "360k", 0)) { fails++; return; }
+  nimg = make_image(720, 99);
+  CHECK(isa8888_floppy_read(r.f, 0, s) == ISA8888_FLOPPY_OK); /* cache C0 H0 with the old data */
+  CHECK(isa8888_floppy_check_writable(r.f) == ISA8888_FLOPPY_OK);
+  for (c = 0; c < 40u; ++c)
+    for (h = 0; h < 2u; ++h)
+      if (isa8888_floppy_put_track(r.f, c, h, nimg + (c * 2u + h) * 9u * 512u,
+                                   ISA8888_FLOPPY_PUT_FORMAT | ISA8888_FLOPPY_PUT_VERIFY, 3, &passes) != ISA8888_FLOPPY_OK ||
+          passes != 1)
+        ++bad;
+  CHECK(bad == 0);
+  disk = isa8888_fdc_sim_disk(&r.be, &len);
+  CHECK(disk && len == 720u * 512u && !memcmp(disk, nimg, len));
+  /* the cached old C0 H0 was dropped: the emulator read sees the new bytes */
+  CHECK(isa8888_floppy_read(r.f, 0, s) == ISA8888_FLOPPY_OK && !memcmp(s, nimg, 512));
+  for (l = 0; l < 720u; ++l)
+    if (isa8888_floppy_read(r.f, l, s) != ISA8888_FLOPPY_OK || memcmp(s, nimg + l * 512u, 512))
+      ++bad;
+  CHECK(bad == 0);
+  CHECK(isa8888_floppy_read_id(r.f, 7, 1, chrn) == ISA8888_FLOPPY_OK && chrn[0] == 7 && chrn[1] == 1 && chrn[3] == 2);
+  /* format alone: the track reads back as the fill byte */
+  CHECK(isa8888_floppy_format_track(r.f, 3, 0) == ISA8888_FLOPPY_OK);
+  CHECK(isa8888_floppy_read_track(r.f, 3, 0, trk) == ISA8888_FLOPPY_OK);
+  for (i = 0; i < sizeof(trk) && trk[i] == ISA8888_FDC_FORMAT_FILL; ++i)
+    ;
+  CHECK(i == sizeof(trk));
+  CHECK(isa8888_floppy_put_track(r.f, 40, 0, nimg, ISA8888_FLOPPY_PUT_VERIFY, 3, NULL) == ISA8888_FLOPPY_BAD_ARG);
+  isa8888_floppy_get_stats(r.f, &fs);
+  isa8888_fdc_sim_get_stats(&r.be, &ss);
+  CHECK(fs.formats == 81 && fs.track_writes == 80 && ss.sectors_written == 720 && fs.bringups == 1);
+  CHECK(fs.slowest_us < 20000u);
+  free(nimg);
+  rig_close(&r, 0);
+}
+
+static void test_write_protect(void)
+{
+  rig r;
+  isa8888_fdc_sim_opts so;
+  uint8_t *nimg = make_image(720, 5);
+  uint32_t len = 0;
+  const uint8_t *disk;
+  isa8888_fdc_sim_stats ss;
+  printf("write protected disk: nothing written\n");
+  memset(&so, 0, sizeof(so));
+  so.write_protect = 1;
+  if (rig_open(&r, "360k", 720, &so, "360k", 0)) { fails++; free(nimg); return; }
+  CHECK(isa8888_floppy_check_writable(r.f) == ISA8888_FLOPPY_PROTECTED);
+  CHECK(isa8888_floppy_put_track(r.f, 0, 0, nimg, ISA8888_FLOPPY_PUT_FORMAT | ISA8888_FLOPPY_PUT_VERIFY, 3, NULL) ==
+        ISA8888_FLOPPY_PROTECTED);
+  CHECK(isa8888_floppy_write_track(r.f, 1, 1, nimg) == ISA8888_FLOPPY_PROTECTED);
+  disk = isa8888_fdc_sim_disk(&r.be, &len);
+  CHECK(disk && !memcmp(disk, r.img, len));
+  isa8888_fdc_sim_get_stats(&r.be, &ss);
+  CHECK(ss.formats == 1 && ss.sectors_written == 0 && !isa8888_floppy_stopped(r.f));
+  free(nimg);
+  rig_close(&r, 0);
+}
+
+static void test_write_verify(void)
+{
+  rig r;
+  isa8888_fdc_sim_opts so;
+  isa8888_fdc_sim_fault fl[2];
+  uint8_t *nimg = make_image(720, 33);
+  unsigned passes = 0;
+  isa8888_floppy_stats fs;
+  printf("read back errors: a retry that works, a worn spot that never does\n");
+  memset(&so, 0, sizeof(so));
+  fl[0].lba = 22; fl[0].kind = ISA8888_FDC_SIM_CRC; fl[0].tries = 0; /* C1 H0 S5: bad media */
+  fl[1].lba = 30; fl[1].kind = ISA8888_FDC_SIM_CRC; fl[1].tries = 1; /* C1 H1 S4: good on the second pass */
+  so.faults = fl;
+  so.nfaults = 2;
+  if (rig_open(&r, "360k", 720, &so, "360k", 0)) { fails++; free(nimg); return; }
+  CHECK(isa8888_floppy_put_track(r.f, 1, 0, nimg + 18u * 512u, ISA8888_FLOPPY_PUT_FORMAT | ISA8888_FLOPPY_PUT_VERIFY, 3,
+                                 &passes) == ISA8888_FLOPPY_VERIFY && passes == 3);
+  CHECK(isa8888_floppy_put_track(r.f, 1, 1, nimg + 27u * 512u, ISA8888_FLOPPY_PUT_FORMAT | ISA8888_FLOPPY_PUT_VERIFY, 3,
+                                 &passes) == ISA8888_FLOPPY_OK && passes == 2);
+  CHECK(isa8888_floppy_put_track(r.f, 2, 0, nimg + 36u * 512u, ISA8888_FLOPPY_PUT_VERIFY, 3, &passes) == ISA8888_FLOPPY_OK &&
+        passes == 1);
+  isa8888_floppy_get_stats(r.f, &fs);
+  CHECK(fs.recalibrates >= 2 && !isa8888_floppy_stopped(r.f));
+  free(nimg);
+  rig_close(&r, 0);
+}
+
+static void test_write_slow_stop(void)
+{
+  rig r;
+  isa8888_fdc_sim_opts so;
+  uint8_t *nimg = make_image(720, 1);
+  printf("slow access during a write: stop for good, no finish\n");
+  memset(&so, 0, sizeof(so));
+  so.slow_at = 400; /* somewhere in the second or third track's write */
+  if (rig_open(&r, "360k", 720, &so, "360k", 0)) { fails++; free(nimg); return; }
+  CHECK(isa8888_floppy_put_track(r.f, 0, 0, nimg, ISA8888_FLOPPY_PUT_FORMAT | ISA8888_FLOPPY_PUT_VERIFY, 3, NULL) ==
+        ISA8888_FLOPPY_OK);
+  {
+    int rc = ISA8888_FLOPPY_OK;
+    unsigned t;
+    for (t = 1; t < 20u && rc == ISA8888_FLOPPY_OK; ++t)
+      rc = isa8888_floppy_put_track(r.f, t / 2u, t % 2u, nimg, ISA8888_FLOPPY_PUT_FORMAT | ISA8888_FLOPPY_PUT_VERIFY, 3, NULL);
+    CHECK(rc == ISA8888_FLOPPY_STOPPED);
+  }
+  CHECK(isa8888_floppy_stopped(r.f));
+  CHECK(isa8888_floppy_write_track(r.f, 5, 0, nimg) == ISA8888_FLOPPY_STOPPED);
+  free(nimg);
+  rig_close(&r, 0);
+}
+
 int main(int argc, char **argv)
 {
   verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -325,6 +446,10 @@ int main(int argc, char **argv)
   test_slow_stop();
   test_dead_card();
   test_create_checks();
+  test_write_disk();
+  test_write_protect();
+  test_write_verify();
+  test_write_slow_stop();
   printf("test_floppy: %s (%d failures)\n", fails ? "FAIL" : "ok", fails);
   return fails ? 1 : 0;
 }

@@ -5,6 +5,9 @@
    shared with dftfdc and the DOS tool.  This file keeps the config cycles,
    the locking, the timing and the trace. */
 #include "../../../../../core/hw/it8888_cfg.c"
+/* The bridge above the IT8888, ASM1083 detection and slow decode: core
+   hw/pci_path.c, shared with it8888ctl and the DOS tool. */
+#include "../../../../../core/hw/pci_path.c"
 
 static NTSTATUS WidthToSize(UCHAR width, ULONG *size)
 {
@@ -67,23 +70,12 @@ static BOOLEAN CfgLockWanted(VOID)
 static ULONG g_SlowDecodeCount;
 static ULONG CfgSlowDecode(ULONG offset, UCHAR width, ULONG value)
 {
-  if (!g_CfgLock.Asm108x || offset < 0x58 || offset >= 0x70)
+  int changed = 0;
+  if (!g_CfgLock.Asm108x)
     return value;
-  if (width == 4 && (value & 0xE0000000u) == 0xE0000000u)
-  {
+  value = isa8888_path_slow_decode(offset, width, value, &changed);
+  if (changed)
     g_SlowDecodeCount++;
-    return (value & ~0x60000000u) | 0x20000000u;
-  }
-  if (width == 1 && (offset & 3) == 3 && (value & 0xE0u) == 0xE0u)
-  {
-    g_SlowDecodeCount++;
-    return (value & ~0x60u) | 0x20u;
-  }
-  if (width == 2 && (offset & 3) == 2 && (value & 0xE000u) == 0xE000u)
-  {
-    g_SlowDecodeCount++;
-    return (value & ~0x6000u) | 0x2000u;
-  }
   return value;
 }
 
@@ -104,13 +96,21 @@ static ULONG CfgHalRead32(UCHAR bus, UCHAR dev, UCHAR fn, UCHAR off)
   return v;
 }
 
+/* isa8888_cfg_read32_fn on the HAL (an absent device reads all ones) */
+static int CfgHalRead(void *unused, uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint32_t *value)
+{
+  UNREFERENCED_PARAMETER(unused);
+  *value = CfgHalRead32(bus, dev, fn, off);
+  return 1;
+}
+
 /* PrepareHardware, before any port access: where the IT8888 is, and what the
    bridge above it is.  Config reads of buses above the IT8888's only. */
 VOID It8888CfgLockDetect(PDEVICE_CONTEXT ctx)
 {
   PDEVICE_OBJECT pdo = WdfDeviceWdmGetPhysicalDevice(ctx->Device);
   ULONG bus = 0, addr = 0, len = 0;
-  ULONG b, d, f;
+  isa8888_pci_node parent;
 
   g_CfgLock.Locked = FALSE;
   g_CfgLock.ShadowValid = FALSE;
@@ -134,33 +134,16 @@ VOID It8888CfgLockDetect(PDEVICE_CONTEXT ctx)
   ctx->DeviceNumber = g_CfgLock.Dev;
   ctx->FunctionNumber = g_CfgLock.Fn;
 
-  for (b = 0; b < bus; b++)
-    for (d = 0; d < 32; d++)
-      for (f = 0; f < 8; f++)
-      {
-        ULONG id = CfgHalRead32((UCHAR)b, (UCHAR)d, (UCHAR)f, 0x00);
-        ULONG hdr;
-        if (id == 0xFFFFFFFFu || id == 0)
-        {
-          if (f == 0) break;
-          continue;
-        }
-        hdr = (CfgHalRead32((UCHAR)b, (UCHAR)d, (UCHAR)f, 0x0C) >> 16) & 0xFF;
-        if ((hdr & 0x7F) == 1 &&
-            ((CfgHalRead32((UCHAR)b, (UCHAR)d, (UCHAR)f, 0x18) >> 8) & 0xFF) == bus)
-        {
-          g_CfgLock.Asm108x = (id == 0x10801B21u);
-          g_CfgLock.PBus = (UCHAR)b;
-          g_CfgLock.PDev = (UCHAR)d;
-          g_CfgLock.PFn = (UCHAR)f;
-          g_CfgLock.ParentValid = TRUE;
-          It8888Trace(ctx, IT8888_TRACE_INFO, 0xCF610001u, id, (b << 16) | (d << 8) | f);
-          goto done;
-        }
-        if (f == 0 && !(hdr & 0x80)) break;
-      }
-done:
-  return;
+  if (bus > 0 && isa8888_path_find_parent(CfgHalRead, NULL, (uint8_t)bus, (uint8_t)(bus - 1), &parent))
+  {
+    g_CfgLock.Asm108x = isa8888_path_is_asm108x(parent.vendor, parent.device) ? TRUE : FALSE;
+    g_CfgLock.PBus = parent.bus;
+    g_CfgLock.PDev = parent.dev;
+    g_CfgLock.PFn = parent.fn;
+    g_CfgLock.ParentValid = TRUE;
+    It8888Trace(ctx, IT8888_TRACE_INFO, 0xCF610001u, ((ULONG)parent.device << 16) | parent.vendor,
+                ((ULONG)parent.bus << 16) | ((ULONG)parent.dev << 8) | parent.fn);
+  }
 }
 
 /* Before every port access.  The first one behind an ASM1083 takes the copy

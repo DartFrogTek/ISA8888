@@ -377,6 +377,25 @@ pnputil /enum-devices /connected | Select-String -Pattern "VEN_1283&DEV_8888|IT8
 Write-Host "`n[service] Service query:"
 sc.exe query it8888vdma
 
+# Which driver each IT8888 device is bound to right now (from the old
+# install_it8888vdma_force.ps1): it8888vdma, or still the inbox ISA bridge
+# driver until the next boot.
+Write-Host "`n[binding] IT8888 devices and the service bound to each:"
+try {
+    $devs = Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like 'PCI\VEN_1283&DEV_8888*' }
+    if (-not $devs) { Write-Host "  no PCI\VEN_1283&DEV_8888 device found" }
+    foreach ($d in $devs) {
+        $svc = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data
+        $inf = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
+        Write-Host ("  {0}  status={1}  service={2}  inf={3}" -f $d.InstanceId, $d.Status, $svc, $inf)
+        if ($svc -and $svc -ne 'it8888vdma') { Write-Warning "  bound to '$svc', not it8888vdma: reboot, then check again" }
+    }
+} catch {
+    Write-Warning "Get-PnpDevice failed: $($_.Exception.Message)"
+}
+
+Write-Host "`n[next] Shut down fully (not a restart) and power on before the first card access:"
+Write-Host "  it8888ctl's floppy commands and step tests refuse to run after a reinstall in the same power-on."
 Write-Host "`n[smoke] If service/device started, try:"
 Write-Host "  `"$Dist\it8888ctl.exe`" info"
 Write-Host "  `"$Dist\it8888ctl.exe`" dumpcfg"

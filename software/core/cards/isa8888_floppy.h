@@ -4,7 +4,9 @@
  * service contract (isa8888_backend), for an emulator's disk drive: DOSBox-X
  * mounts it as A: and every DOS or BIOS read of the disk comes from the card.
  *
- * Read only.  The sequence is it8888ctl fdc-image's, proven on the card on
+ * Reading for an emulator's drive, and (2026-12-20) the calls a tool needs
+ * to write a disk: format, write, read back a track side, READ ID and the
+ * write-protect check.  The read sequence is it8888ctl fdc-image's, proven on the card on
  * 2026-12-15 (DTK PII-101, TEAC FD-55GFR, 360K disk): the FDC brought up in
  * DMA mode with the DOR gate on, then for each track side one ISA->RAM DDMA
  * arm on channel 2 and READ DATA of sectors 1..EOT; a track that stops early
@@ -37,6 +39,11 @@ extern "C" {
 #define ISA8888_FLOPPY_FAILED    3   /* FDC error (not ready, seek failed); card access goes on */
 #define ISA8888_FLOPPY_STOPPED   4   /* a slow or refused card access: no more card access until power-off */
 #define ISA8888_FLOPPY_BAD_ARG   5
+#define ISA8888_FLOPPY_PROTECTED 6   /* the disk is write protected (notch covered): nothing written */
+#define ISA8888_FLOPPY_VERIFY    7   /* written, but the read back failed or differs */
+
+#define ISA8888_FLOPPY_PUT_FORMAT 1u  /* put_track: FORMAT TRACK first */
+#define ISA8888_FLOPPY_PUT_VERIFY 2u  /* put_track: read back and compare */
 
 typedef struct isa8888_floppy_opts {
   uint16_t base;             /* real FDC base, 0 = 87F0h (cfg60 = E30087F0) */
@@ -54,6 +61,7 @@ typedef struct isa8888_floppy_stats {
   uint32_t track_reads, track_ok, track_partial, track_failed;
   uint32_t sector_tries, sector_bad, sector_not_found;
   uint32_t bringups, recalibrates, seeks, motor_offs;
+  uint32_t formats, track_writes;
   uint32_t slowest_us;       /* slowest single port access */
 } isa8888_floppy_stats;
 
@@ -74,6 +82,31 @@ void isa8888_floppy_poll(isa8888_floppy *f);
 void isa8888_floppy_flush(isa8888_floppy *f);
 /* Motor off (if card access is still allowed), then free. */
 void isa8888_floppy_destroy(isa8888_floppy *f);
+
+/* ---- writing and whole tracks (it8888ctl fdc-write-test / fdc-write-image).
+   `cyl` is the logical cylinder; the geometry steps (360K: physical 2c).  A
+   write fixes the geometry (no more "auto" guessing) and drops the cached
+   track.  Each needs the backend's ddma_arm_write (reads: ddma_arm_read). */
+
+/* SENSE DRIVE STATUS: OK (writable), PROTECTED, or an error code.  Brings
+   the FDC up if needed. */
+int isa8888_floppy_check_writable(isa8888_floppy *f);
+/* READ ID on a track side, no DMA: OK and C H R N of the first header that
+   came by, NOT_FOUND (no address mark: nothing readable there). */
+int isa8888_floppy_read_id(isa8888_floppy *f, unsigned cyl, unsigned head, uint8_t chrn[4]);
+/* FORMAT TRACK: the geometry's sectors 1..spt, N = 2, fill byte F6h. */
+int isa8888_floppy_format_track(isa8888_floppy *f, unsigned cyl, unsigned head);
+/* WRITE DATA of sectors 1..spt from data (spt * 512 bytes). */
+int isa8888_floppy_write_track(isa8888_floppy *f, unsigned cyl, unsigned head, const uint8_t *data);
+/* READ DATA of sectors 1..spt once, no retries, no cache: OK only if clean. */
+int isa8888_floppy_read_track(isa8888_floppy *f, unsigned cyl, unsigned head, uint8_t *out);
+/* Up to `tries` passes (1-10) of [format,] write [, read back and compare];
+   a recalibrate before the last pass.  OK, VERIFY (the last pass read back
+   wrong), PROTECTED, STOPPED, or another code.  *passes = passes used. */
+int isa8888_floppy_put_track(isa8888_floppy *f, unsigned cyl, unsigned head, const uint8_t *data, unsigned flags,
+                             unsigned tries, unsigned *passes);
+/* The result bytes of the last DMA command or READ ID (n = how many came). */
+void isa8888_floppy_last_result(const isa8888_floppy *f, uint8_t res[7], int *n);
 
 const isa8888_fdc_geometry *isa8888_floppy_geometry(const isa8888_floppy *f);
 /* After the boot sector was read: if its BPB names another layout at the

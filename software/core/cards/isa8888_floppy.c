@@ -37,6 +37,9 @@ struct isa8888_floppy {
   uint8_t cstat[FLOPPY_MAX_SPT + 1];
   uint8_t cdata[FLOPPY_MAX_SPT * 512u];
   uint8_t one[512];
+  uint8_t back[FLOPPY_MAX_SPT * 512u]; /* read back of a written track */
+  uint8_t lres[7];           /* the last DMA command's result */
+  int nlres;
   isa8888_floppy_stats st;
 };
 
@@ -295,15 +298,18 @@ static int ready_at(isa8888_floppy *f, unsigned head, unsigned pcyl)
   return 0;
 }
 
-/* ---- one armed transfer (it8888ctl fdc_dma_xfer) ----
-   Sectors sec..eot of one track side into out.  0 = clean; 1 = FDC or data
-   error, channel finished cleanly (res holds the result); 2 = the FDC never
-   finished and was reset (bring it up again); -1 = stop now. */
-static int fdc_xfer(isa8888_floppy *f, unsigned cyl, unsigned head, unsigned sec, unsigned eot,
-                    uint8_t *out, uint8_t *res, int *nres)
+/* ---- one armed transfer (it8888ctl fdc_dma_xfer / fdc_dma_out) ----
+   One DMA command on channel 2.  to_isa = 0: READ DATA, `cnt` bytes come
+   into `out` (the buffer is filled with A5h first, so a sector the DMA
+   never reached shows); to_isa = 1: WRITE DATA or FORMAT TRACK, `cnt` bytes
+   of `in` go out.  0 = clean; 1 = FDC or data error, the channel finished
+   cleanly (res holds the result); 2 = the FDC never finished and was reset
+   (bring it up again); -1 = stop now. */
+static int fdc_dma(isa8888_floppy *f, int to_isa, const uint8_t *cmd, int ncmd, const char *what,
+                   const uint8_t *in, uint8_t *out, uint32_t cnt, uint8_t *res, int *nres)
 {
-  uint32_t cnt = (eot - sec + 1u) * 512u, off, i;
-  uint8_t m = 0, cmd[9], fill[512];
+  uint32_t off, i;
+  uint8_t m = 0, fill[512];
   int n = 0, reset = 0, gone = 0, untouched = 0;
   memset(res, 0, 7);
   *nres = 0;
@@ -312,30 +318,37 @@ static int fdc_xfer(isa8888_floppy *f, unsigned cyl, unsigned head, unsigned sec
     flog(f, "floppy: no %u bytes inside one 64 KB page of the DMA buffer", (unsigned)cnt);
     return -1;
   }
-  memset(fill, 0xA5, sizeof(fill));
-  for (i = 0; i < cnt; i += 512u)
-    if (f->be.dma_write(f->be.ctx, off + i, fill, 512u) != 0) {
-      stop_all(f, "DMA buffer write refused");
-      return -1;
-    }
+  if (to_isa) {
+    for (i = 0; i < cnt; i += 512u)
+      if (f->be.dma_write(f->be.ctx, off + i, in + i, cnt - i < 512u ? cnt - i : 512u) != 0) {
+        stop_all(f, "DMA buffer write refused");
+        return -1;
+      }
+  } else {
+    memset(fill, 0xA5, sizeof(fill));
+    for (i = 0; i < cnt; i += 512u)
+      if (f->be.dma_write(f->be.ctx, off + i, fill, cnt - i < 512u ? cnt - i : 512u) != 0) {
+        stop_all(f, "DMA buffer write refused");
+        return -1;
+      }
+  }
   /* a card read after the last card write, then off the bus */
   if (io_in(f, ISA8888_FDC_REG_MSR, &m))
     return -1;
   sleep_ms(f, 10);
-  if (f->be.ddma_arm_read(f->be.ctx, f->ch, off, cnt, now_us(f) + FLOPPY_DEADLINE_US) != 0) {
-    stop_all(f, "DDMA arm (ISA->RAM) refused");
+  if ((to_isa ? f->be.ddma_arm_write : f->be.ddma_arm_read)(f->be.ctx, f->ch, off, cnt,
+                                                            now_us(f) + FLOPPY_DEADLINE_US) != 0) {
+    stop_all(f, to_isa ? "DDMA arm (RAM->ISA) refused" : "DDMA arm (ISA->RAM) refused");
     return -1;
   }
-  isa8888_fdc_cmd_read_data(cmd, 0, cyl, head, sec, eot, f->g->gap);
-  if (fdc_send(f, cmd, 9, "READ DATA") == 0) {
+  if (fdc_send(f, cmd, ncmd, what) == 0) {
     n = fdc_result_dma(f, res, cnt);
     if (n == 7)
       goto finish; /* the last card access was a result read */
   }
   if (f->stopped)
     return -1; /* a slow or refused access: no finish (it8888ctl: the gate decides) */
-  flog(f, "floppy: C/H %u/%u: no full result (%d bytes): DOR 08 (reset, gate on), MSR read, then the finish",
-       cyl, head, n);
+  flog(f, "floppy: %s: no full result (%d bytes): DOR 08 (reset, gate on), MSR read, then the finish", what, n);
   if (io_out(f, ISA8888_FDC_REG_DOR, 0x08) || io_in(f, ISA8888_FDC_REG_MSR, &m))
     return -1;
   f->up = 0;
@@ -346,19 +359,32 @@ finish:
     stop_all(f, gone ? "the IT8888 did not answer after the finish" : "DDMA finish refused");
     return -1;
   }
-  if (f->be.dma_read(f->be.ctx, off, out, cnt) != 0) {
-    stop_all(f, "DMA buffer read refused");
-    return -1;
+  if (!to_isa) {
+    if (f->be.dma_read(f->be.ctx, off, out, cnt) != 0) {
+      stop_all(f, "DMA buffer read refused");
+      return -1;
+    }
+    for (i = 0; i < 512u && i < cnt; ++i)
+      if (out[cnt - 512u + i] == 0xA5)
+        ++untouched;
   }
-  for (i = 0; i < 512u; ++i)
-    if (out[cnt - 512u + i] == 0xA5)
-      ++untouched;
   *nres = n;
+  memcpy(f->lres, res, 7);
+  f->nlres = n;
   if (reset)
     return 2;
   if (n == 7 && (res[0] & 0xC0) == 0 && res[1] == 0 && res[2] == 0 && untouched < 512)
     return 0;
   return 1;
+}
+
+/* Sectors sec..eot of one track side into out (READ DATA). */
+static int fdc_xfer(isa8888_floppy *f, unsigned cyl, unsigned head, unsigned sec, unsigned eot,
+                    uint8_t *out, uint8_t *res, int *nres)
+{
+  uint8_t cmd[9];
+  isa8888_fdc_cmd_read_data(cmd, 0, cyl, head, sec, eot, f->g->gap);
+  return fdc_dma(f, 0, cmd, 9, "READ DATA", NULL, out, (eot - sec + 1u) * 512u, res, nres);
 }
 
 /* ---- the cache and the reads ---- */
@@ -492,6 +518,215 @@ static int read_lba(isa8888_floppy *f, uint32_t lba, uint8_t *out512)
   return rc;
 }
 
+/* ---- writing (it8888ctl fdc-write-test / fdc-write-image) ---- */
+
+static unsigned pcyl_of(const isa8888_floppy *f, unsigned cyl) { return f->g->double_step ? cyl * 2u : cyl; }
+
+/* Up and on the cylinder for a write: a write fixes the geometry (no more
+   rate guessing) and drops the cached track. */
+static int write_prep(isa8888_floppy *f, unsigned cyl, unsigned head)
+{
+  if (f->stopped)
+    return ISA8888_FLOPPY_STOPPED;
+  if (cyl >= f->g->cylinders || head >= f->g->heads)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if (!f->be.ddma_arm_write) {
+    flog(f, "floppy: this backend cannot write (no RAM->ISA floppy arm)");
+    return ISA8888_FLOPPY_FAILED;
+  }
+  f->autogeom = 0;
+  f->last_use_us = now_us(f);
+  if (f->cache_cyl == (int)cyl && f->cache_head == (int)head)
+    cache_drop(f);
+  return ready_at(f, head, pcyl_of(f, cyl));
+}
+
+static int dma_code(isa8888_floppy *f, int k)
+{
+  if (k < 0)
+    return ISA8888_FLOPPY_STOPPED;
+  if (k == 0)
+    return ISA8888_FLOPPY_OK;
+  if (k == 2)
+    return ISA8888_FLOPPY_FAILED;
+  if (f->nlres == 7 && (f->lres[1] & ISA8888_FDC_ST1_NOT_WRITABLE))
+    return ISA8888_FLOPPY_PROTECTED;
+  if (f->nlres == 7 && (f->lres[1] & 0x05))
+    return ISA8888_FLOPPY_NOT_FOUND;
+  if (f->nlres == 7 && (f->lres[1] & 0x20))
+    return ISA8888_FLOPPY_BAD_DATA;
+  return ISA8888_FLOPPY_FAILED;
+}
+
+int isa8888_floppy_check_writable(isa8888_floppy *f)
+{
+  uint8_t c[2], st3 = 0;
+  int rc;
+  if (!f)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if (f->stopped)
+    return ISA8888_FLOPPY_STOPPED;
+  if ((rc = ready_at(f, 0, f->curp)) != 0)
+    return rc;
+  isa8888_fdc_cmd_sense_drive(c, 0, 0);
+  if (fdc_send(f, c, 2, "SENSE DRIVE STATUS") || fdc_result(f, &st3, 1, 500) != 1)
+    return f->stopped ? ISA8888_FLOPPY_STOPPED : ISA8888_FLOPPY_FAILED;
+  flog(f, "floppy: SENSE DRIVE STATUS -> ST3 %02X%s", st3, (st3 & ISA8888_FDC_ST3_WRITE_PROTECT) ? " (write protected)" : "");
+  return (st3 & ISA8888_FDC_ST3_WRITE_PROTECT) ? ISA8888_FLOPPY_PROTECTED : ISA8888_FLOPPY_OK;
+}
+
+int isa8888_floppy_read_id(isa8888_floppy *f, unsigned cyl, unsigned head, uint8_t chrn[4])
+{
+  uint8_t c[2], r[7];
+  int rc, n;
+  if (!f || !chrn)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if (f->stopped)
+    return ISA8888_FLOPPY_STOPPED;
+  if (cyl >= f->g->cylinders || head >= f->g->heads)
+    return ISA8888_FLOPPY_BAD_ARG;
+  f->last_use_us = now_us(f);
+  if ((rc = ready_at(f, head, pcyl_of(f, cyl))) != 0)
+    return rc;
+  isa8888_fdc_cmd_read_id(c, 0, head);
+  memset(r, 0, sizeof(r));
+  if (fdc_send(f, c, 2, "READ ID"))
+    return f->stopped ? ISA8888_FLOPPY_STOPPED : ISA8888_FLOPPY_FAILED;
+  n = fdc_result(f, r, 7, 1500);
+  memcpy(f->lres, r, 7);
+  f->nlres = n;
+  if (n != 7)
+    return f->stopped ? ISA8888_FLOPPY_STOPPED : ISA8888_FLOPPY_FAILED;
+  memcpy(chrn, r + 3, 4);
+  if ((r[0] & 0xC0) == 0)
+    return ISA8888_FLOPPY_OK;
+  return (r[1] & 0x01) ? ISA8888_FLOPPY_NOT_FOUND : ISA8888_FLOPPY_FAILED;
+}
+
+int isa8888_floppy_format_track(isa8888_floppy *f, unsigned cyl, unsigned head)
+{
+  uint8_t cmd[6], ids[FLOPPY_MAX_SPT * 4u], res[7];
+  int rc, nres = 0;
+  unsigned spt;
+  if (!f)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if ((rc = write_prep(f, cyl, head)) != 0)
+    return rc;
+  spt = f->g->sectors_per_track;
+  isa8888_fdc_format_ids(ids, cyl, head, spt);
+  isa8888_fdc_cmd_format_track(cmd, 0, head, spt, f->g->format_gap, ISA8888_FDC_FORMAT_FILL);
+  ++f->st.formats;
+  rc = dma_code(f, fdc_dma(f, 1, cmd, 6, "FORMAT TRACK", ids, NULL, spt * 4u, res, &nres));
+  if (rc != ISA8888_FLOPPY_OK && rc != ISA8888_FLOPPY_STOPPED)
+    flog(f, "floppy: C%02u H%u: FORMAT failed (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, res[0], res[1], res[2]);
+  return rc;
+}
+
+int isa8888_floppy_write_track(isa8888_floppy *f, unsigned cyl, unsigned head, const uint8_t *data)
+{
+  uint8_t cmd[9], res[7];
+  int rc, nres = 0;
+  unsigned spt;
+  if (!f || !data)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if ((rc = write_prep(f, cyl, head)) != 0)
+    return rc;
+  spt = f->g->sectors_per_track;
+  isa8888_fdc_cmd_write_data(cmd, 0, cyl, head, 1, spt, f->g->gap);
+  ++f->st.track_writes;
+  rc = dma_code(f, fdc_dma(f, 1, cmd, 9, "WRITE DATA", data, NULL, spt * 512u, res, &nres));
+  if (rc != ISA8888_FLOPPY_OK && rc != ISA8888_FLOPPY_STOPPED)
+    flog(f, "floppy: C%02u H%u: WRITE failed at R %u (ST0 %02X ST1 %02X ST2 %02X)%s", cyl, head, res[5], res[0], res[1],
+         res[2], (res[1] & 0x02) ? " write protected" : (res[1] & 0x10) ? " underrun" : (res[1] & 0x04) ? " sector not found" : "");
+  return rc;
+}
+
+int isa8888_floppy_read_track(isa8888_floppy *f, unsigned cyl, unsigned head, uint8_t *out)
+{
+  uint8_t res[7];
+  int rc, nres = 0;
+  if (!f || !out)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if (f->stopped)
+    return ISA8888_FLOPPY_STOPPED;
+  if (cyl >= f->g->cylinders || head >= f->g->heads)
+    return ISA8888_FLOPPY_BAD_ARG;
+  f->last_use_us = now_us(f);
+  if ((rc = ready_at(f, head, pcyl_of(f, cyl))) != 0)
+    return rc;
+  ++f->st.track_reads;
+  return dma_code(f, fdc_xfer(f, cyl, head, 1, f->g->sectors_per_track, out, res, &nres));
+}
+
+int isa8888_floppy_put_track(isa8888_floppy *f, unsigned cyl, unsigned head, const uint8_t *data, unsigned flags,
+                             unsigned tries, unsigned *passes)
+{
+  unsigned t, spt, i;
+  int rc = ISA8888_FLOPPY_FAILED;
+  if (passes)
+    *passes = 0;
+  if (!f || !data)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if (tries < 1u)
+    tries = 1u;
+  if (tries > 10u)
+    tries = 10u;
+  spt = f->g->sectors_per_track;
+  for (t = 0; t < tries; ++t) {
+    if (passes)
+      *passes = t + 1u;
+    if (t) {
+      /* it8888ctl fdc-write-image: after an FDC that never finished it is
+         brought up again (ready_at does that); a recalibrate before the
+         last try */
+      if (f->up && t + 1u == tries && tries > 1u)
+        if (fdc_recal(f))
+          return f->stopped ? ISA8888_FLOPPY_STOPPED : ISA8888_FLOPPY_FAILED;
+    }
+    if (flags & ISA8888_FLOPPY_PUT_FORMAT) {
+      rc = isa8888_floppy_format_track(f, cyl, head);
+      if (rc == ISA8888_FLOPPY_STOPPED || rc == ISA8888_FLOPPY_PROTECTED || rc == ISA8888_FLOPPY_BAD_ARG)
+        return rc;
+      if (rc != ISA8888_FLOPPY_OK)
+        continue;
+    }
+    rc = isa8888_floppy_write_track(f, cyl, head, data);
+    if (rc == ISA8888_FLOPPY_STOPPED || rc == ISA8888_FLOPPY_PROTECTED || rc == ISA8888_FLOPPY_BAD_ARG)
+      return rc;
+    if (rc != ISA8888_FLOPPY_OK)
+      continue;
+    if (!(flags & ISA8888_FLOPPY_PUT_VERIFY))
+      return ISA8888_FLOPPY_OK;
+    rc = isa8888_floppy_read_track(f, cyl, head, f->back);
+    if (rc == ISA8888_FLOPPY_STOPPED)
+      return rc;
+    if (rc != ISA8888_FLOPPY_OK) {
+      flog(f, "floppy: C%02u H%u: read back failed at R %u (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, f->lres[5], f->lres[0],
+           f->lres[1], f->lres[2]);
+      rc = ISA8888_FLOPPY_VERIFY;
+      continue;
+    }
+    for (i = 0; i < spt * 512u; ++i)
+      if (f->back[i] != data[i])
+        break;
+    if (i == spt * 512u)
+      return ISA8888_FLOPPY_OK;
+    flog(f, "floppy: C%02u H%u: read back differs at sector %u offset %u", cyl, head, i / 512u + 1u, i % 512u);
+    rc = ISA8888_FLOPPY_VERIFY;
+  }
+  return rc;
+}
+
+void isa8888_floppy_last_result(const isa8888_floppy *f, uint8_t res[7], int *n)
+{
+  if (!f)
+    return;
+  if (res)
+    memcpy(res, f->lres, 7);
+  if (n)
+    *n = f->nlres;
+}
+
 /* ---- public ---- */
 
 isa8888_floppy *isa8888_floppy_create(const isa8888_backend *be, const isa8888_floppy_opts *o,
@@ -600,7 +835,8 @@ void isa8888_floppy_poll(isa8888_floppy *f)
   if (now_us(f) - f->last_use_us < (uint64_t)f->motor_off_ms * 1000u)
     return;
   /* motor off, gate stays on; the next read spins up and reads the disk fresh */
-  if (io_in(f, ISA8888_FDC_REG_MSR, &m) == 0 && io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 0, 1)) == 0) {
+  if (io_in(f, ISA8888_FDC_REG_MSR, &m) == 0 && io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 0, 1)) == 0 &&
+      io_in(f, ISA8888_FDC_REG_MSR, &m) == 0) { /* a read after the write */
     f->motor = 0;
     ++f->st.motor_offs;
   }
@@ -624,8 +860,8 @@ void isa8888_floppy_destroy(isa8888_floppy *f)
   if (!f)
     return;
   if (!f->stopped && f->motor)
-    if (io_in(f, ISA8888_FDC_REG_MSR, &m) == 0)
-      io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 0, 1));
+    if (io_in(f, ISA8888_FDC_REG_MSR, &m) == 0 && io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 0, 1)) == 0)
+      io_in(f, ISA8888_FDC_REG_MSR, &m); /* a read after the write */
   free(f);
 }
 

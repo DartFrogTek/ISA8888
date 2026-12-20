@@ -155,6 +155,45 @@ int isa8888_fdc_cmd_read_sector(uint8_t out[9], uint32_t drive, uint32_t cylinde
     return isa8888_fdc_cmd_read_data(out, drive, cylinder, head, sector, sector, gap);
 }
 
+int isa8888_fdc_cmd_write_data(uint8_t out[9], uint32_t drive, uint32_t cylinder, uint32_t head,
+                               uint32_t first_sector, uint32_t eot, uint8_t gap)
+{
+    isa8888_fdc_cmd_read_data(out, drive, cylinder, head, first_sector, eot, gap);
+    out[0] = ISA8888_FDC_CMD_WRITE_DATA_1T;
+    return 9;
+}
+
+int isa8888_fdc_cmd_format_track(uint8_t out[6], uint32_t drive, uint32_t head, uint32_t sectors,
+                                 uint8_t gap, uint8_t fill)
+{
+    out[0] = ISA8888_FDC_CMD_FORMAT_TRACK;
+    out[1] = isa8888_fdc_head_drive(head, drive);
+    out[2] = ISA8888_FDC_SIZE_CODE_512;
+    out[3] = (uint8_t)sectors;
+    out[4] = gap;
+    out[5] = fill;
+    return 6;
+}
+
+uint32_t isa8888_fdc_format_ids(uint8_t *out, uint32_t cylinder, uint32_t head, uint32_t sectors)
+{
+    uint32_t s;
+    for (s = 0; s < sectors; ++s) {
+        out[s * 4u] = (uint8_t)cylinder;
+        out[s * 4u + 1u] = (uint8_t)head;
+        out[s * 4u + 2u] = (uint8_t)(s + 1u);
+        out[s * 4u + 3u] = ISA8888_FDC_SIZE_CODE_512;
+    }
+    return sectors * 4u;
+}
+
+int isa8888_fdc_cmd_sense_drive(uint8_t out[2], uint32_t drive, uint32_t head)
+{
+    out[0] = ISA8888_FDC_CMD_SENSE_DRIVE;
+    out[1] = isa8888_fdc_head_drive(head, drive);
+    return 2;
+}
+
 uint8_t isa8888_fdc_dor(uint32_t drive, int motor_on, int dma_irq_gate)
 {
     uint8_t v = (uint8_t)(ISA8888_FDC_DOR_RESET | (drive & ISA8888_FDC_DOR_DRIVE_MASK));

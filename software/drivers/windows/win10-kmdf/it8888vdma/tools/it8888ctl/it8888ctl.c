@@ -14,6 +14,15 @@
 /* Floppy controller logic shared with the dftfdc driver (geometry, C/H/S,
    command bytes): compiled into this file, so the build needs no new source. */
 #include "../../../../../../core/fdc/fdc.c"
+/* The PCI path to the IT8888 (bridge-path, bridge-open, alias): shared with the driver and it8dos. */
+#include "../../../../../../core/hw/pci_path.c"
+/* IT8888 config values (positive decode windows): core hw/it8888_cfg.c */
+#include "../../../../../../core/hw/it8888_cfg.c"
+/* The core floppy engine and its backend: it8888ctl_core.c (its own translation unit). */
+#include "it8888ctl_core.h"
+/* GF1 and PicoGUS register access, DRAM peek/poke: core cards/isa8888_gf1.c,
+   on the port IOCTLs of this tool's handle (gb below). */
+#include "../../../../../../core/cards/isa8888_gf1.c"
 
 static uint32_t u32(const char *s) { return (uint32_t)strtoul(s, NULL, 0); }
 /* Rule 6 (2026-12-12, boots 17:27-18:30): a config cycle, or any access that
@@ -486,6 +495,41 @@ static int cmd_cfgwrite(HANDLE h, int ac, char **av) {
     return 1;
   return 0;
 }
+/*
+ * window <reg> <base> <bytes> [fast|medium|slow]
+ * One IT8888 positive decode window (58h-6Ch) from core isa8888_cfg_pos_decode,
+ * written as cfgwrite <reg> 4 <word> would (the driver writes fast as slow
+ * behind an ASM1083).  `window 0x60 0x87F0 8` is cfgwrite 0x60 4 0xE30087F0.
+ */
+static int cmd_window(HANDLE h, int ac, char **av) {
+  uint32_t reg, base, bytes, word;
+  uint8_t sz = 0, speed = ISA8888_POS_IO_SPEED_FAST;
+  char *w[5], val[16];
+  if (ac < 5) {
+    puts("window <reg 58|5C|60|64|68|6C> <base> <bytes 1-32768, power of 2> [fast|medium|slow]");
+    puts("example: window 0x60 0x87F0 8   (FDC 3F0h-3F7h at 87F0h: cfgwrite 0x60 4 0xE30087F0)");
+    return 2;
+  }
+  reg = u32(av[2]); base = u32(av[3]); bytes = u32(av[4]);
+  if (ac > 5) {
+    if (!_stricmp(av[5], "fast")) speed = 3;
+    else if (!_stricmp(av[5], "medium")) speed = 2;
+    else if (!_stricmp(av[5], "slow")) speed = 1;
+    else { fprintf(stderr, "speed must be fast, medium or slow, got '%s'\n", av[5]); return 2; }
+  }
+  while (sz < 16 && (1ul << sz) < bytes) sz++;
+  if (reg < 0x58 || reg > 0x6C || (reg & 3) || base > 0xFFFF || bytes == 0 || bytes > 32768 ||
+      (1ul << sz) != bytes || (base & (bytes - 1))) {
+    fprintf(stderr, "window: reg must be 58h-6Ch (dword), bytes a power of 2 up to 32768, base a multiple of bytes\n");
+    return 2;
+  }
+  word = isa8888_cfg_pos_decode((uint16_t)base, sz, speed, 0);
+  printf("window %02X: %04X-%04X %s -> %08X\n", (unsigned)reg, (unsigned)base,
+         (unsigned)(base + bytes - 1), speed == 3 ? "fast" : speed == 2 ? "medium" : "slow", (unsigned)word);
+  snprintf(val, sizeof val, "0x%08X", (unsigned)word);
+  w[0] = av[0]; w[1] = "cfgwrite"; w[2] = av[2]; w[3] = "4"; w[4] = val;
+  return cmd_cfgwrite(h, 5, w);
+}
 static int cmd_in(HANDLE h, int ac, char **av) {
   if (ac < 4) {
     puts("in <port> <width>");
@@ -766,43 +810,6 @@ enum {
     IT8888CTL_DDMA_REG_MASTERCLR = 0x0D,
     IT8888CTL_DDMA_REG_MASK      = 0x0F
 };
-static int cmd_ddma_probe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("ddma-probe <channel>");
-        return 2;
-    }
-
-    IT8888_DDMA_PROBE p;
-    memset(&p, 0, sizeof(p));
-    p.Channel = (uint8_t)u32(av[2]);
-    p.Count = 16;
-
-    DWORD r;
-    if (!ioctl(h, IOCTL_IT8888_DDMA_PROBE, &p, sizeof(p), &p, sizeof(p), &r))
-        return 1;
-
-    printf("ddma-probe ch=%u base=0x%04x count=%u\n", p.Channel, p.Base, p.Count);
-    for (uint32_t i = 0; i < p.Count; ++i) {
-        printf("  +0x%02x port=0x%04x value=0x%02x", i, p.Base + i, p.Values[i]);
-
-        if (i == IT8888CTL_DDMA_REG_ADDR0)      printf("  ADDR0");
-        else if (i == IT8888CTL_DDMA_REG_ADDR1) printf("  ADDR1");
-        else if (i == IT8888CTL_DDMA_REG_ADDR2) printf("  ADDR2");
-        else if (i == IT8888CTL_DDMA_REG_ADDR3) printf("  ADDR3");
-        else if (i == IT8888CTL_DDMA_REG_COUNT0) printf("  COUNT0");
-        else if (i == IT8888CTL_DDMA_REG_COUNT1) printf("  COUNT1");
-        else if (i == IT8888CTL_DDMA_REG_COMMAND) printf("  COMMAND/STATUS?");
-        else if (i == IT8888CTL_DDMA_REG_REQUEST) printf("  REQUEST");
-        else if (i == IT8888CTL_DDMA_REG_MODE) printf("  MODE");
-        else if (i == IT8888CTL_DDMA_REG_MASTERCLR) printf("  MASTERCLR");
-        else if (i == IT8888CTL_DDMA_REG_MASK) printf("  MASK");
-
-        printf("\n");
-    }
-
-    return 0;
-}
 
 static uint16_t rd16u(const uint8_t *p, uint32_t off)
 {
@@ -1021,6 +1028,19 @@ static int port_in8(HANDLE h, uint16_t port, uint8_t *value)
     return 0;
 }
 
+/* The service contract for core cards/isa8888_gf1.c on handle h: byte port
+   I/O through IOCTL_IT8888_PORT_READ/WRITE (port_in8/port_out8, 1 = failed). */
+static int gb_rd(void *c, uint16_t port, uint8_t *v) { return port_in8((HANDLE)c, port, v); }
+static int gb_wr(void *c, uint16_t port, uint8_t v) { return port_out8((HANDLE)c, port, v); }
+static const isa8888_backend *gb(HANDLE h)
+{
+    static isa8888_backend be;
+    be.ctx = h;
+    be.port_read = gb_rd;
+    be.port_write = gb_wr;
+    return &be;
+}
+
 static int port_out16_bytes(HANDLE h, uint16_t port, uint16_t value)
 {
     if (port_out8(h, port, (uint8_t)(value & 0xFFu))) return 1;
@@ -1037,36 +1057,10 @@ static int port_in16_bytes(HANDLE h, uint16_t port, uint16_t *value)
     return 0;
 }
 
-static int pgus_select(HANDLE h, uint16_t ctrl, uint8_t cmd)
-{
-    if (port_out8(h, ctrl, 0xCCu)) return 1;
-    if (port_out8(h, ctrl, cmd)) return 1;
-    return 0;
-}
 
-static int pgus_read8_value(HANDLE h, uint16_t ctrl, uint8_t cmd, uint8_t *value)
-{
-    if (pgus_select(h, ctrl, cmd)) return 1;
-    return port_in8(h, (uint16_t)(ctrl + 2), value);
-}
 
-static int pgus_write8_value(HANDLE h, uint16_t ctrl, uint8_t cmd, uint8_t value)
-{
-    if (pgus_select(h, ctrl, cmd)) return 1;
-    return port_out8(h, (uint16_t)(ctrl + 2), value);
-}
 
-static int pgus_read16_value(HANDLE h, uint16_t ctrl, uint8_t cmd, uint16_t *value)
-{
-    if (pgus_select(h, ctrl, cmd)) return 1;
-    return port_in16_bytes(h, (uint16_t)(ctrl + 1), value);
-}
 
-static int pgus_write16_value(HANDLE h, uint16_t ctrl, uint8_t cmd, uint16_t value)
-{
-    if (pgus_select(h, ctrl, cmd)) return 1;
-    return port_out16_bytes(h, (uint16_t)(ctrl + 1), value);
-}
 
 static int pgus_print_string(HANDLE h, uint16_t ctrl, uint8_t cmd, uint32_t count)
 {
@@ -1075,7 +1069,7 @@ static int pgus_print_string(HANDLE h, uint16_t ctrl, uint8_t cmd, uint32_t coun
     if (n > 255) n = 255;
     memset(s, 0, sizeof(s));
 
-    if (pgus_select(h, ctrl, cmd)) return 1;
+    if (isa8888_pgus_select(gb(h), ctrl, cmd)) return 1;
 
     printf("pgus string cmd=0x%02x ctrl=0x%04x count=%u\n", cmd, ctrl, n);
     printf("hex:");
@@ -1090,14 +1084,6 @@ static int pgus_print_string(HANDLE h, uint16_t ctrl, uint8_t cmd, uint32_t coun
     return 0;
 }
 
-static int cmd_pgus_protocol(HANDLE h, int ac, char **av)
-{
-    uint16_t ctrl = pgus_ctrl_alias(ac, av, 2);
-    uint8_t v = 0;
-    if (pgus_read8_value(h, ctrl, PGUS_CMD_PROTOCOL, &v)) return 1;
-    printf("pgus protocol ctrl=0x%04x value=0x%02x (%u)\n", ctrl, v, v);
-    return 0;
-}
 
 static int cmd_pgus_fwstring(HANDLE h, int ac, char **av)
 {
@@ -1106,12 +1092,6 @@ static int cmd_pgus_fwstring(HANDLE h, int ac, char **av)
     return pgus_print_string(h, ctrl, PGUS_CMD_FWSTRING, count);
 }
 
-static int cmd_pgus_magic(HANDLE h, int ac, char **av)
-{
-    uint32_t count = (ac > 2) ? u32(av[2]) : 16;
-    uint16_t ctrl = pgus_ctrl_alias(ac, av, 3);
-    return pgus_print_string(h, ctrl, PGUS_CMD_MAGIC, count);
-}
 
 static int cmd_pgus_read8(HANDLE h, int ac, char **av)
 {
@@ -1124,7 +1104,7 @@ static int cmd_pgus_read8(HANDLE h, int ac, char **av)
     uint32_t count = (ac > 3) ? u32(av[3]) : 1;
     uint16_t ctrl = pgus_ctrl_alias(ac, av, 4);
 
-    if (pgus_select(h, ctrl, cmd)) return 1;
+    if (isa8888_pgus_select(gb(h), ctrl, cmd)) return 1;
 
     printf("pgus-read8 cmd=0x%02x ctrl=0x%04x count=%u\n", cmd, ctrl, count);
     for (uint32_t i = 0; i < count; i++) {
@@ -1149,325 +1129,38 @@ static int cmd_pgus_write8(HANDLE h, int ac, char **av)
     uint8_t value = (uint8_t)u32(av[3]);
     uint16_t ctrl = pgus_ctrl_alias(ac, av, 4);
 
-    if (pgus_write8_value(h, ctrl, cmd, value)) return 1;
+    if (isa8888_pgus_write8(gb(h), ctrl, cmd, value)) return 1;
     printf("pgus-write8 cmd=0x%02x value=0x%02x ctrl=0x%04x\n", cmd, value, ctrl);
     return 0;
 }
 
-static int cmd_pgus_write16(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("pgus-write16 <cmd> <value> [ctrl_alias]");
-        return 2;
-    }
 
-    uint8_t cmd = (uint8_t)u32(av[2]);
-    uint16_t value = (uint16_t)u32(av[3]);
-    uint16_t ctrl = pgus_ctrl_alias(ac, av, 4);
 
-    if (pgus_write16_value(h, ctrl, cmd, value)) return 1;
-    printf("pgus-write16 cmd=0x%02x value=0x%04x ctrl=0x%04x (byte writes)\n", cmd, value, ctrl);
-    return 0;
-}
 
-static int cmd_pgus_gus_get(HANDLE h, int ac, char **av)
-{
-    uint16_t ctrl = pgus_ctrl_alias(ac, av, 2);
-    uint16_t gusport = 0;
-    uint8_t gusbuf = 0, gusdma = 0, gus44k = 0, gusvol = 0, mainvol = 0;
 
-    if (pgus_read16_value(h, ctrl, PGUS_CMD_GUSPORT, &gusport)) return 1;
-    if (pgus_read8_value(h, ctrl, PGUS_CMD_GUSBUF, &gusbuf)) return 1;
-    if (pgus_read8_value(h, ctrl, PGUS_CMD_GUSDMA, &gusdma)) return 1;
-    if (pgus_read8_value(h, ctrl, PGUS_CMD_GUS44K, &gus44k)) return 1;
-    if (pgus_read8_value(h, ctrl, PGUS_CMD_GUSVOL, &gusvol)) return 1;
-    if (pgus_read8_value(h, ctrl, PGUS_CMD_MAINVOL, &mainvol)) return 1;
 
-    printf("PicoGUS GUS settings ctrl=0x%04x\n", ctrl);
-    printf(" gusport=0x%04x\n", gusport);
-    printf(" gusbuf=%u\n", gusbuf);
-    printf(" gusdma_interval_us=%u\n", gusdma);
-    printf(" gus44k=%u\n", gus44k);
-    printf(" gusvol=%u\n", gusvol);
-    printf(" mainvol=%u\n", mainvol);
-    puts(" note: pgusinit only sets GUS base/buffer/dma-interval/44k/vol here; GUS IRQ/DMA channel use ULTRASND/jumpers.");
-    return 0;
-}
-
-static int cmd_pgus_gus_set(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("pgus-gus-set <gusport> [gusbuf] [gusdma_interval_us] [force44k] [gusvol] [ctrl_alias]");
-        return 2;
-    }
-
-    uint16_t ctrl = (uint16_t)((ac > 7) ? u32(av[7]) : PGUS_DEFAULT_CTRL_ALIAS);
-    uint16_t gusport = (uint16_t)u32(av[2]);
-
-    if (pgus_write16_value(h, ctrl, PGUS_CMD_GUSPORT, gusport)) return 1;
-    printf("set gusport=0x%04x\n", gusport);
-
-    if (ac > 3) {
-        uint8_t v = (uint8_t)u32(av[3]);
-        if (pgus_write8_value(h, ctrl, PGUS_CMD_GUSBUF, v)) return 1;
-        printf("set gusbuf=%u\n", v);
-    }
-    if (ac > 4) {
-        uint8_t v = (uint8_t)u32(av[4]);
-        if (pgus_write8_value(h, ctrl, PGUS_CMD_GUSDMA, v)) return 1;
-        printf("set gusdma_interval_us=%u\n", v);
-    }
-    if (ac > 5) {
-        uint8_t v = (uint8_t)u32(av[5]);
-        if (pgus_write8_value(h, ctrl, PGUS_CMD_GUS44K, v)) return 1;
-        printf("set gus44k=%u\n", v);
-    }
-    if (ac > 6) {
-        uint8_t v = (uint8_t)u32(av[6]);
-        if (pgus_write8_value(h, ctrl, PGUS_CMD_GUSVOL, v)) return 1;
-        printf("set gusvol=%u\n", v);
-    }
-
-    puts("set done; run pgus-gus-get to verify.");
-    return 0;
-}
-
-static int gus_probe_core(HANDLE h, uint16_t base, int do_reset)
-{
-    uint8_t v = 0;
-
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x43)) return 1;
-    if (port_out16_bytes(h, (uint16_t)(base + 0x104), 0x0000)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x44)) return 1;
-    if (port_out16_bytes(h, (uint16_t)(base + 0x104), 0x0000)) return 1;
-
-    if (port_out8(h, (uint16_t)(base + 0x107), 0xDD)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x107), &v)) return 1;
-
-    printf("gus-probe base=0x%04x test-read=0x%02x %s\n",
-           base, v, (v == 0xDD) ? "OK" : "FAIL");
-
-    if (do_reset) {
-        puts("gus-reset: enabling IRQ latch/master reset run bit like pgusinit");
-        if (port_out8(h, base, 0x08)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x103), 0x4C)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x105), 0x01)) return 1;
-    }
-
-    return (v == 0xDD) ? 0 : 1;
-}
-
-static int cmd_gus_probe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-probe <gus_alias_base>");
-        return 2;
-    }
-    return gus_probe_core(h, (uint16_t)u32(av[2]), 0);
-}
-
-static int cmd_gus_reset(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-reset <gus_alias_base>");
-        return 2;
-    }
-    return gus_probe_core(h, (uint16_t)u32(av[2]), 1);
-}
 
 /* ------------------------------------------------------------------------- */
 /* Safer GUS register helpers                                                 */
 /* ------------------------------------------------------------------------- */
 
-static int gus_reg_select(HANDLE h, uint16_t base, uint8_t reg)
-{
-    return port_out8(h, (uint16_t)(base + 0x103), reg);
-}
 
-static int gus_reg_read8(HANDLE h, uint16_t base, uint8_t reg, uint8_t *value)
-{
-    if (gus_reg_select(h, base, reg)) return 1;
-    return port_in8(h, (uint16_t)(base + 0x105), value);
-}
 
-static int gus_reg_write8(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    if (gus_reg_select(h, base, reg)) return 1;
-    return port_out8(h, (uint16_t)(base + 0x105), value);
-}
 
-static int cmd_gus_reg_read(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-reg-read <gus_alias_base> <reg>");
-        return 2;
-    }
 
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint8_t reg = (uint8_t)u32(av[3]);
-    uint8_t value = 0;
 
-    if (gus_reg_read8(h, base, reg, &value)) return 1;
 
-    printf("gus-reg-read base=0x%04x reg=0x%02x value=0x%02x\n", base, reg, value);
-    return 0;
-}
 
-static int cmd_gus_reg_write(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-reg-write <gus_alias_base> <reg> <value>");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint8_t reg = (uint8_t)u32(av[3]);
-    uint8_t value = (uint8_t)u32(av[4]);
-
-    if (gus_reg_write8(h, base, reg, value)) return 1;
-
-    printf("gus-reg-write base=0x%04x reg=0x%02x value=0x%02x\n", base, reg, value);
-    return 0;
-}
-
-static int cmd_gus_reg_probe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-reg-probe <gus_alias_base>");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint8_t v = 0;
-
-    /*
-        Scratch-style test known to work from pgusinit:
-          select 0x43, clear address low
-          select 0x44, clear address high
-          write/read 0xDD at base+0x107
-    */
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x43)) return 1;
-    if (port_out16_bytes(h, (uint16_t)(base + 0x104), 0x0000)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x44)) return 1;
-    if (port_out16_bytes(h, (uint16_t)(base + 0x104), 0x0000)) return 1;
-
-    if (port_out8(h, (uint16_t)(base + 0x107), 0xDD)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x107), &v)) return 1;
-
-    printf("gus-reg-probe base=0x%04x scratch=0x%02x %s\n",
-           base, v, (v == 0xDD) ? "OK" : "FAIL");
-
-    return (v == 0xDD) ? 0 : 1;
-}
-
-static int cmd_gus_reg_reset_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-reg-reset-safe <gus_alias_base>");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint8_t v = 0;
-
-    /*
-        This exactly matches the manual sequence that succeeded:
-          out base, 0x08
-          select 0x4C
-          write 0x01 to selected register's high/data byte at base+0x105
-          read it back
-    */
-    if (port_out8(h, base, 0x08)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x4C)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x105), 0x01)) return 1;
-    Sleep(20);
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x4C)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &v)) return 1;
-
-    printf("gus-reg-reset-safe base=0x%04x master-reset-readback=0x%02x %s\n",
-           base, v, (v == 0x01) ? "OK" : "CHECK");
-
-    return 0;
-}
-
-static int cmd_gus_map_test(HANDLE h, int ac, char **av)
-{
-    (void)h; (void)ac; (void)av;
-    puts("Known-good GUS mapping for this IT8888 setup:");
-    puts("  bridge-iowin 0 28 3 0x8000 0x8fff");
-    puts("  bridge-iowin 3 0 0 0x8000 0x8fff");
-    puts("  cfgwrite 0x5C 4 0xe3008340   # GUS +0x100 regs");
-    puts("  cfgwrite 0x60 4 0xe2008240   # GUS base");
-    puts("  gus-reg-probe 0x8240");
-    puts("  gus-reg-reset-safe 0x8240");
-    puts("Restore PicoGUS control:");
-    puts("  cfgwrite 0x60 4 0xe20081d0");
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* GUS DMA-oriented selected register helpers                                 */
 /* ------------------------------------------------------------------------- */
 
-static int gus_selected_reg_write16_value(HANDLE h, uint16_t base, uint8_t reg, uint16_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    return port_out16_bytes(h, (uint16_t)(base + 0x104), value);
-}
 
-static int gus_selected_reg_read16_value(HANDLE h, uint16_t base, uint8_t reg, uint16_t *value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    return port_in16_bytes(h, (uint16_t)(base + 0x104), value);
-}
 
-static int gus_selected_reg_write8_value(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    return port_out8(h, (uint16_t)(base + 0x105), value);
-}
 
-static int gus_selected_reg_read8_value(HANDLE h, uint16_t base, uint8_t reg, uint8_t *value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    return port_in8(h, (uint16_t)(base + 0x105), value);
-}
 
-static int cmd_gus_reg_read16(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-reg-read16 <gus_alias_base> <reg>");
-        return 2;
-    }
 
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint8_t reg = (uint8_t)u32(av[3]);
-    uint16_t value = 0;
-
-    if (gus_selected_reg_read16_value(h, base, reg, &value)) return 1;
-
-    printf("gus-reg-read16 base=0x%04x reg=0x%02x value=0x%04x\n",
-           base, reg, value);
-    return 0;
-}
-
-static int cmd_gus_reg_write16(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-reg-write16 <gus_alias_base> <reg> <value>");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint8_t reg = (uint8_t)u32(av[3]);
-    uint16_t value = (uint16_t)u32(av[4]);
-
-    if (gus_selected_reg_write16_value(h, base, reg, value)) return 1;
-
-    printf("gus-reg-write16 base=0x%04x reg=0x%02x value=0x%04x\n",
-           base, reg, value);
-    return 0;
-}
 
 static int gus_dma_kick_once(HANDLE h, uint16_t base, uint16_t dram_addr, uint8_t ctrl, uint32_t settle_ms)
 {
@@ -1483,17 +1176,17 @@ static int gus_dma_kick_once(HANDLE h, uint16_t base, uint16_t dram_addr, uint8_
 
         This does NOT touch IT8888/DDMA directly. Arm DDMA first using ddma-arm.
     */
-    if (gus_selected_reg_write16_value(h, base, 0x42, dram_addr)) return 1;
-    if (gus_selected_reg_read16_value(h, base, 0x42, &addr_back_before)) return 1;
-    if (gus_selected_reg_read8_value(h, base, 0x41, &ctrl_before)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x42, dram_addr)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x42, &addr_back_before)) return 1;
+    if (isa8888_gf1_read8(gb(h), base, 0x41, &ctrl_before)) return 1;
 
-    if (gus_selected_reg_write8_value(h, base, 0x41, ctrl)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x41, ctrl)) return 1;
 
     if (settle_ms)
         Sleep(settle_ms);
 
-    if (gus_selected_reg_read8_value(h, base, 0x41, &ctrl_after)) return 1;
-    if (gus_selected_reg_read16_value(h, base, 0x42, &addr_back_after)) return 1;
+    if (isa8888_gf1_read8(gb(h), base, 0x41, &ctrl_after)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x42, &addr_back_after)) return 1;
 
     printf("gus-dma-kick base=0x%04x dram=0x%04x ctrl=0x%02x settle=%ums\n",
            base, dram_addr, ctrl, settle_ms);
@@ -1520,344 +1213,34 @@ static int cmd_gus_dma_kick(HANDLE h, int ac, char **av)
     return gus_dma_kick_once(h, base, dram_addr, ctrl, settle_ms);
 }
 
-static int cmd_gus_dma_sweep(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-dma-sweep <gus_alias_base> <dram_addr16> <ctrl0> [ctrl1 ...]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint16_t dram_addr = (uint16_t)u32(av[3]);
-
-    for (int i = 4; i < ac; i++) {
-        uint8_t ctrl = (uint8_t)u32(av[i]);
-        printf("---- sweep ctrl=0x%02x ----\n", ctrl);
-        if (gus_dma_kick_once(h, base, dram_addr, ctrl, 100))
-            return 1;
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* DDMA/GUS DMA observability helpers                                         */
-/* ------------------------------------------------------------------------- */
 
-static uint16_t ddma_guess_base_for_channel(unsigned ch)
-{
-    /*
-        Current IT8888 init layout observed repeatedly:
-          ch0=0x8380 ch1=0x8390 ch2=0x83a0 ch3=0x83b0
-          ch4 unused/8237 cascade
-          ch5=0x83d0 ch6=0x83e0 ch7=0x83f0
-    */
-    if (ch <= 3) return (uint16_t)(0x8380u + ch * 0x10u);
-    if (ch >= 5 && ch <= 7) return (uint16_t)(0x8380u + ch * 0x10u);
-    return 0;
-}
 
-static const char *ddma_off_name(unsigned off)
-{
-    switch (off) {
-    case 0x00: return "ADDR0";
-    case 0x01: return "ADDR1";
-    case 0x02: return "ADDR2";
-    case 0x03: return "ADDR3";
-    case 0x04: return "COUNT0";
-    case 0x05: return "COUNT1";
-    case 0x08: return "CMD/STATUS";
-    case 0x09: return "REQUEST";
-    case 0x0b: return "MODE";
-    case 0x0d: return "MASTERCLR";
-    case 0x0f: return "MASK";
-    default: return "";
-    }
-}
 
-static int ddma_probe_one_channel(HANDLE h, unsigned ch)
-{
-    uint16_t base = ddma_guess_base_for_channel(ch);
-    if (!base) {
-        printf("ch%u base=0000 skipped\n", ch);
-        return 0;
-    }
 
-    printf("ch%u base=0x%04x:", ch, base);
 
-    for (unsigned off = 0; off < 0x10; off++) {
-        uint8_t v = 0;
-        if (port_in8(h, (uint16_t)(base + off), &v)) {
-            printf(" +%02x=ERR\n", off);
-            return 1;
-        }
-        printf(" %02x", v);
-    }
 
-    printf("  labels: +08=%s +09=%s +0b=%s +0f=%s\n",
-           ddma_off_name(0x08), ddma_off_name(0x09),
-           ddma_off_name(0x0b), ddma_off_name(0x0f));
-    return 0;
-}
-
-static int ddma_probe_all_once(HANDLE h)
-{
-    for (unsigned ch = 0; ch <= 7; ch++) {
-        if (ch == 4) continue;
-        if (ddma_probe_one_channel(h, ch)) return 1;
-    }
-    return 0;
-}
-
-static int cmd_ddma_probe_all(HANDLE h, int ac, char **av)
-{
-    /* DISABLED_BY_SAFE_CH_ONLY_PATCH */
-    (void)h; (void)ac; (void)av;
-    puts("ddma-probe-all disabled: unsafe broad DDMA reads can hang this machine. Use ddma-probe-ch-safe 1.");
-    return 2;
-
-    uint32_t loops = (ac > 2) ? u32(av[2]) : 1;
-    uint32_t delay_ms = (ac > 3) ? u32(av[3]) : 0;
-
-    for (uint32_t i = 0; i < loops; i++) {
-        if (loops > 1) printf("---- ddma-probe-all loop %u/%u ----\n", i + 1, loops);
-        if (ddma_probe_all_once(h)) return 1;
-        if (delay_ms && i + 1 < loops) Sleep(delay_ms);
-    }
-
-    return 0;
-}
-
-static int cmd_gus_dma_status_loop(HANDLE h, int ac, char **av)
-{
-    /* DISABLED_BY_SAFE_CH_ONLY_PATCH */
-    (void)h; (void)ac; (void)av;
-    puts("gus-dma-status-loop disabled: unsafe all-channel loop. Use explicit gus-reg-read plus ddma-probe-ch-safe 1.");
-    return 2;
-
-    if (ac < 3) {
-        puts("gus-dma-status-loop <gus_alias_base> [loops] [delay_ms]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t loops = (ac > 3) ? u32(av[3]) : 10;
-    uint32_t delay_ms = (ac > 4) ? u32(av[4]) : 100;
-
-    for (uint32_t i = 0; i < loops; i++) {
-        uint8_t ctrl = 0;
-        uint16_t addr = 0;
-
-        if (gus_selected_reg_read8_value(h, base, 0x41, &ctrl)) return 1;
-        if (gus_selected_reg_read16_value(h, base, 0x42, &addr)) return 1;
-
-        printf("---- loop %u/%u: gus reg41=0x%02x reg42=0x%04x ----\n",
-               i + 1, loops, ctrl, addr);
-
-        if (ddma_probe_all_once(h)) return 1;
-
-        if (delay_ms && i + 1 < loops) Sleep(delay_ms);
-    }
-
-    return 0;
-}
-
-static int cmd_gus_ddma_sweep_watch(HANDLE h, int ac, char **av)
-{
-    /* DISABLED_BY_SAFE_CH_ONLY_PATCH */
-    (void)h; (void)ac; (void)av;
-    puts("gus-ddma-sweep-watch disabled: unsafe all-channel probe. Use gus-ddma-sweep-watch-ch 1 ...");
-    return 2;
-
-    if (ac < 5) {
-        puts("gus-ddma-sweep-watch <gus_alias_base> <dram_addr16> <ctrl0> [ctrl1 ...]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint16_t dram_addr = (uint16_t)u32(av[3]);
-
-    for (int i = 4; i < ac; i++) {
-        uint8_t ctrl = (uint8_t)u32(av[i]);
-
-        printf("========== ctrl=0x%02x: before ==========\n", ctrl);
-        if (ddma_probe_all_once(h)) return 1;
-
-        printf("========== ctrl=0x%02x: kick ==========\n", ctrl);
-        if (gus_dma_kick_once(h, base, dram_addr, ctrl, 100)) return 1;
-
-        printf("========== ctrl=0x%02x: after ==========\n", ctrl);
-        if (ddma_probe_all_once(h)) return 1;
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Safe channel-only DDMA observability                                       */
-/* ------------------------------------------------------------------------- */
 
-static uint16_t ddma_safe_base_for_channel(unsigned ch)
-{
-    /*
-        Current IT8888 init layout:
-          ch0=0x8380 ch1=0x8390 ch2=0x83a0 ch3=0x83b0
-          ch4 cascade/unused here
-          ch5=0x83d0 ch6=0x83e0 ch7=0x83f0
 
-        Do NOT use this to broad-scan all channels. Use only the known
-        hardware jumper channel. For current PicoGUS: DMA 1 => ch1.
-    */
-    if (ch <= 3) return (uint16_t)(0x8380u + ch * 0x10u);
-    if (ch >= 5 && ch <= 7) return (uint16_t)(0x8380u + ch * 0x10u);
-    return 0;
-}
 
-static int ddma_probe_ch_safe_once(HANDLE h, unsigned ch)
-{
-    uint16_t base = ddma_safe_base_for_channel(ch);
-    uint8_t v08 = 0, v09 = 0, v0b = 0, v0f = 0;
-
-    if (!base) {
-        printf("ddma-probe-ch-safe ch%u invalid/unsupported\n", ch);
-        return 2;
-    }
-
-    /*
-        Only these offsets are used. The earlier all-channel/full-window probe
-        hung the machine after GUS DMA ctrl=0x01 when it touched ch0.
-    */
-    if (port_in8(h, (uint16_t)(base + 0x08), &v08)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x09), &v09)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x0b), &v0b)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x0f), &v0f)) return 1;
-
-    printf("ddma-ch%u base=0x%04x cmd/status[08]=0x%02x request[09]=0x%02x mode[0b]=0x%02x mask[0f]=0x%02x\n",
-           ch, base, v08, v09, v0b, v0f);
-    return 0;
-}
-
-static int cmd_ddma_probe_ch_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("ddma-probe-ch-safe <ch> [loops] [delay_ms]");
-        return 2;
-    }
-
-    unsigned ch = (unsigned)u32(av[2]);
-    uint32_t loops = (ac > 3) ? u32(av[3]) : 1;
-    uint32_t delay_ms = (ac > 4) ? u32(av[4]) : 0;
-
-    for (uint32_t i = 0; i < loops; i++) {
-        if (loops > 1) printf("---- ddma-probe-ch-safe ch%u loop %u/%u ----\n", ch, i + 1, loops);
-        int rc = ddma_probe_ch_safe_once(h, ch);
-        if (rc) return rc;
-        if (delay_ms && i + 1 < loops) Sleep(delay_ms);
-    }
-
-    return 0;
-}
-
-static int cmd_gus_ddma_sweep_watch_ch(HANDLE h, int ac, char **av)
-{
-    if (ac < 6) {
-        puts("gus-ddma-sweep-watch-ch <ch> <gus_alias_base> <dram_addr16> <ctrl0> [ctrl1 ...]");
-        return 2;
-    }
-
-    unsigned ch = (unsigned)u32(av[2]);
-    uint16_t base = (uint16_t)u32(av[3]);
-    uint16_t dram_addr = (uint16_t)u32(av[4]);
-
-    if (!ddma_safe_base_for_channel(ch)) {
-        printf("gus-ddma-sweep-watch-ch: invalid ch%u\n", ch);
-        return 2;
-    }
-
-    for (int i = 5; i < ac; i++) {
-        uint8_t ctrl = (uint8_t)u32(av[i]);
-
-        printf("========== ch%u ctrl=0x%02x: before ==========\n", ch, ctrl);
-        if (ddma_probe_ch_safe_once(h, ch)) return 1;
-
-        printf("========== ch%u ctrl=0x%02x: kick ==========\n", ch, ctrl);
-        if (gus_dma_kick_once(h, base, dram_addr, ctrl, 100)) return 1;
-
-        printf("========== ch%u ctrl=0x%02x: after ==========\n", ch, ctrl);
-        if (ddma_probe_ch_safe_once(h, ch)) return 1;
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* GUS DRAM and simple voice test helpers                                     */
 /* ------------------------------------------------------------------------- */
 
-static int gus_dram_set_addr2(HANDLE h, uint16_t base, uint32_t addr)
-{
-    uint16_t lo = (uint16_t)(addr & 0xFFFFu);
-    uint16_t hi = (uint16_t)((addr >> 16) & 0xFFFFu);
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x43)) return 1;
-    if (port_out16_bytes(h, (uint16_t)(base + 0x104), lo)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x44)) return 1;
-    if (port_out16_bytes(h, (uint16_t)(base + 0x104), hi)) return 1;
-    return 0;
-}
 
-static int gus_dram_write8_2(HANDLE h, uint16_t base, uint32_t addr, uint8_t value)
-{
-    if (gus_dram_set_addr2(h, base, addr)) return 1;
-    return port_out8(h, (uint16_t)(base + 0x107), value);
-}
 
-static int gus_dram_read8_2(HANDLE h, uint16_t base, uint32_t addr, uint8_t *value)
-{
-    if (gus_dram_set_addr2(h, base, addr)) return 1;
-    return port_in8(h, (uint16_t)(base + 0x107), value);
-}
 
-static int gus_global_write16_2(HANDLE h, uint16_t base, uint8_t reg, uint16_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    return port_out16_bytes(h, (uint16_t)(base + 0x104), value);
-}
 
-static int gus_global_write8_high_2(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    return port_out8(h, (uint16_t)(base + 0x105), value);
-}
 
-static int gus_select_voice_2(HANDLE h, uint16_t base, uint8_t voice)
-{
-    return port_out8(h, (uint16_t)(base + 0x102), voice);
-}
 
-static uint16_t gus_lsw_addr_2(uint32_t addr) { return (uint16_t)(addr & 0xFFE0u); }
-static uint16_t gus_msw_addr_2(uint32_t addr) { return (uint16_t)((addr >> 16) & 0x1FFFu); }
 
-static int cmd_gus_dram_poke(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) { puts("gus-dram-poke <gus_alias_base> <addr> <value>"); return 2; }
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = u32(av[3]);
-    uint8_t value = (uint8_t)u32(av[4]);
-    if (gus_dram_write8_2(h, base, addr, value)) return 1;
-    printf("gus-dram-poke base=0x%04x addr=0x%06x value=0x%02x\n", base, addr, value);
-    return 0;
-}
 
-static int cmd_gus_dram_peek(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) { puts("gus-dram-peek <gus_alias_base> <addr>"); return 2; }
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = u32(av[3]);
-    uint8_t value = 0;
-    if (gus_dram_read8_2(h, base, addr, &value)) return 1;
-    printf("gus-dram-peek base=0x%04x addr=0x%06x value=0x%02x\n", base, addr, value);
-    return 0;
-}
 
 static int cmd_gus_dram_dump(HANDLE h, int ac, char **av)
 {
@@ -1872,7 +1255,7 @@ static int cmd_gus_dram_dump(HANDLE h, int ac, char **av)
         char ascii[17]; memset(ascii, 0, sizeof(ascii));
         for (uint32_t i = 0; i < 16 && row + i < count; i++) {
             uint8_t v = 0;
-            if (gus_dram_read8_2(h, base, addr + row + i, &v)) return 1;
+            if (isa8888_gf1_peek(gb(h), base, addr + row + i, &v)) return 1;
             printf(" %02x", v);
             ascii[i] = (v >= 32 && v < 127) ? (char)v : '.';
         }
@@ -1881,71 +1264,9 @@ static int cmd_gus_dram_dump(HANDLE h, int ac, char **av)
     return 0;
 }
 
-static int cmd_gus_dram_fill(HANDLE h, int ac, char **av)
-{
-    if (ac < 6) { puts("gus-dram-fill <gus_alias_base> <addr> <count> <value>"); return 2; }
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = u32(av[3]);
-    uint32_t count = u32(av[4]);
-    uint8_t value = (uint8_t)u32(av[5]);
-    if (count > 65536) count = 65536;
-    if (gus_dram_set_addr2(h, base, addr)) return 1;
-    for (uint32_t i = 0; i < count; i++) if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    printf("gus-dram-fill base=0x%04x addr=0x%06x count=%u value=0x%02x\n", base, addr, count, value);
-    return 0;
-}
 
-static int cmd_gus_dram_ramp(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) { puts("gus-dram-ramp <gus_alias_base> <addr> <count>"); return 2; }
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = u32(av[3]);
-    uint32_t count = u32(av[4]);
-    if (count > 65536) count = 65536;
-    if (gus_dram_set_addr2(h, base, addr)) return 1;
-    for (uint32_t i = 0; i < count; i++) if (port_out8(h, (uint16_t)(base + 0x107), (uint8_t)(i & 0xFFu))) return 1;
-    printf("gus-dram-ramp base=0x%04x addr=0x%06x count=%u\n", base, addr, count);
-    return 0;
-}
 
-static int gus_program_voice_2(HANDLE h, uint16_t base, uint32_t addr, uint32_t count)
-{
-    uint32_t start = addr;
-    uint32_t end = addr + ((count > 1) ? (count - 1) : 1);
-    if (gus_select_voice_2(h, base, 0)) return 1;
-    if (gus_global_write8_high_2(h, base, 0x00, 0x03)) return 1; /* stop voice */
-    if (gus_global_write8_high_2(h, base, 0x0D, 0x03)) return 1; /* stop ramp */
-    if (gus_global_write8_high_2(h, base, 0x0C, 0x08)) return 1; /* center pan */
-    if (gus_global_write16_2(h, base, 0x09, 0xE000)) return 1;  /* volume */
-    if (gus_global_write16_2(h, base, 0x02, gus_msw_addr_2(start))) return 1;
-    if (gus_global_write16_2(h, base, 0x03, gus_lsw_addr_2(start))) return 1;
-    if (gus_global_write16_2(h, base, 0x04, gus_msw_addr_2(end))) return 1;
-    if (gus_global_write16_2(h, base, 0x05, gus_lsw_addr_2(end))) return 1;
-    if (gus_global_write16_2(h, base, 0x0A, gus_msw_addr_2(start))) return 1;
-    if (gus_global_write16_2(h, base, 0x0B, gus_lsw_addr_2(start))) return 1;
-    if (gus_global_write16_2(h, base, 0x01, 0x0400)) return 1;  /* frequency trial */
-    if (gus_global_write8_high_2(h, base, 0x00, 0x00)) return 1; /* run */
-    return 0;
-}
 
-static int cmd_gus_voice_test(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) { puts("gus-voice-test <gus_alias_base> [addr] [count] [mode]"); return 2; }
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x0000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 256;
-    uint32_t mode = (ac > 5) ? u32(av[5]) : 1; /* 0=flat 0x80, 1=ramp */
-    if (count < 32) count = 32;
-    if (count > 65536) count = 65536;
-    if (gus_dram_set_addr2(h, base, addr)) return 1;
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t v = mode ? (uint8_t)(i & 0xFFu) : 0x80u;
-        if (port_out8(h, (uint16_t)(base + 0x107), v)) return 1;
-    }
-    if (gus_program_voice_2(h, base, addr, count)) return 1;
-    printf("gus-voice-test base=0x%04x addr=0x%06x count=%u mode=%u\n", base, addr, count, mode);
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Stronger GUS voice loop / audible square-wave tests                        */
@@ -1957,101 +1278,24 @@ static int cmd_gus_voice_test(HANDLE h, int ac, char **av)
 /* ------------------------------------------------------------------------- */
 
 /* GUS_DRAM_20BIT_ADDR_PATCH */
-/* GUS_DRAM_HIGH_ADDR_MODE3_CONFIRMED */
-static int gus_dram_set_addr(HANDLE h, uint16_t base, uint32_t addr)
-{
-    /*
-        Confirmed by gus-dram-hiaddr-mode-sweep-safe:
 
-          MODE 3 works:
-            0x43 low16, then 0x44 with high address byte in HIGH byte.
 
-        Readback after mode 3:
-            000000 -> 11
-            008000 -> 22
-            010000 -> 33
-            018000 -> 44
-            020000 -> 55
 
-        So:
-          reg 0x43 = addr[15:0]
-          reg 0x44 high byte = addr[23:16]
-          reg 0x44 low byte  = 0
-    */
-    uint16_t lo16 = (uint16_t)(addr & 0xFFFFu);
-    uint8_t hi8 = (uint8_t)((addr >> 16) & 0xFFu);
 
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x43)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x104), (uint8_t)(lo16 & 0xFFu))) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x105), (uint8_t)((lo16 >> 8) & 0xFFu))) return 1;
 
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x44)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x104), 0x00)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x105), hi8)) return 1;
-
-    return 0;
-}
-
-static int gus_global_write16(HANDLE h, uint16_t base, uint8_t reg, uint16_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    return port_out16_bytes(h, (uint16_t)(base + 0x104), value);
-}
-
-static int gus_global_write8_high(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    /*
-        Many byte-like GF1 global regs are consumed from the high byte of the
-        selected register data path, i.e. base+0x105.
-    */
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    return port_out8(h, (uint16_t)(base + 0x105), value);
-}
-
-static int gus_select_voice(HANDLE h, uint16_t base, uint8_t voice)
-{
-    /*
-        Current voice select is base+0x102.
-        For alias base 0x8240 -> 0x8342.
-    */
-    return port_out8(h, (uint16_t)(base + 0x102), voice);
-}
-
-static uint16_t gus_lsw_addr(uint32_t addr)
-{
-    /*
-        GF1 wave address low register ignores low 5 fractional bits in the
-        model we are matching, so keep bits 15:5.
-    */
-    return (uint16_t)(addr & 0xFFE0u);
-}
-
-static uint16_t gus_msw_addr(uint32_t addr)
-{
-    return (uint16_t)((addr >> 16) & 0x1FFFu);
-}
-static int gus_global_read16_diag(HANDLE h, uint16_t base, uint8_t reg, uint16_t *value)
-{
-    uint8_t lo = 0, hi = 0;
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi)) return 1;
-    *value = (uint16_t)(lo | ((uint16_t)hi << 8));
-    return 0;
-}
 
 static int gus_enable_dac_sequence(HANDLE h, uint16_t base)
 {
     uint8_t v = 0;
 
-    if (gus_global_write8_high(h, base, 0x4C, 0x00)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x4C, 0x00)) return 1;
     Sleep(20);
 
-    if (gus_global_write8_high(h, base, 0x0E, 0x0D)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x0E, 0x0D)) return 1;
 
-    if (gus_global_write8_high(h, base, 0x4C, 0x01)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x4C, 0x01)) return 1;
     Sleep(20);
-    if (gus_global_write8_high(h, base, 0x4C, 0x07)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x4C, 0x07)) return 1;
 
     if (port_out8(h, (uint16_t)(base + 0x103), 0x4C)) return 1;
     if (port_in8(h, (uint16_t)(base + 0x105), &v)) return 1;
@@ -2060,68 +1304,8 @@ static int gus_enable_dac_sequence(HANDLE h, uint16_t base)
     return 0;
 }
 
-static int cmd_gus_dram_square(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-dram-square <base> <addr> <count> [low] [high] [period]");
-        return 2;
-    }
 
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = u32(av[3]);
-    uint32_t count = u32(av[4]);
-    uint8_t low = (ac > 5) ? (uint8_t)u32(av[5]) : 0x00;
-    uint8_t high = (ac > 6) ? (uint8_t)u32(av[6]) : 0xFF;
-    uint32_t period = (ac > 7) ? u32(av[7]) : 32;
 
-    if (period < 2) period = 2;
-    if (count > 262144) count = 262144;
-
-    if (gus_dram_set_addr(h, base, addr)) return 1;
-
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t v = ((i / period) & 1) ? high : low;
-        if (port_out8(h, (uint16_t)(base + 0x107), v)) return 1;
-    }
-
-    printf("gus-dram-square base=0x%04x addr=0x%06x count=%u low=0x%02x high=0x%02x period=%u\n",
-           base, addr, count, low, high, period);
-    return 0;
-}
-
-static int gus_voice_dump_one(HANDLE h, uint16_t base, uint8_t voice)
-{
-    static const uint8_t regs[] = {
-        0x80,0x81,0x82,0x83,0x84,0x85,0x89,0x8A,0x8B,0x8C,0x8D
-    };
-    static const char *names[] = {
-        "ctrl","freq","start_msw","start_lsw","end_msw","end_lsw",
-        "vol","cur_msw","cur_lsw","pan","volctrl"
-    };
-
-    if (gus_select_voice(h, base, voice)) return 1;
-
-    printf("gus-voice-dump base=0x%04x voice=%u\n", base, voice);
-    for (unsigned i = 0; i < sizeof(regs)/sizeof(regs[0]); i++) {
-        uint16_t v = 0;
-        if (gus_global_read16_diag(h, base, regs[i], &v)) return 1;
-        printf("  reg 0x%02x %-9s = 0x%04x\n", regs[i], names[i], v);
-    }
-    return 0;
-}
-
-static int cmd_gus_voice_dump(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-voice-dump <base> [voice]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint8_t voice = (ac > 3) ? (uint8_t)u32(av[3]) : 0;
-
-    return gus_voice_dump_one(h, base, voice);
-}
 
 static int cmd_gus_voice_stop(HANDLE h, int ac, char **av)
 {
@@ -2133,161 +1317,17 @@ static int cmd_gus_voice_stop(HANDLE h, int ac, char **av)
     uint16_t base = (uint16_t)u32(av[2]);
     uint8_t voice = (ac > 3) ? (uint8_t)u32(av[3]) : 0;
 
-    if (gus_select_voice(h, base, voice)) return 1;
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
+    if (isa8888_gf1_voice(gb(h), base, voice)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x00, 0x03)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x0D, 0x03)) return 1;
 
     printf("gus-voice-stop base=0x%04x voice=%u\n", base, voice);
     return 0;
 }
 
-static int cmd_gus_voice_loop_test(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-voice-loop-test <base> [addr] [count] [freq] [pattern]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x4000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 32768;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0800;
-    const char *pattern = (ac > 6) ? av[6] : "square";
-
-    if (count < 64) count = 64;
-    if (count > 262144) count = 262144;
-
-    if (gus_enable_dac_sequence(h, base)) return 1;
-
-    if (gus_dram_set_addr(h, base, addr)) return 1;
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t v;
-        if (!_stricmp(pattern, "ramp")) {
-            v = (uint8_t)(i & 0xFFu);
-        } else if (!_stricmp(pattern, "alt")) {
-            v = (i & 1) ? 0xFF : 0x00;
-        } else {
-            v = ((i / 32u) & 1u) ? 0xFF : 0x00;
-        }
-        if (port_out8(h, (uint16_t)(base + 0x107), v)) return 1;
-    }
-
-    uint32_t start = addr;
-    uint32_t end = addr + count - 1;
-
-    if (gus_select_voice(h, base, 0)) return 1;
-
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    if (gus_global_write8_high(h, base, 0x0C, 0x08)) return 1;
-    if (gus_global_write16(h, base, 0x09, 0xF000)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x00)) return 1;
-
-    if (gus_global_write16(h, base, 0x02, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x03, gus_lsw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x04, gus_msw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x05, gus_lsw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x0A, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x0B, gus_lsw_addr(start))) return 1;
-
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-
-    if (gus_global_write8_high(h, base, 0x00, 0x08)) return 1;
-
-    printf("gus-voice-loop-test base=0x%04x addr=0x%06x count=%u freq=0x%04x pattern=%s\n",
-           base, addr, count, freq, pattern);
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    Sleep(200);
-    puts("after 200ms:");
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Known-good audible PicoGUS voice test                                      */
-/* ------------------------------------------------------------------------- */
-
-static int cmd_gus_audible_test(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-audible-test <base> [addr] [count] [freq]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x4000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 32768;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0800;
-
-    if (count < 256) count = 256;
-    if (count > 262144) count = 262144;
-
-    /*
-        This follows the manual sequence that produced sound:
-          - DAC reset sequence to 0x07
-          - load a loud-ish alternating/ramp-ish pattern
-          - stop wave/ramp
-          - set current address
-          - set current volume
-          - keep volume ramp stopped
-          - start looped voice
-    */
-    if (gus_enable_dac_sequence(h, base)) return 1;
-
-    if (gus_dram_set_addr(h, base, addr)) return 1;
-    for (uint32_t i = 0; i < count; i++) {
-        /*
-            Loud periodic pattern. Period 32 avoids ultrasonic-only output.
-            Use 0x00/0xff around unsigned midpoint.
-        */
-        uint8_t v = ((i / 32u) & 1u) ? 0xFF : 0x00;
-        if (port_out8(h, (uint16_t)(base + 0x107), v)) return 1;
-    }
-
-    uint32_t start = addr;
-    uint32_t end = addr + count - 1;
-
-    if (gus_select_voice(h, base, 0)) return 1;
-
-    /* Stop voice and volume ramp before programming. */
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /* Address window. */
-    if (gus_global_write16(h, base, 0x02, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x03, gus_lsw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x04, gus_msw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x05, gus_lsw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x0A, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x0B, gus_lsw_addr(start))) return 1;
-
-    /* Center pan, frequency, loud current volume. */
-    if (gus_global_write8_high(h, base, 0x0C, 0x08)) return 1;
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write16(h, base, 0x09, 0xF000)) return 1;
-
-    /*
-        Critical fix: leave volume ramp stopped AFTER writing volume.
-        Manual proof: 0x89 stayed 0xF000, 0x8D stayed 0x0300, and sound was heard.
-    */
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /* Start voice with loop bit set, stop bit clear. */
-    if (gus_global_write8_high(h, base, 0x00, 0x08)) return 1;
-
-    printf("gus-audible-test base=0x%04x addr=0x%06x count=%u freq=0x%04x\n",
-           base, addr, count, freq);
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    Sleep(200);
-    puts("after 200ms:");
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Tiny WAV loader/player for PicoGUS                                         */
@@ -2408,342 +1448,20 @@ static int wav_read_info(const char *path, GUS_WAV_INFO *wi)
     return 0;
 }
 
-static uint32_t wav_estimate_out_samples(const GUS_WAV_INFO *wi)
-{
-    uint32_t bytes_per_frame = (uint32_t)wi->channels * ((uint32_t)wi->bits_per_sample / 8u);
-    if (!bytes_per_frame) return 0;
-    return wi->data_size / bytes_per_frame;
-}
 
-static int wav_convert_to_u8(const char *path, const GUS_WAV_INFO *wi, uint8_t **out_buf, uint32_t *out_count, uint32_t max_samples)
-{
-    FILE *f = NULL;
-    uint32_t frames = wav_estimate_out_samples(wi);
-    uint32_t n;
-    uint8_t *dst = NULL;
 
-    if (frames == 0) {
-        puts("wav: zero frames");
-        return 1;
-    }
 
-    n = frames;
-    if (max_samples && n > max_samples) n = max_samples;
-    if (n > 262144) n = 262144;
 
-    dst = (uint8_t *)malloc(n);
-    if (!dst) {
-        puts("malloc failed");
-        return 1;
-    }
 
-    f = fopen(path, "rb");
-    if (!f) {
-        free(dst);
-        printf("open wav failed: %s\n", path);
-        return 1;
-    }
 
-    if (fseek(f, (long)wi->data_offset, SEEK_SET) != 0) {
-        fclose(f);
-        free(dst);
-        puts("wav: seek data failed");
-        return 1;
-    }
-
-    for (uint32_t i = 0; i < n; i++) {
-        if (wi->bits_per_sample == 8) {
-            int a = fgetc(f);
-            int b = a;
-
-            if (a < 0) {
-                n = i;
-                break;
-            }
-
-            if (wi->channels == 2) {
-                b = fgetc(f);
-                if (b < 0) b = a;
-                dst[i] = (uint8_t)(((unsigned)a + (unsigned)b) >> 1);
-            } else {
-                dst[i] = (uint8_t)a;
-            }
-        } else {
-            uint8_t s[4];
-            int32_t a, b;
-
-            if (wi->channels == 1) {
-                if (fread(s, 1, 2, f) != 2) {
-                    n = i;
-                    break;
-                }
-                a = (int16_t)rd_le16(s);
-                dst[i] = (uint8_t)(((a >> 8) + 128) & 0xFF);
-            } else {
-                if (fread(s, 1, 4, f) != 4) {
-                    n = i;
-                    break;
-                }
-                a = (int16_t)rd_le16(s + 0);
-                b = (int16_t)rd_le16(s + 2);
-                a = (a + b) / 2;
-                dst[i] = (uint8_t)(((a >> 8) + 128) & 0xFF);
-            }
-        }
-    }
-
-    fclose(f);
-
-    *out_buf = dst;
-    *out_count = n;
-    return 0;
-}
-
-static int gus_upload_u8_buffer(HANDLE h, uint16_t base, uint32_t addr, const uint8_t *buf, uint32_t count)
-{
-    if (gus_dram_set_addr(h, base, addr)) return 1;
-
-    for (uint32_t i = 0; i < count; i++) {
-        if (port_out8(h, (uint16_t)(base + 0x107), buf[i])) return 1;
-    }
-
-    return 0;
-}
-
-static int gus_start_voice_known_good(HANDLE h, uint16_t base, uint32_t addr, uint32_t count, uint16_t freq)
-{
-    uint32_t start = addr;
-    uint32_t end = addr + count - 1;
-
-    if (gus_enable_dac_sequence(h, base)) return 1;
-
-    if (gus_select_voice(h, base, 0)) return 1;
-
-    /* Stop voice and volume ramp before programming. */
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /* Address window and current position. */
-    if (gus_global_write16(h, base, 0x02, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x03, gus_lsw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x04, gus_msw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x05, gus_lsw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x0A, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x0B, gus_lsw_addr(start))) return 1;
-
-    /* Center pan, playback freq, loud volume. */
-    if (gus_global_write8_high(h, base, 0x0C, 0x08)) return 1;
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write16(h, base, 0x09, 0xF000)) return 1;
-
-    /* Critical: keep volume ramp stopped AFTER writing volume. */
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /* Start looped voice. */
-    if (gus_global_write8_high(h, base, 0x00, 0x08)) return 1;
-
-    return 0;
-}
-
-static uint16_t wav_guess_gus_freq(uint32_t sample_rate)
-{
-    /*
-        Rough starting points. We already know 0x0800 is audible and safe.
-        This is not exact GF1 math; it is just a convenience so lower-rate
-        files do not all scream at the same pitch.
-    */
-    if (sample_rate <= 11025) return 0x0400;
-    if (sample_rate <= 22050) return 0x0800;
-    if (sample_rate <= 32000) return 0x0C00;
-    return 0x1000;
-}
-
-static int cmd_gus_wav_info(HANDLE h, int ac, char **av)
-{
-    (void)h;
-
-    if (ac < 3) {
-        puts("gus-wav-info <wavfile>");
-        return 2;
-    }
-
-    GUS_WAV_INFO wi;
-    if (wav_read_info(av[2], &wi)) return 1;
-
-    printf("gus-wav-info file=%s\n", av[2]);
-    printf("  format=%u channels=%u sample_rate=%u bits=%u data_offset=%u data_size=%u frames=%u suggested_freq=0x%04x\n",
-           wi.format_tag, wi.channels, wi.sample_rate, wi.bits_per_sample,
-           wi.data_offset, wi.data_size, wav_estimate_out_samples(&wi),
-           wav_guess_gus_freq(wi.sample_rate));
-    return 0;
-}
-
-static int cmd_gus_wav_load(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-wav-load <base> <wavfile> <addr> [max_bytes]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t addr = u32(av[4]);
-    uint32_t max_bytes = (ac > 5) ? u32(av[5]) : 65536;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_to_u8(path, &wi, &buf, &n, max_bytes)) return 1;
-
-    if (gus_upload_u8_buffer(h, base, addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    printf("gus-wav-load base=0x%04x file=%s addr=0x%06x bytes=%u src_rate=%u src_bits=%u src_ch=%u\n",
-           base, path, addr, n, wi.sample_rate, wi.bits_per_sample, wi.channels);
-    return 0;
-}
 
 
 /* ------------------------------------------------------------------------- */
-/* WAV playback fix: start voice without resetting GF1 after upload            */
-/* ------------------------------------------------------------------------- */
-
-static int gus_start_voice_no_reset_known_good(HANDLE h, uint16_t base, uint32_t addr, uint32_t count, uint16_t freq)
-{
-    uint32_t start = addr;
-    uint32_t end = addr + count - 1;
-
-    if (gus_select_voice(h, base, 0)) return 1;
-
-    /* Stop voice and volume ramp before programming. */
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /* Address window and current position. */
-    if (gus_global_write16(h, base, 0x02, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x03, gus_lsw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x04, gus_msw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x05, gus_lsw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x0A, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x0B, gus_lsw_addr(start))) return 1;
-
-    /* Center pan, playback freq, loud current volume. */
-    if (gus_global_write8_high(h, base, 0x0C, 0x08)) return 1;
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write16(h, base, 0x09, 0xF000)) return 1;
-
-    /* Critical: keep volume ramp stopped AFTER writing volume. */
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /* Start looped voice. */
-    if (gus_global_write8_high(h, base, 0x00, 0x08)) return 1;
-
-    return 0;
-}
-
-static void gus_print_u8_preview(const char *label, const uint8_t *buf, uint32_t n)
-{
-    uint32_t m = n < 16 ? n : 16;
-    printf("%s", label);
-    for (uint32_t i = 0; i < m; i++) {
-        printf(" %02x", buf[i]);
-    }
-    printf("\n");
-}
-static int cmd_gus_wav_play(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play <base> <wavfile> [addr] [max_bytes] [freq]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t addr = (ac > 4) ? u32(av[4]) : 0x8000;
-    uint32_t max_bytes = (ac > 5) ? u32(av[5]) : 65536;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint16_t freq;
-
-    if (wav_read_info(path, &wi)) return 1;
-    freq = (ac > 6) ? (uint16_t)u32(av[6]) : wav_guess_gus_freq(wi.sample_rate);
-
-    if (wav_convert_to_u8(path, &wi, &buf, &n, max_bytes)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    /*
-        Important order:
-          enable/reset DAC BEFORE upload, then do not reset GF1 again after
-          DRAM upload. The old version uploaded first, then reset in
-          gus_start_voice_known_good(), which could leave us hearing old data.
-    */
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    gus_print_u8_preview("converted first bytes:", buf, n);
-
-    if (gus_upload_u8_buffer(h, base, addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    /*
-        Write one guard byte after the sample so the end does not read stale
-        data on exact loop boundary.
-    */
-    {
-        uint8_t mid = 0x80;
-        (void)gus_upload_u8_buffer(h, base, addr + n, &mid, 1);
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_known_good(h, base, addr, n, freq)) return 1;
-
-    printf("gus-wav-play base=0x%04x file=%s addr=0x%06x bytes=%u src_rate=%u src_bits=%u src_ch=%u freq=0x%04x no-post-upload-reset=1\n",
-           base, path, addr, n, wi.sample_rate, wi.bits_per_sample, wi.channels, freq);
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Safe per-byte GUS DRAM upload helpers                                      */
 /* ------------------------------------------------------------------------- */
 
-static int gus_upload_u8_buffer_safe(HANDLE h, uint16_t base, uint32_t addr, const uint8_t *buf, uint32_t count)
-{
-    /*
-        Slow but reliable path:
-          set GUS DRAM address for every byte, then write the data port.
-
-        The streaming path (set address once, write base+0x107 repeatedly)
-        produced address-like/ramp-like contents over this bridge:
-          80 01 02 03 ...
-        while single-byte poke/peek worked. So use the proven single-byte path.
-    */
-    for (uint32_t i = 0; i < count; i++) {
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), buf[i])) return 1;
-    }
-
-    return 0;
-}
 
 static int cmd_gus_dram_fill_safe(HANDLE h, int ac, char **av)
 {
@@ -2760,7 +1478,7 @@ static int cmd_gus_dram_fill_safe(HANDLE h, int ac, char **av)
     if (count > 262144) count = 262144;
 
     for (uint32_t i = 0; i < count; i++) {
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
+        if (isa8888_gf1_dram_addr(gb(h), base, addr + i)) return 1;
         if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
     }
 
@@ -2769,615 +1487,33 @@ static int cmd_gus_dram_fill_safe(HANDLE h, int ac, char **av)
     return 0;
 }
 
-static int cmd_gus_dram_square_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-dram-square-safe <base> <addr> <count> [low] [high] [period]");
-        return 2;
-    }
 
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = u32(av[3]);
-    uint32_t count = u32(av[4]);
-    uint8_t low = (ac > 5) ? (uint8_t)u32(av[5]) : 0x00;
-    uint8_t high = (ac > 6) ? (uint8_t)u32(av[6]) : 0xFF;
-    uint32_t period = (ac > 7) ? u32(av[7]) : 16;
 
-    if (period < 2) period = 2;
-    if (count > 262144) count = 262144;
-
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t v = ((i / period) & 1u) ? high : low;
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), v)) return 1;
-    }
-
-    printf("gus-dram-square-safe base=0x%04x addr=0x%06x count=%u low=0x%02x high=0x%02x period=%u\n",
-           base, addr, count, low, high, period);
-    return 0;
-}
-
-static int cmd_gus_wav_load_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-wav-load-safe <base> <wavfile> <addr> [max_bytes]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t addr = u32(av[4]);
-    uint32_t max_bytes = (ac > 5) ? u32(av[5]) : 65536;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_to_u8(path, &wi, &buf, &n, max_bytes)) return 1;
-
-    gus_print_u8_preview("converted first bytes:", buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    printf("gus-wav-load-safe base=0x%04x file=%s addr=0x%06x bytes=%u src_rate=%u src_bits=%u src_ch=%u\n",
-           base, path, addr, n, wi.sample_rate, wi.bits_per_sample, wi.channels);
-    return 0;
-}
-
-static int cmd_gus_wav_play_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-safe <base> <wavfile> [addr] [max_bytes] [freq]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t addr = (ac > 4) ? u32(av[4]) : 0x8000;
-    uint32_t max_bytes = (ac > 5) ? u32(av[5]) : 65536;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint16_t freq;
-
-    if (wav_read_info(path, &wi)) return 1;
-    freq = (ac > 6) ? (uint16_t)u32(av[6]) : wav_guess_gus_freq(wi.sample_rate);
-
-    if (wav_convert_to_u8(path, &wi, &buf, &n, max_bytes)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    gus_print_u8_preview("converted first bytes:", buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_known_good(h, base, addr, n, freq)) return 1;
-
-    printf("gus-wav-play-safe base=0x%04x file=%s addr=0x%06x bytes=%u src_rate=%u src_bits=%u src_ch=%u freq=0x%04x safe-upload=1\n",
-           base, path, addr, n, wi.sample_rate, wi.bits_per_sample, wi.channels, freq);
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Explicit safe WAV one-shot / loop playback modes                           */
-/* ------------------------------------------------------------------------- */
 
-static int gus_start_voice_no_reset_with_ctrl(HANDLE h, uint16_t base, uint32_t addr, uint32_t count, uint16_t freq, uint8_t voice_ctrl)
-{
-    uint32_t start = addr;
-    uint32_t end = addr + count - 1;
 
-    if (gus_select_voice(h, base, 0)) return 1;
 
-    /* Stop voice and volume ramp before programming. */
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /* Address window and current position. */
-    if (gus_global_write16(h, base, 0x02, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x03, gus_lsw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x04, gus_msw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x05, gus_lsw_addr(end))) return 1;
-    if (gus_global_write16(h, base, 0x0A, gus_msw_addr(start))) return 1;
-    if (gus_global_write16(h, base, 0x0B, gus_lsw_addr(start))) return 1;
-
-    /* Center pan, playback freq, loud current volume. */
-    if (gus_global_write8_high(h, base, 0x0C, 0x08)) return 1;
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write16(h, base, 0x09, 0xF000)) return 1;
-
-    /* Critical: keep volume ramp stopped AFTER writing volume. */
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /*
-        voice_ctrl:
-          0x00 = run once, no loop
-          0x08 = loop, stop bit clear
-    */
-    if (gus_global_write8_high(h, base, 0x00, voice_ctrl)) return 1;
-
-    return 0;
-}
-
-static int gus_wav_play_safe_mode(HANDLE h, int ac, char **av, int loop)
-{
-    if (ac < 4) {
-        puts(loop ?
-             "gus-wav-play-loop-safe <base> <wavfile> [addr] [max_bytes] [freq]" :
-             "gus-wav-play-once-safe <base> <wavfile> [addr] [max_bytes] [freq]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t addr = (ac > 4) ? u32(av[4]) : 0x8000;
-    uint32_t max_bytes = (ac > 5) ? u32(av[5]) : 65536;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint16_t freq;
-
-    if (wav_read_info(path, &wi)) return 1;
-    freq = (ac > 6) ? (uint16_t)u32(av[6]) : wav_guess_gus_freq(wi.sample_rate);
-
-    if (wav_convert_to_u8(path, &wi, &buf, &n, max_bytes)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    gus_print_u8_preview("converted first bytes:", buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_with_ctrl(h, base, addr, n, freq, loop ? 0x08 : 0x00)) return 1;
-
-    printf("%s base=0x%04x file=%s addr=0x%06x bytes=%u src_rate=%u src_bits=%u src_ch=%u freq=0x%04x ctrl=0x%02x\n",
-           loop ? "gus-wav-play-loop-safe" : "gus-wav-play-once-safe",
-           base, path, addr, n, wi.sample_rate, wi.bits_per_sample, wi.channels,
-           freq, loop ? 0x08 : 0x00);
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
-
-static int cmd_gus_wav_play_once_safe(HANDLE h, int ac, char **av)
-{
-    return gus_wav_play_safe_mode(h, ac, av, 0);
-}
-
-static int cmd_gus_wav_play_loop_safe(HANDLE h, int ac, char **av)
-{
-    return gus_wav_play_safe_mode(h, ac, av, 1);
-}
 
 /* ------------------------------------------------------------------------- */
 /* WAV source-window + gain conversion/playback                               */
-/* ------------------------------------------------------------------------- */
 
-static uint8_t wav_apply_gain_u8(uint8_t x, uint32_t gain_x100)
-{
-    int v = (int)x - 128;
-    v = (v * (int)gain_x100) / 100;
-    v += 128;
-    if (v < 0) v = 0;
-    if (v > 255) v = 255;
-    return (uint8_t)v;
-}
 
-static int wav_convert_window_to_u8_gain(
-    const char *path,
-    const GUS_WAV_INFO *wi,
-    uint32_t sample_offset,
-    uint32_t max_samples,
-    uint32_t gain_x100,
-    uint8_t **out_buf,
-    uint32_t *out_count)
-{
-    FILE *f = NULL;
-    uint32_t total_frames = wav_estimate_out_samples(wi);
-    uint32_t bytes_per_frame = (uint32_t)wi->channels * ((uint32_t)wi->bits_per_sample / 8u);
-    uint32_t n;
-    uint8_t *dst = NULL;
 
-    if (gain_x100 == 0) gain_x100 = 100;
-    if (bytes_per_frame == 0 || total_frames == 0) {
-        puts("wav: no frames");
-        return 1;
-    }
 
-    if (sample_offset >= total_frames) {
-        printf("wav: sample_offset %u beyond total frames %u\n", sample_offset, total_frames);
-        return 1;
-    }
-
-    n = total_frames - sample_offset;
-    if (max_samples && n > max_samples) n = max_samples;
-    if (n > 262144) n = 262144;
-
-    dst = (uint8_t *)malloc(n);
-    if (!dst) {
-        puts("malloc failed");
-        return 1;
-    }
-
-    f = fopen(path, "rb");
-    if (!f) {
-        free(dst);
-        printf("open wav failed: %s\n", path);
-        return 1;
-    }
-
-    if (fseek(f, (long)wi->data_offset + (long)((uint64_t)sample_offset * bytes_per_frame), SEEK_SET) != 0) {
-        fclose(f);
-        free(dst);
-        puts("wav: seek data window failed");
-        return 1;
-    }
-
-    for (uint32_t i = 0; i < n; i++) {
-        uint8_t outv = 0x80;
-
-        if (wi->bits_per_sample == 8) {
-            int a = fgetc(f);
-            int b = a;
-
-            if (a < 0) {
-                n = i;
-                break;
-            }
-
-            if (wi->channels == 2) {
-                b = fgetc(f);
-                if (b < 0) b = a;
-                outv = (uint8_t)(((unsigned)a + (unsigned)b) >> 1);
-            } else {
-                outv = (uint8_t)a;
-            }
-        } else {
-            uint8_t s[4];
-            int32_t a, b;
-
-            if (wi->channels == 1) {
-                if (fread(s, 1, 2, f) != 2) {
-                    n = i;
-                    break;
-                }
-                a = (int16_t)rd_le16(s);
-                outv = (uint8_t)(((a >> 8) + 128) & 0xFF);
-            } else {
-                if (fread(s, 1, 4, f) != 4) {
-                    n = i;
-                    break;
-                }
-                a = (int16_t)rd_le16(s + 0);
-                b = (int16_t)rd_le16(s + 2);
-                a = (a + b) / 2;
-                outv = (uint8_t)(((a >> 8) + 128) & 0xFF);
-            }
-        }
-
-        dst[i] = wav_apply_gain_u8(outv, gain_x100);
-    }
-
-    fclose(f);
-
-    *out_buf = dst;
-    *out_count = n;
-    return 0;
-}
-
-static void wav_analyze_u8_buffer(const uint8_t *buf, uint32_t n)
-{
-    uint8_t mn = 255, mx = 0;
-    uint64_t sum = 0;
-    uint64_t abs_sum = 0;
-    uint32_t zc = 0;
-    int prev = 0;
-
-    for (uint32_t i = 0; i < n; i++) {
-        uint8_t v = buf[i];
-        int centered = (int)v - 128;
-
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
-        sum += v;
-        abs_sum += (uint64_t)(centered < 0 ? -centered : centered);
-
-        if (i > 0) {
-            if ((prev < 0 && centered >= 0) || (prev >= 0 && centered < 0)) zc++;
-        }
-        prev = centered;
-    }
-
-    printf("analysis: samples=%u min=0x%02x max=0x%02x avg=%u avg_abs_from_0x80=%u zero_cross=%u\n",
-           n, mn, mx,
-           n ? (unsigned)(sum / n) : 0,
-           n ? (unsigned)(abs_sum / n) : 0,
-           zc);
-}
-
-static int cmd_gus_wav_analyze_window(HANDLE h, int ac, char **av)
-{
-    (void)h;
-
-    if (ac < 3) {
-        puts("gus-wav-analyze-window <wavfile> [sample_offset] [max_samples] [gain_x100]");
-        return 2;
-    }
-
-    const char *path = av[2];
-    uint32_t sample_offset = (ac > 3) ? u32(av[3]) : 0;
-    uint32_t max_samples = (ac > 4) ? u32(av[4]) : 65536;
-    uint32_t gain_x100 = (ac > 5) ? u32(av[5]) : 100;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, max_samples, gain_x100, &buf, &n)) return 1;
-
-    printf("gus-wav-analyze-window file=%s offset=%u max=%u gain=%u src_rate=%u bits=%u ch=%u\n",
-           path, sample_offset, max_samples, gain_x100,
-           wi.sample_rate, wi.bits_per_sample, wi.channels);
-
-    gus_print_u8_preview("converted first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    free(buf);
-    return 0;
-}
-
-static int cmd_gus_wav_play_window_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-window-safe <base> <wavfile> [dram_addr] [sample_offset] [max_samples] [freq] [gain_x100] [loop]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t dram_addr = (ac > 4) ? u32(av[4]) : 0x8000;
-    uint32_t sample_offset = (ac > 5) ? u32(av[5]) : 0;
-    uint32_t max_samples = (ac > 6) ? u32(av[6]) : 65536;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint16_t freq;
-    uint32_t gain_x100;
-    int loop;
-
-    if (wav_read_info(path, &wi)) return 1;
-
-    freq = (ac > 7) ? (uint16_t)u32(av[7]) : wav_guess_gus_freq(wi.sample_rate);
-    gain_x100 = (ac > 8) ? u32(av[8]) : 100;
-    loop = (ac > 9) ? (int)u32(av[9]) : 1;
-
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, max_samples, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play-window-safe file=%s src_offset=%u dram=0x%06x samples=%u freq=0x%04x gain=%u loop=%d\n",
-           path, sample_offset, dram_addr, n, freq, gain_x100, loop);
-
-    gus_print_u8_preview("converted first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_with_ctrl(h, base, dram_addr, n, freq, loop ? 0x08 : 0x00)) return 1;
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Signed 8-bit GUS sample-mode experiments                                   */
-/* ------------------------------------------------------------------------- */
-
-static void wav_xor_unsigned_to_signed_inplace(uint8_t *buf, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++) {
-        buf[i] ^= 0x80;
-    }
-}
 
 
 /* ------------------------------------------------------------------------- */
 /* SIGNED_MISSING_DRAM_RW_FIX: safe single-byte GUS DRAM read/write wrappers   */
 /* ------------------------------------------------------------------------- */
 
-static int gus_dram_read8(HANDLE h, uint16_t base, uint32_t addr, uint8_t *value)
-{
-    if (gus_dram_set_addr(h, base, addr)) return 1;
-    return port_in8(h, (uint16_t)(base + 0x107), value);
-}
 
-static int gus_dram_write8(HANDLE h, uint16_t base, uint32_t addr, uint8_t value)
-{
-    if (gus_dram_set_addr(h, base, addr)) return 1;
-    return port_out8(h, (uint16_t)(base + 0x107), value);
-}
-static int cmd_gus_wav_analyze_window_signed(HANDLE h, int ac, char **av)
-{
-    (void)h;
 
-    if (ac < 3) {
-        puts("gus-wav-analyze-window-signed <wavfile> [sample_offset] [max_samples] [gain_x100]");
-        return 2;
-    }
 
-    const char *path = av[2];
-    uint32_t sample_offset = (ac > 3) ? u32(av[3]) : 0;
-    uint32_t max_samples = (ac > 4) ? u32(av[4]) : 65536;
-    uint32_t gain_x100 = (ac > 5) ? u32(av[5]) : 100;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, max_samples, gain_x100, &buf, &n)) return 1;
-
-    printf("unsigned/u8 preview before xor:\n");
-    gus_print_u8_preview("  unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    wav_xor_unsigned_to_signed_inplace(buf, n);
-
-    printf("signed/GUS preview after xor 0x80:\n");
-    gus_print_u8_preview("  signed first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    printf("gus-wav-analyze-window-signed file=%s offset=%u max=%u gain=%u src_rate=%u bits=%u ch=%u\n",
-           path, sample_offset, max_samples, gain_x100,
-           wi.sample_rate, wi.bits_per_sample, wi.channels);
-
-    free(buf);
-    return 0;
-}
-
-static int cmd_gus_wav_play_window_signed_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-window-signed-safe <base> <wavfile> [dram_addr] [sample_offset] [max_samples] [freq] [gain_x100] [loop]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t dram_addr = (ac > 4) ? u32(av[4]) : 0x8000;
-    uint32_t sample_offset = (ac > 5) ? u32(av[5]) : 0;
-    uint32_t max_samples = (ac > 6) ? u32(av[6]) : 65536;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint16_t freq;
-    uint32_t gain_x100;
-    int loop;
-
-    if (wav_read_info(path, &wi)) return 1;
-
-    freq = (ac > 7) ? (uint16_t)u32(av[7]) : wav_guess_gus_freq(wi.sample_rate);
-    gain_x100 = (ac > 8) ? u32(av[8]) : 100;
-    loop = (ac > 9) ? (int)u32(av[9]) : 1;
-
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, max_samples, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    printf("unsigned/u8 converted before xor:\n");
-    gus_print_u8_preview("  unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    wav_xor_unsigned_to_signed_inplace(buf, n);
-
-    printf("signed/GUS converted after xor 0x80:\n");
-    gus_print_u8_preview("  signed first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_with_ctrl(h, base, dram_addr, n, freq, loop ? 0x08 : 0x00)) return 1;
-
-    printf("gus-wav-play-window-signed-safe file=%s src_offset=%u dram=0x%06x samples=%u freq=0x%04x gain=%u loop=%d signed_xor=1\n",
-           path, sample_offset, dram_addr, n, freq, gain_x100, loop);
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
-
-static int cmd_gus_dram_unsigned_to_signed(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-dram-unsigned-to-signed <base> <addr> <count>");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = u32(av[3]);
-    uint32_t count = u32(av[4]);
-
-    if (count > 262144) count = 262144;
-
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t v = 0;
-        if (gus_dram_read8(h, base, addr + i, &v)) return 1;
-        v ^= 0x80;
-        if (gus_dram_write8(h, base, addr + i, v)) return 1;
-    }
-
-    printf("gus-dram-unsigned-to-signed base=0x%04x addr=0x%06x count=%u xor=0x80\n",
-           base, addr, count);
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Generated waveform tests for PicoGUS voice path                            */
@@ -3387,607 +1523,23 @@ static int cmd_gus_dram_unsigned_to_signed(HANDLE h, int ac, char **av)
 #define M_PI 3.14159265358979323846
 #endif
 
-static uint8_t gus_encode_wave_sample(double x, int signed_mode)
-{
-    /*
-        x is -1.0 .. +1.0.
-        unsigned: silence at 0x80, full range roughly 0x01..0xff.
-        signed:   silence at 0x00, positive 0x7f, negative 0x81-ish.
-    */
-    if (x > 1.0) x = 1.0;
-    if (x < -1.0) x = -1.0;
 
-    if (signed_mode) {
-        int s = (int)(x * 127.0);
-        if (s < -128) s = -128;
-        if (s > 127) s = 127;
-        return (uint8_t)(int8_t)s;
-    } else {
-        int u = 128 + (int)(x * 120.0);
-        if (u < 0) u = 0;
-        if (u > 255) u = 255;
-        return (uint8_t)u;
-    }
-}
 
-static double gus_wave_value(const char *wave, uint32_t i, uint32_t period)
-{
-    double phase;
-
-    if (period < 2) period = 2;
-    phase = (double)(i % period) / (double)period;
-
-    if (!_stricmp(wave, "square")) {
-        return phase < 0.5 ? -1.0 : 1.0;
-    }
-
-    if (!_stricmp(wave, "saw")) {
-        return phase * 2.0 - 1.0;
-    }
-
-    if (!_stricmp(wave, "triangle")) {
-        if (phase < 0.25) return phase * 4.0;
-        if (phase < 0.75) return 2.0 - phase * 4.0;
-        return phase * 4.0 - 4.0;
-    }
-
-    /* Default: sine. */
-    return sin(phase * 2.0 * M_PI);
-}
-
-static int cmd_gus_gen_wave_test_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe <base> [addr] [count] [freq] [wave] [encoding] [loop]");
-        puts("  wave: sine | triangle | square | saw");
-        puts("  encoding: unsigned | signed");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x8000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 4096;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0200;
-    const char *wave = (ac > 6) ? av[6] : "sine";
-    const char *encoding = (ac > 7) ? av[7] : "unsigned";
-    int loop = (ac > 8) ? (int)u32(av[8]) : 1;
-    int signed_mode = !_stricmp(encoding, "signed");
-    uint32_t period = 256;
-    uint8_t *buf = NULL;
-
-    if (count < 64) count = 64;
-    if (count > 262144) count = 262144;
-
-    /*
-        Keep waveform period reasonably smaller than sample loop length.
-        Larger period makes sine/triangle easier to hear as a tone at low freqreg.
-    */
-    if (count < 1024) period = count / 4;
-    if (period < 16) period = 16;
-
-    buf = (uint8_t *)malloc(count);
-    if (!buf) {
-        puts("malloc failed");
-        return 1;
-    }
-
-    for (uint32_t i = 0; i < count; i++) {
-        double x = gus_wave_value(wave, i, period);
-        buf[i] = gus_encode_wave_sample(x, signed_mode);
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe base=0x%04x addr=0x%06x count=%u freq=0x%04x wave=%s encoding=%s loop=%d period=%u\n",
-           base, addr, count, freq, wave, signed_mode ? "signed" : "unsigned", loop, period);
-
-    gus_print_u8_preview("generated first bytes:", buf, count);
-    wav_analyze_u8_buffer(buf, count);
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, count)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_with_ctrl(h, base, addr, count, freq, loop ? 0x08 : 0x00)) return 1;
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* GF1 voice address-packing experiments                                      */
-/* ------------------------------------------------------------------------- */
 
-static void gus_pack_addr_mode(uint32_t addr, unsigned mode, uint16_t *msw, uint16_t *lsw)
-{
-    uint32_t p;
 
-    switch (mode) {
-    default:
-    case 0:
-        *msw = (uint16_t)((addr >> 16) & 0x1FFFu);
-        *lsw = (uint16_t)(addr & 0xFFE0u);
-        break;
 
-    case 1:
-        *msw = (uint16_t)((addr >> 16) & 0x1FFFu);
-        *lsw = (uint16_t)(addr & 0xFFFFu);
-        break;
 
-    case 2:
-        p = addr << 5;
-        *msw = (uint16_t)((p >> 16) & 0x1FFFu);
-        *lsw = (uint16_t)(p & 0xFFE0u);
-        break;
-
-    case 3:
-        p = addr >> 1;
-        *msw = (uint16_t)((p >> 16) & 0x1FFFu);
-        *lsw = (uint16_t)(p & 0xFFE0u);
-        break;
-
-    case 4:
-        p = addr >> 4;
-        *msw = (uint16_t)((p >> 16) & 0x1FFFu);
-        *lsw = (uint16_t)(p & 0xFFE0u);
-        break;
-
-    case 5:
-        *msw = (uint16_t)((addr >> 20) & 0x1FFFu);
-        *lsw = (uint16_t)((addr >> 4) & 0xFFE0u);
-        break;
-    }
-}
-
-static int gus_start_voice_addrmode_no_reset(
-    HANDLE h,
-    uint16_t base,
-    uint32_t addr,
-    uint32_t count,
-    uint16_t freq,
-    uint8_t voice_ctrl,
-    unsigned mode)
-{
-    uint32_t start = addr;
-    uint32_t end = addr + count - 1;
-    uint16_t smsw, slsw, emsw, elsw;
-
-    gus_pack_addr_mode(start, mode, &smsw, &slsw);
-    gus_pack_addr_mode(end,   mode, &emsw, &elsw);
-
-    if (gus_select_voice(h, base, 0)) return 1;
-
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    if (gus_global_write16(h, base, 0x02, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x03, slsw)) return 1;
-    if (gus_global_write16(h, base, 0x04, emsw)) return 1;
-    if (gus_global_write16(h, base, 0x05, elsw)) return 1;
-    if (gus_global_write16(h, base, 0x0A, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x0B, slsw)) return 1;
-
-    if (gus_global_write8_high(h, base, 0x0C, 0x08)) return 1;
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write16(h, base, 0x09, 0xF000)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    if (gus_global_write8_high(h, base, 0x00, voice_ctrl)) return 1;
-
-    printf("addrmode=%u start_addr=0x%06x end_addr=0x%06x packed_start=%04x:%04x packed_end=%04x:%04x ctrl=0x%02x\n",
-           mode, start, end, smsw, slsw, emsw, elsw, voice_ctrl);
-
-    return 0;
-}
-
-static int gus_make_generated_wave_buffer(uint8_t **out_buf, uint32_t count, const char *wave, const char *encoding)
-{
-    int signed_mode = !_stricmp(encoding, "signed");
-    uint32_t period = 256;
-    uint8_t *buf = NULL;
-
-    if (count < 64) count = 64;
-    if (count > 262144) count = 262144;
-
-    if (count < 1024) period = count / 4;
-    if (period < 16) period = 16;
-
-    buf = (uint8_t *)malloc(count);
-    if (!buf) {
-        puts("malloc failed");
-        return 1;
-    }
-
-    for (uint32_t i = 0; i < count; i++) {
-        double x = gus_wave_value(wave, i, period);
-        buf[i] = gus_encode_wave_sample(x, signed_mode);
-    }
-
-    printf("generated wave=%s encoding=%s count=%u period=%u\n",
-           wave, signed_mode ? "signed" : "unsigned", count, period);
-
-    gus_print_u8_preview("generated first bytes:", buf, count);
-    wav_analyze_u8_buffer(buf, count);
-
-    *out_buf = buf;
-    return 0;
-}
-
-static int cmd_gus_gen_wave_addrmode_test_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-gen-wave-addrmode-test-safe <base> [addr] [count] [freq] [wave] [encoding] [loop] [mode]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x8000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 4096;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0200;
-    const char *wave = (ac > 6) ? av[6] : "sine";
-    const char *encoding = (ac > 7) ? av[7] : "unsigned";
-    int loop = (ac > 8) ? (int)u32(av[8]) : 1;
-    unsigned mode = (ac > 9) ? (unsigned)u32(av[9]) : 0;
-    uint8_t *buf = NULL;
-
-    if (count < 64) count = 64;
-    if (count > 262144) count = 262144;
-
-    if (gus_make_generated_wave_buffer(&buf, count, wave, encoding)) return 1;
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, count)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_addrmode_no_reset(h, base, addr, count, freq, loop ? 0x08 : 0x00, mode)) return 1;
-
-    printf("gus-gen-wave-addrmode-test-safe base=0x%04x addr=0x%06x count=%u freq=0x%04x wave=%s encoding=%s loop=%d mode=%u\n",
-           base, addr, count, freq, wave, encoding, loop, mode);
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
-
-static int cmd_gus_addrmode_sweep_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-addrmode-sweep-safe <base> [addr] [count] [freq] [wave] [encoding]");
-        puts("Manual test: listen to each mode, press Enter to continue.");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x8000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 4096;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0200;
-    const char *wave = (ac > 6) ? av[6] : "sine";
-    const char *encoding = (ac > 7) ? av[7] : "unsigned";
-    uint8_t *buf = NULL;
-
-    if (count < 64) count = 64;
-    if (count > 262144) count = 262144;
-
-    if (gus_make_generated_wave_buffer(&buf, count, wave, encoding)) return 1;
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, count)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    for (unsigned mode = 0; mode <= 5; mode++) {
-        printf("\n===== ADDRESS MODE %u =====\n", mode);
-        if (gus_start_voice_addrmode_no_reset(h, base, addr, count, freq, 0x08, mode)) return 1;
-        if (gus_voice_dump_one(h, base, 0)) return 1;
-        puts("Listening for 1200 ms...");
-        Sleep(1200);
-        if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-        Sleep(100);
-    }
-
-    puts("addrmode sweep done.");
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
-/* Constant and explicit-period generated waveform tests                      */
-/* ------------------------------------------------------------------------- */
-
-static int cmd_gus_const_test_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-const-test-safe <base> [addr] [count] [freq] [value] [loop]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x8000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 4096;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0020;
-    uint8_t value = (ac > 6) ? (uint8_t)u32(av[6]) : 0x80;
-    int loop = (ac > 7) ? (int)u32(av[7]) : 1;
-
-    uint8_t *buf = NULL;
-
-    if (count < 64) count = 64;
-    if (count > 262144) count = 262144;
-
-    buf = (uint8_t *)malloc(count);
-    if (!buf) {
-        puts("malloc failed");
-        return 1;
-    }
-
-    memset(buf, value, count);
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-const-test-safe base=0x%04x addr=0x%06x count=%u freq=0x%04x value=0x%02x loop=%d\n",
-           base, addr, count, freq, value, loop);
-
-    gus_print_u8_preview("generated first bytes:", buf, count);
-    wav_analyze_u8_buffer(buf, count);
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, count)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_with_ctrl(h, base, addr, count, freq, loop ? 0x08 : 0x00)) return 1;
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
-
-static int cmd_gus_gen_wave_period_test_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-gen-wave-period-test-safe <base> [addr] [count] [freq] [wave] [encoding] [period] [loop]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x8000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 16384;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0020;
-    const char *wave = (ac > 6) ? av[6] : "sine";
-    const char *encoding = (ac > 7) ? av[7] : "unsigned";
-    uint32_t period = (ac > 8) ? u32(av[8]) : 4096;
-    int loop = (ac > 9) ? (int)u32(av[9]) : 1;
-
-    int signed_mode = !_stricmp(encoding, "signed");
-    uint8_t *buf = NULL;
-
-    if (count < 64) count = 64;
-    if (count > 262144) count = 262144;
-    if (period < 2) period = 2;
-    if (period > count) period = count;
-
-    buf = (uint8_t *)malloc(count);
-    if (!buf) {
-        puts("malloc failed");
-        return 1;
-    }
-
-    for (uint32_t i = 0; i < count; i++) {
-        double x = gus_wave_value(wave, i, period);
-        buf[i] = gus_encode_wave_sample(x, signed_mode);
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-gen-wave-period-test-safe base=0x%04x addr=0x%06x count=%u freq=0x%04x wave=%s encoding=%s period=%u loop=%d\n",
-           base, addr, count, freq, wave, signed_mode ? "signed" : "unsigned", period, loop);
-
-    gus_print_u8_preview("generated first bytes:", buf, count);
-    wav_analyze_u8_buffer(buf, count);
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, count)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_with_ctrl(h, base, addr, count, freq, loop ? 0x08 : 0x00)) return 1;
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Guarded one-shot WAV playback with current-address polling                 */
-/* ------------------------------------------------------------------------- */
 
-static uint32_t gus_cur_addr_from_regs(uint16_t msw, uint16_t lsw)
-{
-    return ((uint32_t)msw << 16) | (uint32_t)lsw;
-}
 
-static int gus_read_current_addr_pollsafe(HANDLE h, uint16_t base, uint32_t *addr_out, uint16_t *msw_out, uint16_t *lsw_out)
-{
-    uint16_t msw = 0, lsw = 0;
-    uint8_t lo = 0, hi = 0;
 
-    /* read global register 0x8A: current address MSW */
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x8A)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi)) return 1;
-    msw = (uint16_t)(lo | ((uint16_t)hi << 8));
-
-    /* read global register 0x8B: current address LSW */
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x8B)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi)) return 1;
-    lsw = (uint16_t)(lo | ((uint16_t)hi << 8));
-
-    if (msw_out) *msw_out = msw;
-    if (lsw_out) *lsw_out = lsw;
-    if (addr_out) *addr_out = gus_cur_addr_from_regs(msw, lsw);
-    return 0;
-}
-
-static int gus_fill_guard_region_80_pollsafe(HANDLE h, uint16_t base)
-{
-    const uint8_t v = 0x80;
-
-    for (uint32_t a = 0; a < 0x80000u; a++) {
-        if (gus_dram_set_addr(h, base, a)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), v)) return 1;
-    }
-
-    return 0;
-}
-
-static int cmd_gus_wav_play_guarded_poll_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe <base> <wavfile> [dram_addr] [sample_offset] [sample_count] [freq] [gain_x100] [poll_ms] [poll_count]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t dram_addr = (ac > 4) ? u32(av[4]) : 0x10000;
-    uint32_t sample_offset = (ac > 5) ? u32(av[5]) : 0;
-    uint32_t sample_count = (ac > 6) ? u32(av[6]) : 262144;
-    uint16_t freq = (ac > 7) ? (uint16_t)u32(av[7]) : 0x0002;
-    uint32_t gain_x100 = (ac > 8) ? u32(av[8]) : 100;
-    uint32_t poll_ms = (ac > 9) ? u32(av[9]) : 100;
-    uint32_t poll_count = (ac > 10) ? u32(av[10]) : 30;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    LARGE_INTEGER qpf, q0, qprev;
-    uint32_t prev_addr = 0;
-    uint64_t total_delta = 0;
-    double total_dt = 0.0;
-
-    if (poll_ms < 10) poll_ms = 10;
-    if (poll_ms > 2000) poll_ms = 2000;
-    if (poll_count < 1) poll_count = 1;
-    if (poll_count > 200) poll_count = 200;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    printf("guard-fill: 0x00000..0x7ffff with 0x80; this can take a while...\n");
-    if (gus_fill_guard_region_80_pollsafe(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe file=%s src_offset=%u dram=0x%06x samples=%u freq=0x%04x gain=%u poll_ms=%u poll_count=%u src_rate=%u\n",
-           path, sample_offset, dram_addr, n, freq, gain_x100, poll_ms, poll_count, wi.sample_rate);
-
-    gus_print_u8_preview("converted first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_with_ctrl(h, base, dram_addr, n, freq, 0x00)) return 1;
-
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    QueryPerformanceFrequency(&qpf);
-    QueryPerformanceCounter(&q0);
-    qprev = q0;
-
-    if (gus_read_current_addr_pollsafe(h, base, &prev_addr, NULL, NULL)) return 1;
-
-    printf("poll index elapsed_ms cur_msw cur_lsw cur_addr delta bytes_per_sec\n");
-
-    for (uint32_t i = 0; i < poll_count; i++) {
-        LARGE_INTEGER qnow;
-        uint16_t msw = 0, lsw = 0;
-        uint32_t cur = 0;
-        int32_t delta;
-        double dt;
-        double bps;
-
-        Sleep(poll_ms);
-        QueryPerformanceCounter(&qnow);
-
-        if (gus_read_current_addr_pollsafe(h, base, &cur, &msw, &lsw)) return 1;
-
-        dt = (double)(qnow.QuadPart - qprev.QuadPart) / (double)qpf.QuadPart;
-        delta = (int32_t)(cur - prev_addr);
-        if (delta < 0) delta = 0;
-        bps = dt > 0.0 ? (double)delta / dt : 0.0;
-
-        printf("poll %3u %9.3f %04x %04x 0x%06x %+8d %10.1f\n",
-               i + 1,
-               1000.0 * (double)(qnow.QuadPart - q0.QuadPart) / (double)qpf.QuadPart,
-               msw, lsw, cur, delta, bps);
-
-        total_delta += (uint32_t)delta;
-        total_dt += dt;
-
-        prev_addr = cur;
-        qprev = qnow;
-
-        if (cur >= dram_addr + n - 32) {
-            puts("poll: near/end reached");
-            break;
-        }
-    }
-
-    if (total_dt > 0.0 && total_delta > 0) {
-        double avg_bps = (double)total_delta / total_dt;
-        double freq_for_src = (double)freq * ((double)wi.sample_rate / avg_bps);
-        unsigned approx = (unsigned)((freq_for_src < 0.0) ? 0.0 : (freq_for_src + 0.5));
-
-        printf("calibration: avg_bytes_per_sec=%.1f current_freq=0x%04x source_rate=%u estimated_freq_for_source_rate=%.3f approx_hex=0x%04x\n",
-               avg_bps, freq, wi.sample_rate, freq_for_src, approx & 0xFFFFu);
-    } else {
-        puts("calibration: insufficient movement measured");
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Calibrated guarded one-shot WAV playback                                   */
@@ -3995,664 +1547,37 @@ static int cmd_gus_wav_play_guarded_poll_safe(HANDLE h, int ac, char **av)
 
 #ifndef gus_fill_guard_region_80_calibrated_DEFINED
 #define gus_fill_guard_region_80_calibrated_DEFINED
-static int gus_fill_guard_region_80_calibrated(HANDLE h, uint16_t base)
-{
-    const uint8_t v = 0x80;
-
-#ifdef gus_fill_guard_region_80_pollsafe
-    return gus_fill_guard_region_80_pollsafe(h, base);
-#else
-    for (uint32_t a = 0; a < 0x80000u; a++) {
-        if (gus_dram_set_addr(h, base, a)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), v)) return 1;
-    }
-    return 0;
-#endif
-}
 #endif
 
-static uint32_t gus_cur_addr_from_regs_calibrated(uint16_t msw, uint16_t lsw)
-{
-    return ((uint32_t)msw << 16) | (uint32_t)lsw;
-}
 
-static int gus_read_current_addr_calibrated(HANDLE h, uint16_t base, uint32_t *addr_out, uint16_t *msw_out, uint16_t *lsw_out)
-{
-#ifdef gus_read_current_addr_pollsafe
-    return gus_read_current_addr_pollsafe(h, base, addr_out, msw_out, lsw_out);
-#else
-    uint16_t msw = 0, lsw = 0;
-    uint8_t lo = 0, hi = 0;
 
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x8A)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi)) return 1;
-    msw = (uint16_t)(lo | ((uint16_t)hi << 8));
 
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x8B)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi)) return 1;
-    lsw = (uint16_t)(lo | ((uint16_t)hi << 8));
 
-    if (msw_out) *msw_out = msw;
-    if (lsw_out) *lsw_out = lsw;
-    if (addr_out) *addr_out = gus_cur_addr_from_regs_calibrated(msw, lsw);
-    return 0;
-#endif
-}
-
-static uint16_t gus_calibrated_freq_for_rate(uint32_t sample_rate)
-{
-    /*
-        Empirical result from this setup:
-          freq=0x0002 => ~44102.5 bytes/sec on 44100 Hz 8-bit mono.
-          freq=0x0001 => no movement.
-          freq=0x0003 => also ~44102 bytes/sec in later run, likely quantized.
-    */
-    if (sample_rate < 8000) return 0x0002;
-    return 0x0002;
-}
-
-static void gus_calibrated_xor_u8_inplace(uint8_t *buf, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++) buf[i] ^= 0x80;
-}
-
-static int cmd_gus_wav_play_calibrated_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-calibrated-safe <base> <wavfile> [dram_addr] [sample_offset] [sample_count] [gain_x100] [signed_mode] [poll]");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t dram_addr = (ac > 4) ? u32(av[4]) : 0x10000;
-    uint32_t sample_offset = (ac > 5) ? u32(av[5]) : 0;
-    uint32_t sample_count = (ac > 6) ? u32(av[6]) : 262144;
-    uint32_t gain_x100 = (ac > 7) ? u32(av[7]) : 100;
-    int signed_mode = (ac > 8) ? (int)u32(av[8]) : 0;
-    int poll = (ac > 9) ? (int)u32(av[9]) : 1;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint16_t freq;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    freq = gus_calibrated_freq_for_rate(wi.sample_rate);
-
-    if (signed_mode) {
-        gus_calibrated_xor_u8_inplace(buf, n);
-    }
-
-    printf("calibrated guard-fill: 0x00000..0x7ffff with 0x80; this can take a while...\n");
-    if (gus_fill_guard_region_80_calibrated(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play-calibrated-safe file=%s src_offset=%u dram=0x%06x samples=%u src_rate=%u freq=0x%04x gain=%u signed=%d loop=0\n",
-           path, sample_offset, dram_addr, n, wi.sample_rate, freq, gain_x100, signed_mode);
-
-    gus_print_u8_preview(signed_mode ? "converted signed/XOR first bytes:" : "converted unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_no_reset_with_ctrl(h, base, dram_addr, n, freq, 0x00)) return 1;
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    if (poll) {
-        puts("polling current address for ~1500 ms...");
-        for (int i = 0; i < 15; i++) {
-            uint16_t msw = 0, lsw = 0;
-            uint32_t cur = 0;
-            Sleep(100);
-            if (gus_read_current_addr_calibrated(h, base, &cur, &msw, &lsw)) return 1;
-            printf("  poll %02d cur=%04x:%04x 0x%06x\n", i + 1, msw, lsw, cur);
-        }
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Output/mixer/voice-control sweep                                           */
-/* ------------------------------------------------------------------------- */
 
-static int gus_guard_fill_value_sweep(HANDLE h, uint16_t base, uint8_t value)
-{
-    for (uint32_t a = 0; a < 0x80000u; a++) {
-        if (gus_dram_set_addr(h, base, a)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
 
-static int gus_start_voice_sweep_case(
-    HANDLE h,
-    uint16_t base,
-    uint32_t addr,
-    uint32_t count,
-    uint16_t freq,
-    uint8_t active,
-    uint16_t vol,
-    uint8_t volctrl,
-    uint8_t pan,
-    uint8_t ctrl)
-{
-    uint32_t end = addr + count - 1;
-    uint16_t smsw = (uint16_t)((addr >> 16) & 0x1FFFu);
-    uint16_t slsw = (uint16_t)(addr & 0xFFE0u);
-    uint16_t emsw = (uint16_t)((end >> 16) & 0x1FFFu);
-    uint16_t elsw = (uint16_t)(end & 0xFFE0u);
-
-    if (gus_select_voice(h, base, 0)) return 1;
-
-    /* Stop voice/ramp before reprogramming. */
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /*
-        Active voices register affects mixer/sample-rate behavior on GF1.
-        This may need to be set before starting the voice.
-    */
-    if (gus_global_write8_high(h, base, 0x0E, active)) return 1;
-
-    if (gus_global_write16(h, base, 0x02, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x03, slsw)) return 1;
-    if (gus_global_write16(h, base, 0x04, emsw)) return 1;
-    if (gus_global_write16(h, base, 0x05, elsw)) return 1;
-    if (gus_global_write16(h, base, 0x0A, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x0B, slsw)) return 1;
-
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write8_high(h, base, 0x0C, pan)) return 1;
-
-    /*
-        Try ramp endpoints too. If these registers are meaningful for the
-        current mode, keeping them at/near the current volume avoids a ramp to 0.
-    */
-    if (gus_global_write16(h, base, 0x07, vol)) return 1;
-    if (gus_global_write16(h, base, 0x08, vol)) return 1;
-    if (gus_global_write16(h, base, 0x09, vol)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, volctrl)) return 1;
-
-    if (gus_global_write8_high(h, base, 0x00, ctrl)) return 1;
-    return 0;
-}
-
-static int cmd_gus_output_sweep_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-output-sweep-safe <base> [addr] [count] [freq] [wave] [encoding] [period]");
-        puts("default: addr=0x10000 count=262144 freq=0x0002 wave=sine encoding=unsigned period=100");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x10000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 262144;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0002;
-    const char *wave = (ac > 6) ? av[6] : "sine";
-    const char *encoding = (ac > 7) ? av[7] : "unsigned";
-    uint32_t period = (ac > 8) ? u32(av[8]) : 100;
-    int signed_mode = !_stricmp(encoding, "signed");
-    uint8_t guard = signed_mode ? 0x00 : 0x80;
-
-    uint8_t *buf = NULL;
-
-    static const uint8_t active_vals[] = { 0x0D, 0x0E, 0x0F, 0x1F };
-    static const uint16_t vol_vals[] = { 0xE000, 0xF000, 0xFFFF };
-    static const uint8_t volctrl_vals[] = { 0x00, 0x01, 0x03 };
-    static const uint8_t pan_vals[] = { 0x08, 0x00, 0x0F };
-    static const uint8_t ctrl_vals[] = { 0x00, 0x04, 0x10, 0x14 };
-
-    if (count < 4096) count = 4096;
-    if (count > 262144) count = 262144;
-    if (period < 2) period = 2;
-    if (period > count) period = count;
-
-    buf = (uint8_t *)malloc(count);
-    if (!buf) {
-        puts("malloc failed");
-        return 1;
-    }
-
-    for (uint32_t i = 0; i < count; i++) {
-        double x = gus_wave_value(wave, i, period);
-        buf[i] = gus_encode_wave_sample(x, signed_mode);
-    }
-
-    printf("guard-fill: 0x00000..0x7ffff value=0x%02x; this can take a while...\n", guard);
-    if (gus_guard_fill_value_sweep(h, base, guard)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-output-sweep-safe base=0x%04x addr=0x%06x count=%u freq=0x%04x wave=%s encoding=%s period=%u\n",
-           base, addr, count, freq, wave, signed_mode ? "signed" : "unsigned", period);
-
-    gus_print_u8_preview("generated first bytes:", buf, count);
-    wav_analyze_u8_buffer(buf, count);
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, count)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    int case_no = 0;
-
-    /*
-        First: compact sweep over most likely cases.
-    */
-    for (unsigned ai = 0; ai < sizeof(active_vals)/sizeof(active_vals[0]); ai++) {
-        for (unsigned vi = 0; vi < sizeof(vol_vals)/sizeof(vol_vals[0]); vi++) {
-            for (unsigned ri = 0; ri < sizeof(volctrl_vals)/sizeof(volctrl_vals[0]); ri++) {
-                case_no++;
-                printf("\nCASE %d: active=0x%02x vol=0x%04x volctrl=0x%02x pan=0x08 ctrl=0x00\n",
-                       case_no, active_vals[ai], vol_vals[vi], volctrl_vals[ri]);
-
-                if (gus_start_voice_sweep_case(h, base, addr, count, freq,
-                                               active_vals[ai], vol_vals[vi],
-                                               volctrl_vals[ri], 0x08, 0x00)) return 1;
-                if (gus_voice_dump_one(h, base, 0)) return 1;
-                Sleep(900);
-                if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-                Sleep(120);
-            }
-        }
-    }
-
-    /*
-        Second: voice ctrl / pan sweep using the best-guess active/vol/ramp.
-    */
-    for (unsigned ci = 0; ci < sizeof(ctrl_vals)/sizeof(ctrl_vals[0]); ci++) {
-        for (unsigned pi = 0; pi < sizeof(pan_vals)/sizeof(pan_vals[0]); pi++) {
-            case_no++;
-            printf("\nCASE %d: active=0x0d vol=0xffff volctrl=0x03 pan=0x%02x ctrl=0x%02x\n",
-                   case_no, pan_vals[pi], ctrl_vals[ci]);
-
-            if (gus_start_voice_sweep_case(h, base, addr, count, freq,
-                                           0x0D, 0xFFFF, 0x03,
-                                           pan_vals[pi], ctrl_vals[ci])) return 1;
-            if (gus_voice_dump_one(h, base, 0)) return 1;
-            Sleep(900);
-            if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-            Sleep(120);
-        }
-    }
-
-    puts("\noutput sweep done.");
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
-/* Loud-case calibrated guarded one-shot WAV playback                         */
-/* ------------------------------------------------------------------------- */
 
-static int gus_guard_fill_loud_safe(HANDLE h, uint16_t base, uint8_t value)
-{
-    for (uint32_t a = 0; a < 0x80000u; a++) {
-        if (gus_dram_set_addr(h, base, a)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
 
-static uint32_t gus_cur_addr_from_regs_loud(uint16_t msw, uint16_t lsw)
-{
-    return ((uint32_t)msw << 16) | (uint32_t)lsw;
-}
 
-static int gus_read_current_addr_loud(HANDLE h, uint16_t base, uint32_t *addr_out, uint16_t *msw_out, uint16_t *lsw_out)
-{
-    uint16_t msw = 0, lsw = 0;
-    uint8_t lo = 0, hi = 0;
 
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x8A)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi)) return 1;
-    msw = (uint16_t)(lo | ((uint16_t)hi << 8));
-
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x8B)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi)) return 1;
-    lsw = (uint16_t)(lo | ((uint16_t)hi << 8));
-
-    if (msw_out) *msw_out = msw;
-    if (lsw_out) *lsw_out = lsw;
-    if (addr_out) *addr_out = gus_cur_addr_from_regs_loud(msw, lsw);
-    return 0;
-}
-
-static uint16_t gus_loud_calibrated_freq_for_rate(uint32_t sample_rate)
-{
-    (void)sample_rate;
-    return 0x0002; /* measured ~44102.5 bytes/sec on this setup */
-}
-
-static int gus_start_voice_loud_case(
-    HANDLE h,
-    uint16_t base,
-    uint32_t addr,
-    uint32_t count,
-    uint16_t freq,
-    uint8_t active,
-    uint16_t vol,
-    uint8_t volctrl,
-    uint8_t pan,
-    uint8_t ctrl)
-{
-    uint32_t end = addr + count - 1;
-    uint16_t smsw = (uint16_t)((addr >> 16) & 0x1FFFu);
-    uint16_t slsw = (uint16_t)(addr & 0xFFE0u);
-    uint16_t emsw = (uint16_t)((end >> 16) & 0x1FFFu);
-    uint16_t elsw = (uint16_t)(end & 0xFFE0u);
-
-    if (gus_select_voice(h, base, 0)) return 1;
-
-    /* Stop voice/ramp before programming. */
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1;
-
-    /* Sweep showed active=0x1f family was much louder. */
-    if (gus_global_write8_high(h, base, 0x0E, active)) return 1;
-
-    if (gus_global_write16(h, base, 0x02, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x03, slsw)) return 1;
-    if (gus_global_write16(h, base, 0x04, emsw)) return 1;
-    if (gus_global_write16(h, base, 0x05, elsw)) return 1;
-    if (gus_global_write16(h, base, 0x0A, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x0B, slsw)) return 1;
-
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write8_high(h, base, 0x0C, pan)) return 1;
-
-    /*
-        Keep ramp endpoints and current volume together. Sweep showed case 28/30
-        at active=0x1f were strong even with vol=0xe000.
-    */
-    if (gus_global_write16(h, base, 0x07, vol)) return 1;
-    if (gus_global_write16(h, base, 0x08, vol)) return 1;
-    if (gus_global_write16(h, base, 0x09, vol)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, volctrl)) return 1;
-
-    if (gus_global_write8_high(h, base, 0x00, ctrl)) return 1;
-    return 0;
-}
-
-/* CASE42_DEFAULT_CONFIRMED_BY_LISTENING: active=0x0d vol=0xffff volctrl=0x03 pan=0x0f ctrl=0x04 */
-static int cmd_gus_wav_play_loud_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-loud-safe <base> <wavfile> [dram_addr] [sample_offset] [sample_count] [gain_x100] [active] [vol] [volctrl] [pan] [ctrl] [poll]");
-        puts("default case 42: dram=0x10000 offset=262144 count=214997 gain=400 active=0x0d vol=0xffff volctrl=0x03 pan=0x0f ctrl=0x04 poll=1");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t dram_addr = (ac > 4) ? u32(av[4]) : 0x10000;
-    uint32_t sample_offset = (ac > 5) ? u32(av[5]) : 262144;
-    uint32_t sample_count = (ac > 6) ? u32(av[6]) : 214997;
-    uint32_t gain_x100 = (ac > 7) ? u32(av[7]) : 400;
-    uint8_t active = (ac > 8) ? (uint8_t)u32(av[8]) : 0x0d;
-    uint16_t vol = (ac > 9) ? (uint16_t)u32(av[9]) : 0xffff;
-    uint8_t volctrl = (ac > 10) ? (uint8_t)u32(av[10]) : 0x03;
-    uint8_t pan = (ac > 11) ? (uint8_t)u32(av[11]) : 0x0f;
-    uint8_t ctrl = (ac > 12) ? (uint8_t)u32(av[12]) : 0x04;
-    int poll = (ac > 13) ? (int)u32(av[13]) : 1;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint16_t freq;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    freq = gus_loud_calibrated_freq_for_rate(wi.sample_rate);
-
-    printf("loud-case guard-fill: 0x00000..0x7ffff with 0x80; this can take a while...\n");
-    if (gus_guard_fill_loud_safe(h, base, 0x80)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play-loud-safe file=%s src_offset=%u dram=0x%06x samples=%u src_rate=%u freq=0x%04x gain=%u active=0x%02x vol=0x%04x volctrl=0x%02x pan=0x%02x ctrl=0x%02x\n",
-           path, sample_offset, dram_addr, n, wi.sample_rate, freq, gain_x100,
-           active, vol, volctrl, pan, ctrl);
-
-    gus_print_u8_preview("converted unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_loud_case(h, base, dram_addr, n, freq, active, vol, volctrl, pan, ctrl)) return 1;
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    if (poll) {
-        puts("polling current address for ~1500 ms...");
-        for (int i = 0; i < 15; i++) {
-            uint16_t msw = 0, lsw = 0;
-            uint32_t cur = 0;
-            Sleep(100);
-            if (gus_read_current_addr_loud(h, base, &cur, &msw, &lsw)) return 1;
-            printf("  poll %02d cur=%04x:%04x 0x%06x\n", i + 1, msw, lsw, cur);
-        }
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Old-loud loop-mode WAV diagnostic                                          */
-/* ------------------------------------------------------------------------- */
 
-static int gus_guard_fill_oldloud_loop(HANDLE h, uint16_t base, uint8_t value)
-{
-    for (uint32_t a = 0; a < 0x80000u; a++) {
-        if (gus_dram_set_addr(h, base, a)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
 
-static int gus_start_voice_oldloud_loop(
-    HANDLE h,
-    uint16_t base,
-    uint32_t addr,
-    uint32_t count,
-    uint16_t freq)
-{
-    uint32_t end = addr + count - 1;
-    uint16_t smsw = (uint16_t)((addr >> 16) & 0x1FFFu);
-    uint16_t slsw = (uint16_t)(addr & 0xFFE0u);
-    uint16_t emsw = (uint16_t)((end >> 16) & 0x1FFFu);
-    uint16_t elsw = (uint16_t)(end & 0xFFE0u);
-
-    if (gus_select_voice(h, base, 0)) return 1;
-
-    /* Match the original loud loop path as closely as possible. */
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1; /* stop voice */
-    if (gus_global_write8_high(h, base, 0x0D, 0x00)) return 1; /* volctrl readback was 0x0000 in loud test */
-
-    if (gus_global_write16(h, base, 0x02, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x03, slsw)) return 1;
-    if (gus_global_write16(h, base, 0x04, emsw)) return 1;
-    if (gus_global_write16(h, base, 0x05, elsw)) return 1;
-
-    if (gus_global_write16(h, base, 0x0A, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x0B, slsw)) return 1;
-
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write8_high(h, base, 0x0C, 0x08)) return 1;    /* center pan */
-    if (gus_global_write16(h, base, 0x09, 0xF000)) return 1;      /* same as loud test */
-    if (gus_global_write8_high(h, base, 0x0D, 0x00)) return 1;    /* keep ramp running/neutral like original */
-
-    if (gus_global_write8_high(h, base, 0x00, 0x08)) return 1;    /* loop on */
-    return 0;
-}
-
-static int cmd_gus_wav_play_oldloud_loop_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-oldloud-loop-safe <base> <wavfile> [addr] [sample_offset] [sample_count] [gain_x100] [freq] [guard_fill]");
-        puts("default: addr=0x4000 offset=262144 count=32768 gain=400 freq=0x0800 guard_fill=0");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t dram_addr = (ac > 4) ? u32(av[4]) : 0x4000;
-    uint32_t sample_offset = (ac > 5) ? u32(av[5]) : 262144;
-    uint32_t sample_count = (ac > 6) ? u32(av[6]) : 32768;
-    uint32_t gain_x100 = (ac > 7) ? u32(av[7]) : 400;
-    uint16_t freq = (ac > 8) ? (uint16_t)u32(av[8]) : 0x0800;
-    int guard_fill = (ac > 9) ? (int)u32(av[9]) : 0;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    if (guard_fill) {
-        puts("oldloud diagnostic guard-fill enabled: 0x00000..0x7ffff with 0x80");
-        if (gus_guard_fill_oldloud_loop(h, base, 0x80)) {
-            free(buf);
-            return 1;
-        }
-    } else {
-        puts("oldloud diagnostic: no guard-fill, matching original loud/stale-DRAM conditions");
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play-oldloud-loop-safe file=%s src_offset=%u dram=0x%06x samples=%u src_rate=%u freq=0x%04x gain=%u loop=1 ctrl=0x08 vol=0xf000 volctrl=0x00\n",
-           path, sample_offset, dram_addr, n, wi.sample_rate, freq, gain_x100);
-
-    gus_print_u8_preview("converted unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_oldloud_loop(h, base, dram_addr, n, freq)) return 1;
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    Sleep(200);
-    puts("after 200ms:");
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* GF1-correct address-pack test                                              */
 /* ------------------------------------------------------------------------- */
 
-static uint16_t gf1_addr_hi_from_byte(uint32_t addr)
-{
-    return (uint16_t)((addr >> 7) & 0x1FFFu);
-}
 
-static uint16_t gf1_addr_lo_from_byte(uint32_t addr)
-{
-    return (uint16_t)((addr & 0x7Fu) << 9);
-}
 
-static uint32_t gf1_addr_byte_from_regs(uint16_t hi, uint16_t lo)
-{
-    return (((uint32_t)hi & 0x1FFFu) << 7) | (((uint32_t)lo >> 9) & 0x7Fu);
-}
 
-static int gus_guard_fill_gf1addr(HANDLE h, uint16_t base, uint8_t value)
-{
-    for (uint32_t a = 0; a < 0x80000u; a++) {
-        if (gus_dram_set_addr(h, base, a)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
 
-static int gus_read_cur_addr_gf1addr(HANDLE h, uint16_t base, uint32_t *byte_addr_out, uint16_t *hi_out, uint16_t *lo_out)
-{
-    uint8_t lo8 = 0, hi8 = 0;
-    uint16_t hi = 0, lo = 0;
-
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x8A)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo8)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi8)) return 1;
-    hi = (uint16_t)(lo8 | ((uint16_t)hi8 << 8));
-
-    if (port_out8(h, (uint16_t)(base + 0x103), 0x8B)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo8)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi8)) return 1;
-    lo = (uint16_t)(lo8 | ((uint16_t)hi8 << 8));
-
-    if (hi_out) *hi_out = hi;
-    if (lo_out) *lo_out = lo;
-    if (byte_addr_out) *byte_addr_out = gf1_addr_byte_from_regs(hi, lo);
-    return 0;
-}
 
 static int gus_start_voice_gf1addr(
     HANDLE h,
@@ -4668,35 +1593,35 @@ static int gus_start_voice_gf1addr(
 {
     uint32_t end = addr + count - 1;
 
-    uint16_t smsw = gf1_addr_hi_from_byte(addr);
-    uint16_t slsw = gf1_addr_lo_from_byte(addr);
-    uint16_t emsw = gf1_addr_hi_from_byte(end);
-    uint16_t elsw = gf1_addr_lo_from_byte(end);
+    uint16_t smsw = isa8888_gf1_voice_addr_hi(addr);
+    uint16_t slsw = isa8888_gf1_voice_addr_lo(addr);
+    uint16_t emsw = isa8888_gf1_voice_addr_hi(end);
+    uint16_t elsw = isa8888_gf1_voice_addr_lo(end);
 
-    if (gus_select_voice(h, base, 0)) return 1;
+    if (isa8888_gf1_voice(gb(h), base, 0)) return 1;
 
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1; /* stop voice */
-    if (gus_global_write8_high(h, base, 0x0D, 0x03)) return 1; /* stop ramp */
+    if (isa8888_gf1_write8(gb(h), base, 0x00, 0x03)) return 1; /* stop voice */
+    if (isa8888_gf1_write8(gb(h), base, 0x0D, 0x03)) return 1; /* stop ramp */
 
-    if (gus_global_write8_high(h, base, 0x0E, active)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x0E, active)) return 1;
 
-    if (gus_global_write16(h, base, 0x02, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x03, slsw)) return 1;
-    if (gus_global_write16(h, base, 0x04, emsw)) return 1;
-    if (gus_global_write16(h, base, 0x05, elsw)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x02, smsw)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x03, slsw)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x04, emsw)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x05, elsw)) return 1;
 
-    if (gus_global_write16(h, base, 0x0A, smsw)) return 1;
-    if (gus_global_write16(h, base, 0x0B, slsw)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x0A, smsw)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x0B, slsw)) return 1;
 
-    if (gus_global_write16(h, base, 0x01, freq)) return 1;
-    if (gus_global_write8_high(h, base, 0x0C, pan)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x01, freq)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x0C, pan)) return 1;
 
-    if (gus_global_write16(h, base, 0x07, vol)) return 1;
-    if (gus_global_write16(h, base, 0x08, vol)) return 1;
-    if (gus_global_write16(h, base, 0x09, vol)) return 1;
-    if (gus_global_write8_high(h, base, 0x0D, volctrl)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x07, vol)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x08, vol)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x09, vol)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x0D, volctrl)) return 1;
 
-    if (gus_global_write8_high(h, base, 0x00, ctrl)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x00, ctrl)) return 1;
 
     printf("GF1 addr pack: start byte=0x%06x -> %04x:%04x, end byte=0x%06x -> %04x:%04x\n",
            addr, smsw, slsw, end, emsw, elsw);
@@ -4704,899 +1629,37 @@ static int gus_start_voice_gf1addr(
     return 0;
 }
 
-static int cmd_gus_gf1addr_square_test_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-gf1addr-square-test-safe <base> [addr] [count] [freq] [period] [ctrl] [active] [vol] [volctrl] [pan]");
-        puts("default: addr=0x10000 count=262144 freq=0x0800 period=100 ctrl=0x08 active=0x0d vol=0xf000 volctrl=0x00 pan=0x08");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t addr = (ac > 3) ? u32(av[3]) : 0x10000;
-    uint32_t count = (ac > 4) ? u32(av[4]) : 262144;
-    uint16_t freq = (ac > 5) ? (uint16_t)u32(av[5]) : 0x0800;
-    uint32_t period = (ac > 6) ? u32(av[6]) : 100;
-    uint8_t ctrl = (ac > 7) ? (uint8_t)u32(av[7]) : 0x08;
-    uint8_t active = (ac > 8) ? (uint8_t)u32(av[8]) : 0x0d;
-    uint16_t vol = (ac > 9) ? (uint16_t)u32(av[9]) : 0xf000;
-    uint8_t volctrl = (ac > 10) ? (uint8_t)u32(av[10]) : 0x00;
-    uint8_t pan = (ac > 11) ? (uint8_t)u32(av[11]) : 0x08;
-
-    uint8_t *buf = NULL;
-
-    if (count < 4096) count = 4096;
-    if (count > 262144) count = 262144;
-    if (period < 2) period = 2;
-
-    buf = (uint8_t *)malloc(count);
-    if (!buf) {
-        puts("malloc failed");
-        return 1;
-    }
-
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t phase = i % period;
-        buf[i] = (phase < (period / 2)) ? 0x00 : 0xff;
-    }
-
-    puts("guard-fill: 0x00000..0x7ffff with 0x80");
-    if (gus_guard_fill_gf1addr(h, base, 0x80)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-gf1addr-square-test-safe base=0x%04x addr=0x%06x count=%u freq=0x%04x period=%u ctrl=0x%02x active=0x%02x vol=0x%04x volctrl=0x%02x pan=0x%02x\n",
-           base, addr, count, freq, period, ctrl, active, vol, volctrl, pan);
-
-    gus_print_u8_preview("generated first bytes:", buf, count);
-    wav_analyze_u8_buffer(buf, count);
-
-    if (gus_upload_u8_buffer_safe(h, base, addr, buf, count)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_gf1addr(h, base, addr, count, freq, ctrl, active, vol, volctrl, pan)) return 1;
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    Sleep(200);
-    puts("after 200ms:");
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    for (int i = 0; i < 10; i++) {
-        uint16_t hi = 0, lo = 0;
-        uint32_t cur = 0;
-        Sleep(100);
-        if (gus_read_cur_addr_gf1addr(h, base, &cur, &hi, &lo)) return 1;
-        printf("  cur %02d raw=%04x:%04x byte???0x%06x\n", i + 1, hi, lo, cur);
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* GF1-address-correct WAV playback                                           */
-/* ------------------------------------------------------------------------- */
-
-static int cmd_gus_wav_play_gf1addr_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-gf1addr-safe <base> <wavfile> [addr] [sample_offset] [sample_count] [gain_x100] [freq] [ctrl] [active] [vol] [volctrl] [pan] [poll]");
-        puts("default: addr=0x10000 offset=262144 count=214997 gain=400 freq=0x0400 ctrl=0x00 active=0x0d vol=0xf000 volctrl=0x00 pan=0x08 poll=1");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-
-    uint32_t dram_addr     = (ac > 4)  ? u32(av[4])          : 0x10000;
-    uint32_t sample_offset = (ac > 5)  ? u32(av[5])          : 262144;
-    uint32_t sample_count  = (ac > 6)  ? u32(av[6])          : 214997;
-    uint32_t gain_x100     = (ac > 7)  ? u32(av[7])          : 400;
-    uint16_t freq          = (ac > 8)  ? (uint16_t)u32(av[8])  : 0x0400;
-    uint8_t ctrl           = (ac > 9)  ? (uint8_t)u32(av[9])   : 0x00;
-    uint8_t active         = (ac > 10) ? (uint8_t)u32(av[10])  : 0x0d;
-    uint16_t vol           = (ac > 11) ? (uint16_t)u32(av[11]) : 0xf000;
-    uint8_t volctrl        = (ac > 12) ? (uint8_t)u32(av[12])  : 0x00;
-    uint8_t pan            = (ac > 13) ? (uint8_t)u32(av[13])  : 0x08;
-    int poll               = (ac > 14) ? (int)u32(av[14])      : 1;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    puts("guard-fill: 0x00000..0x7ffff with 0x80");
-    if (gus_guard_fill_gf1addr(h, base, 0x80)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play-gf1addr-safe file=%s src_offset=%u dram=0x%06x samples=%u src_rate=%u freq=0x%04x gain=%u ctrl=0x%02x active=0x%02x vol=0x%04x volctrl=0x%02x pan=0x%02x\n",
-           path, sample_offset, dram_addr, n, wi.sample_rate, freq, gain_x100,
-           ctrl, active, vol, volctrl, pan);
-
-    gus_print_u8_preview("converted unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_gf1addr(h, base, dram_addr, n, freq, ctrl, active, vol, volctrl, pan)) return 1;
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    Sleep(200);
-    puts("after 200ms:");
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    if (poll) {
-        puts("polling current GF1 byte address for ~1500ms...");
-        for (int i = 0; i < 15; i++) {
-            uint16_t hi = 0, lo = 0;
-            uint32_t cur = 0;
-            Sleep(100);
-            if (gus_read_cur_addr_gf1addr(h, base, &cur, &hi, &lo)) return 1;
-            printf("  poll %02d raw=%04x:%04x byte???0x%06x\n", i + 1, hi, lo, cur);
-        }
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
-/* DRAM high-address / mirroring test                                         */
-/* ------------------------------------------------------------------------- */
 
-static int gus_dram_fill_small_pattern(HANDLE h, uint16_t base, uint32_t addr, uint8_t value, uint32_t count)
-{
-    for (uint32_t i = 0; i < count; i++) {
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
-
-static int gus_dram_dump_small_inline(HANDLE h, uint16_t base, uint32_t addr, uint32_t count)
-{
-    printf("%06x:", addr);
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t v = 0;
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
-        if (port_in8(h, (uint16_t)(base + 0x107), &v)) return 1;
-        printf(" %02x", v);
-    }
-    printf("\n");
-    return 0;
-}
-
-static int cmd_gus_dram_hiaddr_test_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-dram-hiaddr-test-safe <base>");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-
-    puts("Writing unique 32-byte patterns at 0x00000/0x08000/0x10000/0x18000/0x20000...");
-    if (gus_dram_fill_small_pattern(h, base, 0x00000, 0x11, 32)) return 1;
-    if (gus_dram_fill_small_pattern(h, base, 0x08000, 0x22, 32)) return 1;
-    if (gus_dram_fill_small_pattern(h, base, 0x10000, 0x33, 32)) return 1;
-    if (gus_dram_fill_small_pattern(h, base, 0x18000, 0x44, 32)) return 1;
-    if (gus_dram_fill_small_pattern(h, base, 0x20000, 0x55, 32)) return 1;
-
-    puts("Readback. These must be distinct; if they mirror, high address is still broken:");
-    if (gus_dram_dump_small_inline(h, base, 0x00000, 16)) return 1;
-    if (gus_dram_dump_small_inline(h, base, 0x08000, 16)) return 1;
-    if (gus_dram_dump_small_inline(h, base, 0x10000, 16)) return 1;
-    if (gus_dram_dump_small_inline(h, base, 0x18000, 16)) return 1;
-    if (gus_dram_dump_small_inline(h, base, 0x20000, 16)) return 1;
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* 64 KiB-aperture GF1-address-correct WAV playback                           */
-/* ------------------------------------------------------------------------- */
-
-static int cmd_gus_wav_play64_gf1addr_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play64-gf1addr-safe <base> <wavfile> [sample_offset] [count] [gain_x100] [freq] [ctrl] [active] [vol] [volctrl] [pan] [poll]");
-        puts("hardcoded DRAM addr=0x0000; count is clamped to <=65536 because current DRAM I/O aperture mirrors every 64 KiB");
-        puts("default: offset=0 count=65536 gain=150 freq=0x0300 ctrl=0x00 active=0x0d vol=0xf000 volctrl=0x00 pan=0x08 poll=1");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-
-    const uint32_t dram_addr = 0x0000;
-    uint32_t sample_offset = (ac > 4) ? u32(av[4]) : 0;
-    uint32_t sample_count  = (ac > 5) ? u32(av[5]) : 65536;
-    uint32_t gain_x100     = (ac > 6) ? u32(av[6]) : 150;
-    uint16_t freq          = (ac > 7) ? (uint16_t)u32(av[7]) : 0x0300;
-    uint8_t ctrl           = (ac > 8) ? (uint8_t)u32(av[8]) : 0x00;
-    uint8_t active         = (ac > 9) ? (uint8_t)u32(av[9]) : 0x0d;
-    uint16_t vol           = (ac > 10) ? (uint16_t)u32(av[10]) : 0xf000;
-    uint8_t volctrl        = (ac > 11) ? (uint8_t)u32(av[11]) : 0x00;
-    uint8_t pan            = (ac > 12) ? (uint8_t)u32(av[12]) : 0x08;
-    int poll               = (ac > 13) ? (int)u32(av[13]) : 1;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (sample_count == 0 || sample_count > 65536) {
-        sample_count = 65536;
-    }
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    if (n > 65536) {
-        n = 65536;
-    }
-
-    puts("play64: guard-fill 0x00000..0x7ffff with 0x80; only 0x0000..0xffff is reliable for upload/play right now");
-    if (gus_guard_fill_gf1addr(h, base, 0x80)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play64-gf1addr-safe file=%s src_offset=%u dram=0x000000 samples=%u src_rate=%u freq=0x%04x gain=%u ctrl=0x%02x active=0x%02x vol=0x%04x volctrl=0x%02x pan=0x%02x\n",
-           path, sample_offset, n, wi.sample_rate, freq, gain_x100,
-           ctrl, active, vol, volctrl, pan);
-
-    gus_print_u8_preview("converted unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_gf1addr(h, base, dram_addr, n, freq, ctrl, active, vol, volctrl, pan)) return 1;
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    Sleep(200);
-    puts("after 200ms:");
-    if (gus_voice_dump_one(h, base, 0)) return 1;
-
-    if (poll) {
-        puts("polling current GF1 byte address for ~1500ms...");
-        for (int i = 0; i < 15; i++) {
-            uint16_t hi = 0, lo = 0;
-            uint32_t cur = 0;
-            Sleep(100);
-            if (gus_read_cur_addr_gf1addr(h, base, &cur, &hi, &lo)) return 1;
-            printf("  poll %02d raw=%04x:%04x byte???0x%06x\n", i + 1, hi, lo, cur);
-        }
-    }
-
-    puts("play64 note: use source offsets 0, 65536, 131072, 196608, 262144... to manually step through the WAV.");
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* 64 KiB GF1 WAV audition: no readback/polling while audio plays             */
-/* ------------------------------------------------------------------------- */
-
-static int cmd_gus_wav_play64_audition_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play64-audition-safe <base> <wavfile> [sample_offset] [count] [gain_x100] [freq] [ctrl] [active] [vol] [volctrl] [pan] [guard]");
-        puts("hardcoded DRAM addr=0x0000; count clamped <=65536; no dump/poll after start");
-        puts("default: offset=0 count=65536 gain=100 freq=0x0380 ctrl=0x00 active=0x0d vol=0xf000 volctrl=0x00 pan=0x08 guard=1");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-
-    const uint32_t dram_addr = 0x0000;
-    uint32_t sample_offset = (ac > 4) ? u32(av[4]) : 0;
-    uint32_t sample_count  = (ac > 5) ? u32(av[5]) : 65536;
-    uint32_t gain_x100     = (ac > 6) ? u32(av[6]) : 100;
-    uint16_t freq          = (ac > 7) ? (uint16_t)u32(av[7]) : 0x0380;
-    uint8_t ctrl           = (ac > 8) ? (uint8_t)u32(av[8]) : 0x00;
-    uint8_t active         = (ac > 9) ? (uint8_t)u32(av[9]) : 0x0d;
-    uint16_t vol           = (ac > 10) ? (uint16_t)u32(av[10]) : 0xf000;
-    uint8_t volctrl        = (ac > 11) ? (uint8_t)u32(av[11]) : 0x00;
-    uint8_t pan            = (ac > 12) ? (uint8_t)u32(av[12]) : 0x08;
-    int guard              = (ac > 13) ? (int)u32(av[13]) : 1;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (sample_count == 0 || sample_count > 65536) sample_count = 65536;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-    if (n > 65536) n = 65536;
-
-    if (guard) {
-        puts("audition: guard-fill 0x00000..0x7ffff with 0x80 before playback");
-        if (gus_guard_fill_gf1addr(h, base, 0x80)) {
-            free(buf);
-            return 1;
-        }
-    } else {
-        puts("audition: guard-fill skipped");
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play64-audition-safe file=%s src_offset=%u dram=0x000000 samples=%u src_rate=%u freq=0x%04x gain=%u ctrl=0x%02x active=0x%02x vol=0x%04x volctrl=0x%02x pan=0x%02x guard=%d\n",
-           path, sample_offset, n, wi.sample_rate, freq, gain_x100,
-           ctrl, active, vol, volctrl, pan, guard);
-
-    gus_print_u8_preview("converted unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_gf1addr(h, base, dram_addr, n, freq, ctrl, active, vol, volctrl, pan)) return 1;
-
-    puts("started; no further GUS register reads/polls from this command");
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* 64 KiB GF1 WAV quality audition matrix                                     */
-/* ------------------------------------------------------------------------- */
-
-static int cmd_gus_wav_play64_quality_matrix_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play64-quality-matrix-safe <base> <wavfile> [sample_offset] [count] [gain_x100] [listen_ms]");
-        puts("uploads once to DRAM 0x0000, then sweeps freq/control without polling while audio plays");
-        puts("default: offset=0 count=65536 gain=100 listen_ms=1200");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-
-    const uint32_t dram_addr = 0x0000;
-    uint32_t sample_offset = (ac > 4) ? u32(av[4]) : 0;
-    uint32_t sample_count  = (ac > 5) ? u32(av[5]) : 65536;
-    uint32_t gain_x100     = (ac > 6) ? u32(av[6]) : 100;
-    uint32_t listen_ms     = (ac > 7) ? u32(av[7]) : 1200;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    static const uint16_t freqs[] = {
-        0x0340, 0x0360, 0x0380, 0x03A0, 0x03C0, 0x03E0, 0x0400
-    };
-
-    static const uint8_t ctrls[] = {
-        0x00, 0x04
-    };
-
-    if (sample_count == 0 || sample_count > 65536) sample_count = 65536;
-    if (listen_ms < 250) listen_ms = 250;
-    if (listen_ms > 5000) listen_ms = 5000;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-    if (n > 65536) n = 65536;
-
-    puts("quality-matrix: guard-fill 0x00000..0x7ffff with 0x80");
-    if (gus_guard_fill_gf1addr(h, base, 0x80)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play64-quality-matrix-safe file=%s src_offset=%u dram=0x000000 samples=%u src_rate=%u gain=%u listen_ms=%u\n",
-           path, sample_offset, n, wi.sample_rate, gain_x100, listen_ms);
-
-    gus_print_u8_preview("converted unsigned first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    int case_no = 0;
-    for (unsigned ci = 0; ci < sizeof(ctrls) / sizeof(ctrls[0]); ci++) {
-        for (unsigned fi = 0; fi < sizeof(freqs) / sizeof(freqs[0]); fi++) {
-            case_no++;
-            printf("\nCASE %02d: freq=0x%04x ctrl=0x%02x active=0x0d vol=0xf000 volctrl=0x00 pan=0x08\n",
-                   case_no, freqs[fi], ctrls[ci]);
-
-            if (gus_start_voice_gf1addr(h, base, dram_addr, n,
-                                        freqs[fi],
-                                        ctrls[ci],
-                                        0x0d,
-                                        0xf000,
-                                        0x00,
-                                        0x08)) {
-                return 1;
-            }
-
-            Sleep(listen_ms);
-
-            /* Stop voice between cases. Do not dump/poll while playing. */
-            if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-            Sleep(180);
-        }
-    }
-
-    puts("\nquality matrix done. Pick the least crunchy CASE number.");
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* 64 KiB GF1 WAV encoding audition                                           */
-/* ------------------------------------------------------------------------- */
 
-static void gus_apply_u8_encoding_variant(uint8_t *buf, uint32_t n, const char *encoding)
-{
-    if (!encoding || !_stricmp(encoding, "unsigned") || !_stricmp(encoding, "u8")) {
-        return;
-    }
 
-    if (!_stricmp(encoding, "xor80") || !_stricmp(encoding, "signed")) {
-        for (uint32_t i = 0; i < n; i++) {
-            buf[i] ^= 0x80;
-        }
-        return;
-    }
-
-    if (!_stricmp(encoding, "invert") || !_stricmp(encoding, "inv")) {
-        for (uint32_t i = 0; i < n; i++) {
-            buf[i] = (uint8_t)(255u - buf[i]);
-        }
-        return;
-    }
-
-    if (!_stricmp(encoding, "signedinv") || !_stricmp(encoding, "invxor80")) {
-        for (uint32_t i = 0; i < n; i++) {
-            buf[i] = (uint8_t)((255u - buf[i]) ^ 0x80u);
-        }
-        return;
-    }
-}
-
-static uint8_t gus_guard_value_for_encoding(const char *encoding)
-{
-    if (!encoding) return 0x80;
-
-    /*
-        For unsigned PCM, silence is 0x80.
-        For xor80/signed-style, silence is 0x00.
-        Inverted unsigned also has silence around 0x7f, so 0x80 is close.
-        signedinv maps unsigned 0x80 -> 0x7f, also not important outside 64 KiB
-        because we stay inside the loaded aperture.
-    */
-    if (!_stricmp(encoding, "xor80") || !_stricmp(encoding, "signed")) {
-        return 0x00;
-    }
-    return 0x80;
-}
-
-static int cmd_gus_wav_play64_enc_audition_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play64-enc-audition-safe <base> <wavfile> [sample_offset] [count] [gain_x100] [freq] [encoding] [ctrl] [active] [vol] [volctrl] [pan] [guard]");
-        puts("hardcoded DRAM addr=0x0000; count clamped <=65536; no dump/poll after start");
-        puts("encodings: unsigned xor80 invert signedinv");
-        puts("default: offset=0 count=65536 gain=100 freq=0x03c0 encoding=unsigned ctrl=0x00 active=0x0d vol=0xf000 volctrl=0x00 pan=0x08 guard=1");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-
-    const uint32_t dram_addr = 0x0000;
-    uint32_t sample_offset = (ac > 4) ? u32(av[4]) : 0;
-    uint32_t sample_count  = (ac > 5) ? u32(av[5]) : 65536;
-    uint32_t gain_x100     = (ac > 6) ? u32(av[6]) : 100;
-    uint16_t freq          = (ac > 7) ? (uint16_t)u32(av[7]) : 0x03c0;
-    const char *encoding   = (ac > 8) ? av[8] : "unsigned";
-    uint8_t ctrl           = (ac > 9) ? (uint8_t)u32(av[9]) : 0x00;
-    uint8_t active         = (ac > 10) ? (uint8_t)u32(av[10]) : 0x0d;
-    uint16_t vol           = (ac > 11) ? (uint16_t)u32(av[11]) : 0xf000;
-    uint8_t volctrl        = (ac > 12) ? (uint8_t)u32(av[12]) : 0x00;
-    uint8_t pan            = (ac > 13) ? (uint8_t)u32(av[13]) : 0x08;
-    int guard              = (ac > 14) ? (int)u32(av[14]) : 1;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint8_t guard_value;
-
-    if (sample_count == 0 || sample_count > 65536) sample_count = 65536;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-    if (n > 65536) n = 65536;
-
-    gus_apply_u8_encoding_variant(buf, n, encoding);
-    guard_value = gus_guard_value_for_encoding(encoding);
-
-    if (guard) {
-        printf("enc-audition: guard-fill 0x00000..0x7ffff with 0x%02x before playback\n", guard_value);
-        if (gus_guard_fill_gf1addr(h, base, guard_value)) {
-            free(buf);
-            return 1;
-        }
-    } else {
-        puts("enc-audition: guard-fill skipped");
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play64-enc-audition-safe file=%s src_offset=%u dram=0x000000 samples=%u src_rate=%u freq=0x%04x gain=%u encoding=%s ctrl=0x%02x active=0x%02x vol=0x%04x volctrl=0x%02x pan=0x%02x guard=%d\n",
-           path, sample_offset, n, wi.sample_rate, freq, gain_x100, encoding,
-           ctrl, active, vol, volctrl, pan, guard);
-
-    gus_print_u8_preview("encoded first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_gf1addr(h, base, dram_addr, n, freq, ctrl, active, vol, volctrl, pan)) return 1;
-
-    puts("started; no further GUS register reads/polls from this command");
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Clean 64 KiB GF1 WAV playback: xor80/signed-style default                  */
-/* ------------------------------------------------------------------------- */
 
-static void gus_xor80_buffer(uint8_t *buf, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++) {
-        buf[i] ^= 0x80;
-    }
-}
-
-static int cmd_gus_wav_play64_clean_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play64-clean-safe <base> <wavfile> [sample_offset] [count] [gain_x100] [freq] [listen_ms]");
-        puts("hardcoded: DRAM=0x0000, encoding=xor80, ctrl=0x00, active=0x0d, vol=0xf000, volctrl=0x00, pan=0x08");
-        puts("default: offset=0 count=65536 gain=400 freq=0x03c0 listen_ms=0/no-autostop");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-
-    const uint32_t dram_addr = 0x0000;
-    uint32_t sample_offset = (ac > 4) ? u32(av[4]) : 0;
-    uint32_t sample_count  = (ac > 5) ? u32(av[5]) : 65536;
-    uint32_t gain_x100     = (ac > 6) ? u32(av[6]) : 400;
-    uint16_t freq          = (ac > 7) ? (uint16_t)u32(av[7]) : 0x03c0;
-    uint32_t listen_ms     = (ac > 8) ? u32(av[8]) : 0;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-
-    if (sample_count == 0 || sample_count > 65536) sample_count = 65536;
-
-    if (wav_read_info(path, &wi)) return 1;
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-    if (n > 65536) n = 65536;
-
-    /*
-        Critical discovery:
-          PicoGUS/GF1 voice playback sounded clean when unsigned WAV bytes were
-          converted to signed-style bytes by XOR 0x80.
-        Silence/guard for this encoding is 0x00.
-    */
-    gus_xor80_buffer(buf, n);
-
-    puts("clean64: guard-fill 0x00000..0x7ffff with 0x00 for xor80/signed-style silence");
-    if (gus_guard_fill_gf1addr(h, base, 0x00)) {
-        free(buf);
-        return 1;
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play64-clean-safe file=%s src_offset=%u dram=0x000000 samples=%u src_rate=%u freq=0x%04x gain=%u encoding=xor80 ctrl=0x00 active=0x0d vol=0xf000 volctrl=0x00 pan=0x08 listen_ms=%u\n",
-           path, sample_offset, n, wi.sample_rate, freq, gain_x100, listen_ms);
-
-    gus_print_u8_preview("encoded xor80 first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_gf1addr(h, base, dram_addr, n,
-                                freq,
-                                0x00,   /* ctrl: one-shot */
-                                0x0d,   /* active voices */
-                                0xf000, /* volume */
-                                0x00,   /* volctrl */
-                                0x08))  /* pan center */
-    {
-        return 1;
-    }
-
-    puts("started clean64; no post-start polling/dumps");
-
-    if (listen_ms > 0) {
-        if (listen_ms > 10000) listen_ms = 10000;
-        Sleep(listen_ms);
-        if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-        puts("auto-stopped");
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
-/* GUS/PicoGUS DRAM high-address latch mode sweep                             */
-/* ------------------------------------------------------------------------- */
 
-static int gus_global_write16_raw_hi_sweep(HANDLE h, uint16_t base, uint8_t reg, uint16_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x104), (uint8_t)(value & 0xff))) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x105), (uint8_t)((value >> 8) & 0xff))) return 1;
-    return 0;
-}
 
-static int gus_global_write8_low_raw_hi_sweep(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x104), value)) return 1;
-    return 0;
-}
 
-static int gus_global_write8_high_raw_hi_sweep(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x105), value)) return 1;
-    return 0;
-}
 
-/*
-    Mode guesses for programming DRAM address.
 
-    Known low-address mechanism:
-      reg 0x43 = low 16 address bits.
-
-    The unknown part is how/if high address bits are latched for PicoGUS.
-*/
-static int gus_dram_set_addr_mode_hi_sweep(HANDLE h, uint16_t base, uint32_t addr, int mode)
-{
-    uint16_t lo16 = (uint16_t)(addr & 0xffffu);
-    uint8_t hi8 = (uint8_t)((addr >> 16) & 0xffu);
-    uint16_t hi16 = (uint16_t)hi8;
-
-    switch (mode) {
-    default:
-    case 0:
-        /* old/current assumption: 0x43 low16 then 0x44 low byte */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x44, hi16)) return 1;
-        break;
-
-    case 1:
-        /* high first, then low */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x44, hi16)) return 1;
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        break;
-
-    case 2:
-        /* low, high, reselect low */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x44, hi16)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x103), 0x43)) return 1;
-        break;
-
-    case 3:
-        /* write high addr to high byte of 0x44 */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x44, (uint16_t)(hi8 << 8))) return 1;
-        break;
-
-    case 4:
-        /* high first to high byte of 0x44, then low */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x44, (uint16_t)(hi8 << 8))) return 1;
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        break;
-
-    case 5:
-        /* byte write low side of 0x44 only */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        if (gus_global_write8_low_raw_hi_sweep(h, base, 0x44, hi8)) return 1;
-        break;
-
-    case 6:
-        /* byte write high side of 0x44 only */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        if (gus_global_write8_high_raw_hi_sweep(h, base, 0x44, hi8)) return 1;
-        break;
-
-    case 7:
-        /* write high bits to 0x45 low byte, because some docs/code name 0x43/0x44/0x45 pairs differently */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        if (gus_global_write8_low_raw_hi_sweep(h, base, 0x45, hi8)) return 1;
-        break;
-
-    case 8:
-        /* high first on 0x45, then low */
-        if (gus_global_write8_low_raw_hi_sweep(h, base, 0x45, hi8)) return 1;
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        break;
-
-    case 9:
-        /*
-            Some emulators/firmware may treat reg 0x44 as a full 16-bit high/control
-            latch, but only after the low address is written to data port once.
-        */
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), 0x00)) return 1;
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x44, hi16)) return 1;
-        if (gus_global_write16_raw_hi_sweep(h, base, 0x43, lo16)) return 1;
-        break;
-    }
-
-    return 0;
-}
-
-static int gus_dram_write_pattern_mode_hi_sweep(HANDLE h, uint16_t base, int mode, uint32_t addr, uint8_t value, uint32_t count)
-{
-    for (uint32_t i = 0; i < count; i++) {
-        if (gus_dram_set_addr_mode_hi_sweep(h, base, addr + i, mode)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
-
-static int gus_dram_dump_inline_mode_hi_sweep(HANDLE h, uint16_t base, int mode, uint32_t addr, uint32_t count)
-{
-    printf("%06x:", addr);
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t v = 0;
-        if (gus_dram_set_addr_mode_hi_sweep(h, base, addr + i, mode)) return 1;
-        if (port_in8(h, (uint16_t)(base + 0x107), &v)) return 1;
-        printf(" %02x", v);
-    }
-    printf("\n");
-    return 0;
-}
-
-static int cmd_gus_dram_hiaddr_mode_sweep_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-dram-hiaddr-mode-sweep-safe <base>");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-
-    puts("GUS/PicoGUS DRAM high-address mode sweep");
-    puts("Success pattern should be:");
-    puts("  000000: 11 ...");
-    puts("  008000: 22 ...");
-    puts("  010000: 33 ...");
-    puts("  018000: 44 ...");
-    puts("  020000: 55 ...");
-
-    for (int mode = 0; mode <= 9; mode++) {
-        printf("\n================ MODE %d ================\n", mode);
-
-        if (gus_dram_write_pattern_mode_hi_sweep(h, base, mode, 0x00000, 0x11, 32)) return 1;
-        if (gus_dram_write_pattern_mode_hi_sweep(h, base, mode, 0x08000, 0x22, 32)) return 1;
-        if (gus_dram_write_pattern_mode_hi_sweep(h, base, mode, 0x10000, 0x33, 32)) return 1;
-        if (gus_dram_write_pattern_mode_hi_sweep(h, base, mode, 0x18000, 0x44, 32)) return 1;
-        if (gus_dram_write_pattern_mode_hi_sweep(h, base, mode, 0x20000, 0x55, 32)) return 1;
-
-        if (gus_dram_dump_inline_mode_hi_sweep(h, base, mode, 0x00000, 16)) return 1;
-        if (gus_dram_dump_inline_mode_hi_sweep(h, base, mode, 0x08000, 16)) return 1;
-        if (gus_dram_dump_inline_mode_hi_sweep(h, base, mode, 0x10000, 16)) return 1;
-        if (gus_dram_dump_inline_mode_hi_sweep(h, base, mode, 0x18000, 16)) return 1;
-        if (gus_dram_dump_inline_mode_hi_sweep(h, base, mode, 0x20000, 16)) return 1;
-    }
-
-    puts("\nmode sweep done.");
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Full/high-DRAM GF1 clean WAV playback                                      */
@@ -5606,136 +1669,8 @@ static int cmd_gus_dram_hiaddr_mode_sweep_safe(HANDLE h, int ac, char **av)
 #define GUS_FULL_CLEAN_MAX_UPLOAD (512u * 1024u)
 #endif
 
-static void gus_xor80_buffer_fullclean(uint8_t *buf, uint32_t n)
-{
-    for (uint32_t i = 0; i < n; i++) {
-        buf[i] ^= 0x80;
-    }
-}
 
-static int gus_guard_fill_range_fullclean(HANDLE h, uint16_t base, uint32_t addr, uint32_t count, uint8_t value)
-{
-    for (uint32_t i = 0; i < count; i++) {
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
 
-static int cmd_gus_wav_play_full_gf1_clean_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-play-full-gf1-clean-safe <base> <wavfile> [dram_addr] [sample_offset] [sample_count] [gain_x100] [freq] [listen_ms]");
-        puts("default: dram=0x10000 offset=0 count=remaining/clamped gain=400 freq=0x03c0 listen_ms=0/no-autostop");
-        puts("uses confirmed high-DRAM addr mode3, xor80 encoding, GF1 packed voice addresses");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-
-    uint32_t dram_addr     = (ac > 4) ? u32(av[4]) : 0x10000;
-    uint32_t sample_offset = (ac > 5) ? u32(av[5]) : 0;
-    uint32_t sample_count  = (ac > 6) ? u32(av[6]) : 0;
-    uint32_t gain_x100     = (ac > 7) ? u32(av[7]) : 400;
-    uint16_t freq          = (ac > 8) ? (uint16_t)u32(av[8]) : 0x03c0;
-    uint32_t listen_ms     = (ac > 9) ? u32(av[9]) : 0;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    uint32_t bytes_per_sample = 0;
-    uint32_t bytes_per_frame = 0;
-    uint32_t total_frames = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-
-    bytes_per_sample = (uint32_t)(wi.bits_per_sample / 8);
-    if (bytes_per_sample == 0) bytes_per_sample = 1;
-    bytes_per_frame = (uint32_t)wi.channels * bytes_per_sample;
-    if (bytes_per_frame == 0) bytes_per_frame = 1;
-    total_frames = (uint32_t)(wi.data_size / bytes_per_frame);
-
-    if (sample_offset >= total_frames) {
-        printf("wav: sample_offset %u >= frames %u\n", sample_offset, total_frames);
-        return 1;
-    }
-
-    if (sample_count == 0) {
-        sample_count = total_frames - sample_offset;
-    }
-
-    if (sample_count > GUS_FULL_CLEAN_MAX_UPLOAD) {
-        printf("sample_count %u clamped to %u for safe port upload\n", sample_count, GUS_FULL_CLEAN_MAX_UPLOAD);
-        sample_count = GUS_FULL_CLEAN_MAX_UPLOAD;
-    }
-
-    if (wav_convert_window_to_u8_gain(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) return 1;
-
-    if (n < 64) {
-        free(buf);
-        puts("wav: too few converted samples");
-        return 1;
-    }
-
-    gus_xor80_buffer_fullclean(buf, n);
-
-    /*
-        Fill a little before and after the target region with signed silence.
-        Keep this bounded so the command does not take forever.
-    */
-    {
-        uint32_t guard_start = (dram_addr >= 4096) ? (dram_addr - 4096) : 0;
-        uint32_t guard_count = n + 8192;
-        if (guard_count > GUS_FULL_CLEAN_MAX_UPLOAD + 8192) {
-            guard_count = GUS_FULL_CLEAN_MAX_UPLOAD + 8192;
-        }
-        puts("full-clean: bounded guard-fill around target region with 0x00 xor80/signed silence");
-        if (gus_guard_fill_range_fullclean(h, base, guard_start, guard_count, 0x00)) {
-            free(buf);
-            return 1;
-        }
-    }
-
-    if (gus_enable_dac_sequence(h, base)) {
-        free(buf);
-        return 1;
-    }
-
-    printf("gus-wav-play-full-gf1-clean-safe file=%s src_offset=%u dram=0x%06x samples=%u src_rate=%u freq=0x%04x gain=%u encoding=xor80 ctrl=0x00 active=0x0d vol=0xf000 volctrl=0x00 pan=0x08 listen_ms=%u\n",
-           path, sample_offset, dram_addr, n, wi.sample_rate, freq, gain_x100, listen_ms);
-
-    gus_print_u8_preview("encoded xor80 first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    free(buf);
-
-    if (gus_start_voice_gf1addr(h, base, dram_addr, n,
-                                freq,
-                                0x00,   /* one-shot */
-                                0x0d,
-                                0xf000,
-                                0x00,
-                                0x08)) {
-        return 1;
-    }
-
-    puts("started full-clean; no post-start polling/dumps");
-
-    if (listen_ms > 0) {
-        if (listen_ms > 30000) listen_ms = 30000;
-        Sleep(listen_ms);
-        if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-        puts("auto-stopped");
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Full WAV upload + verify, no 262144 clamp                                  */
@@ -5885,7 +1820,7 @@ done_reading_fullverify:
 static int gus_read_dram_bytes_fullverify(HANDLE h, uint16_t base, uint32_t addr, uint8_t *dst, uint32_t n)
 {
     for (uint32_t i = 0; i < n; i++) {
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
+        if (isa8888_gf1_dram_addr(gb(h), base, addr + i)) return 1;
         if (port_in8(h, (uint16_t)(base + 0x107), &dst[i])) return 1;
     }
     return 0;
@@ -5947,255 +1882,11 @@ static int gus_verify_dram_pages_fullverify(HANDLE h, uint16_t base, uint32_t dr
     return total_bad ? 2 : 0;
 }
 
-static int gus_guard_fill_range_fullverify(HANDLE h, uint16_t base, uint32_t addr, uint32_t count, uint8_t value)
-{
-    for (uint32_t i = 0; i < count; i++) {
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
-        if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
 
-static int cmd_gus_wav_upload_full_verify_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        puts("gus-wav-upload-full-verify-safe <base> <wavfile> [dram_addr] [sample_offset] [sample_count] [gain_x100] [freq] [play]");
-        puts("default: dram=0x10000 offset=0 count=whole remaining gain=400 freq=0x03c0 play=1");
-        puts("no 262144 conversion clamp; converts PCM to xor80, uploads, verifies sampled page windows, optionally plays");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-    uint32_t dram_addr     = (ac > 4) ? u32(av[4]) : 0x10000;
-    uint32_t sample_offset = (ac > 5) ? u32(av[5]) : 0;
-    uint32_t sample_count  = (ac > 6) ? u32(av[6]) : 0;
-    uint32_t gain_x100     = (ac > 7) ? u32(av[7]) : 400;
-    uint16_t freq          = (ac > 8) ? (uint16_t)u32(av[8]) : 0x03c0;
-    int play               = (ac > 9) ? (int)u32(av[9]) : 1;
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    int vrc = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-
-    if (gus_wav_convert_window_to_xor80_noclamp_fullverify(path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) {
-        return 1;
-    }
-
-    printf("gus-wav-upload-full-verify-safe file=%s src_offset=%u dram=0x%06x samples=%u src_rate=%u bits=%u ch=%u gain=%u freq=0x%04x play=%d encoding=xor80\n",
-           path, sample_offset, dram_addr, n, wi.sample_rate, wi.bits_per_sample, wi.channels, gain_x100, freq, play);
-
-    gus_print_u8_preview("encoded xor80 first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    {
-        uint32_t guard_start = (dram_addr >= 4096) ? dram_addr - 4096 : 0;
-        uint32_t guard_count = n + 8192;
-        puts("guard-fill around target with 0x00");
-        if (gus_guard_fill_range_fullverify(h, base, guard_start, guard_count, 0x00)) {
-            free(buf);
-            return 1;
-        }
-    }
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    vrc = gus_verify_dram_pages_fullverify(h, base, dram_addr, buf, n);
-    if (vrc == 1) {
-        free(buf);
-        return 1;
-    }
-
-    if (play) {
-        if (gus_enable_dac_sequence(h, base)) {
-            free(buf);
-            return 1;
-        }
-
-        if (gus_start_voice_gf1addr(h, base, dram_addr, n,
-                                    freq,
-                                    0x00,
-                                    0x0d,
-                                    0xf000,
-                                    0x00,
-                                    0x08)) {
-            free(buf);
-            return 1;
-        }
-
-        puts("started verified full upload; no post-start polling/dumps");
-    }
-
-    free(buf);
-    return vrc;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Official known-good GUS WAV player                                         */
-/* ------------------------------------------------------------------------- */
 
-static void usage_gus_play_safe_official(void)
-{
-    puts("gus-play-safe <base> <wavfile> [options]");
-    puts("");
-    puts("Confirmed-good defaults:");
-    puts("  dram=0x10000 offset=0 count=whole-WAV gain=400 freq=0x0400 verify=off play=on");
-    puts("");
-    puts("Options:");
-    puts("  --verify | verify       sampled per-page readback verification");
-    puts("  --no-play               upload/verify only");
-    puts("  --dram <hex/dec>        default 0x10000");
-    puts("  --offset <hex/dec>      WAV sample/frame offset, default 0");
-    puts("  --count <hex/dec>       sample/frame count, default whole remaining");
-    puts("  --gain <hex/dec>        gain x100, default 400");
-    puts("  --freq <hex/dec>        GF1 frequency register, default 0x0400");
-    puts("  --listen <ms>           auto-stop after ms, default 0/no-autostop");
-    puts("");
-    puts("Examples:");
-    puts("  gus-play-safe 0x8240 .\\test.wav");
-    puts("  gus-play-safe 0x8240 .\\test.wav --verify");
-    puts("  gus-play-safe 0x8240 .\\test.wav --verify --freq 0x03c0");
-    puts("  gus-play-safe 0x8240 .\\test.wav --no-play --verify");
-}
-
-static int cmd_gus_play_safe_official(HANDLE h, int ac, char **av)
-{
-    if (ac < 4) {
-        usage_gus_play_safe_official();
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *path = av[3];
-
-    uint32_t dram_addr     = 0x10000;
-    uint32_t sample_offset = 0;
-    uint32_t sample_count  = 0;       /* 0 = whole remaining WAV */
-    uint32_t gain_x100     = 400;
-    uint16_t freq          = 0x0400;
-    uint32_t listen_ms     = 0;
-    int verify             = 0;
-    int play               = 1;
-
-    for (int i = 4; i < ac; i++) {
-        if (!_stricmp(av[i], "--verify") || !_stricmp(av[i], "verify")) {
-            verify = 1;
-        } else if (!_stricmp(av[i], "--no-verify")) {
-            verify = 0;
-        } else if (!_stricmp(av[i], "--no-play")) {
-            play = 0;
-        } else if (!_stricmp(av[i], "--play")) {
-            play = 1;
-        } else if ((!_stricmp(av[i], "--dram") || !_stricmp(av[i], "dram")) && i + 1 < ac) {
-            dram_addr = u32(av[++i]);
-        } else if ((!_stricmp(av[i], "--offset") || !_stricmp(av[i], "offset")) && i + 1 < ac) {
-            sample_offset = u32(av[++i]);
-        } else if ((!_stricmp(av[i], "--count") || !_stricmp(av[i], "count")) && i + 1 < ac) {
-            sample_count = u32(av[++i]);
-        } else if ((!_stricmp(av[i], "--gain") || !_stricmp(av[i], "gain")) && i + 1 < ac) {
-            gain_x100 = u32(av[++i]);
-        } else if ((!_stricmp(av[i], "--freq") || !_stricmp(av[i], "freq")) && i + 1 < ac) {
-            freq = (uint16_t)u32(av[++i]);
-        } else if ((!_stricmp(av[i], "--listen") || !_stricmp(av[i], "listen")) && i + 1 < ac) {
-            listen_ms = u32(av[++i]);
-        } else if (!_stricmp(av[i], "--help") || !_stricmp(av[i], "help")) {
-            usage_gus_play_safe_official();
-            return 0;
-        } else {
-            printf("gus-play-safe: unknown option: %s\n", av[i]);
-            usage_gus_play_safe_official();
-            return 2;
-        }
-    }
-
-    GUS_WAV_INFO wi;
-    uint8_t *buf = NULL;
-    uint32_t n = 0;
-    int vrc = 0;
-
-    if (wav_read_info(path, &wi)) return 1;
-
-    if (gus_wav_convert_window_to_xor80_noclamp_fullverify(
-            path, &wi, sample_offset, sample_count, gain_x100, &buf, &n)) {
-        return 1;
-    }
-
-    printf("gus-play-safe file=%s dram=0x%06x offset=%u samples=%u src_rate=%u bits=%u ch=%u gain=%u freq=0x%04x verify=%d play=%d listen_ms=%u\n",
-           path, dram_addr, sample_offset, n, wi.sample_rate, wi.bits_per_sample,
-           wi.channels, gain_x100, freq, verify, play, listen_ms);
-
-    gus_print_u8_preview("encoded xor80 first bytes:", buf, n);
-    wav_analyze_u8_buffer(buf, n);
-
-    {
-        uint32_t guard_start = (dram_addr >= 4096) ? dram_addr - 4096 : 0;
-        uint32_t guard_count = n + 8192;
-        puts("gus-play-safe: bounded guard-fill around target with 0x00");
-        if (gus_guard_fill_range_fullverify(h, base, guard_start, guard_count, 0x00)) {
-            free(buf);
-            return 1;
-        }
-    }
-
-    if (gus_upload_u8_buffer_safe(h, base, dram_addr, buf, n)) {
-        free(buf);
-        return 1;
-    }
-
-    if (verify) {
-        vrc = gus_verify_dram_pages_fullverify(h, base, dram_addr, buf, n);
-        if (vrc == 1) {
-            free(buf);
-            return 1;
-        }
-        if (vrc != 0) {
-            printf("gus-play-safe: verify failed vrc=%d; not starting playback\n", vrc);
-            free(buf);
-            return vrc;
-        }
-    } else {
-        puts("gus-play-safe: verify skipped");
-    }
-
-    free(buf);
-    buf = NULL;
-
-    if (play) {
-        if (gus_enable_dac_sequence(h, base)) {
-            return 1;
-        }
-
-        if (gus_start_voice_gf1addr(h, base, dram_addr, n,
-                                    freq,
-                                    0x00,   /* one-shot */
-                                    0x0d,   /* active voices */
-                                    0xf000, /* volume */
-                                    0x00,   /* volctrl */
-                                    0x08))  /* pan center */
-        {
-            return 1;
-        }
-
-        puts("gus-play-safe: started; no post-start polling/dumps");
-
-        if (listen_ms > 0) {
-            if (listen_ms > 60000) listen_ms = 60000;
-            Sleep(listen_ms);
-            if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
-            puts("gus-play-safe: auto-stopped");
-        }
-    } else {
-        puts("gus-play-safe: no-play requested; upload complete");
-    }
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Known-good GUS self-test                                                   */
@@ -6204,7 +1895,7 @@ static int cmd_gus_play_safe_official(HANDLE h, int ac, char **av)
 static int gus_selftest_write_byte_run(HANDLE h, uint16_t base, uint32_t addr, uint8_t value, uint32_t count)
 {
     for (uint32_t i = 0; i < count; i++) {
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
+        if (isa8888_gf1_dram_addr(gb(h), base, addr + i)) return 1;
         if (port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
     }
     return 0;
@@ -6213,7 +1904,7 @@ static int gus_selftest_write_byte_run(HANDLE h, uint16_t base, uint32_t addr, u
 static int gus_selftest_read_byte_run(HANDLE h, uint16_t base, uint32_t addr, uint8_t *out, uint32_t count)
 {
     for (uint32_t i = 0; i < count; i++) {
-        if (gus_dram_set_addr(h, base, addr + i)) return 1;
+        if (isa8888_gf1_dram_addr(gb(h), base, addr + i)) return 1;
         if (port_in8(h, (uint16_t)(base + 0x107), &out[i])) return 1;
     }
     return 0;
@@ -6278,7 +1969,7 @@ static int gus_selftest_upload_verify(HANDLE h, uint16_t base)
         buf[i] = (uint8_t)(((i * 37u) ^ (i >> 3) ^ 0x5au) & 0xffu);
     }
 
-    if (gus_upload_u8_buffer_safe(h, base, 0x10000, buf, N)) {
+    if (isa8888_gf1_dram_write(gb(h), base, 0x10000, buf, N)) {
         free(buf);
         return 1;
     }
@@ -6322,7 +2013,7 @@ static int gus_selftest_optional_wav(HANDLE h, uint16_t base, const char *path)
     printf("  wav=%s samples=%u src_rate=%u bits=%u ch=%u\n",
            path, n, wi.sample_rate, wi.bits_per_sample, wi.channels);
 
-    if (gus_upload_u8_buffer_safe(h, base, 0x10000, buf, n)) {
+    if (isa8888_gf1_dram_write(gb(h), base, 0x10000, buf, n)) {
         free(buf);
         return 1;
     }
@@ -6352,7 +2043,7 @@ static int gus_selftest_optional_wav(HANDLE h, uint16_t base, const char *path)
 
     puts("  playing ~1.6s known-good WAV chunk...");
     Sleep(1600);
-    if (gus_global_write8_high(h, base, 0x00, 0x03)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x00, 0x03)) return 1;
     puts("  WAV playback check done");
 
     return 0;
@@ -6400,197 +2091,21 @@ static int cmd_gus_known_good_selftest_safe(HANDLE h, int ac, char **av)
 
 /* ------------------------------------------------------------------------- */
 /* Conservative GUS DMA kick debugger                                         */
-/* ------------------------------------------------------------------------- */
 
-static int gus_dbg_global_write16(HANDLE h, uint16_t base, uint8_t reg, uint16_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x104), (uint8_t)(value & 0xff))) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x105), (uint8_t)((value >> 8) & 0xff))) return 1;
-    return 0;
-}
 
-static int gus_dbg_global_write8_high(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    if (port_out8(h, (uint16_t)(base + 0x105), value)) return 1;
-    return 0;
-}
 
-static int gus_dbg_global_read16(HANDLE h, uint16_t base, uint8_t reg, uint16_t *out)
-{
-    uint8_t lo = 0, hi = 0;
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x104), &lo)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), &hi)) return 1;
-    *out = (uint16_t)(lo | ((uint16_t)hi << 8));
-    return 0;
-}
 
-static int gus_dbg_global_read8_high(HANDLE h, uint16_t base, uint8_t reg, uint8_t *out)
-{
-    if (port_out8(h, (uint16_t)(base + 0x103), reg)) return 1;
-    if (port_in8(h, (uint16_t)(base + 0x105), out)) return 1;
-    return 0;
-}
 
-static int gus_dma_program_addr_debug_mode(HANDLE h, uint16_t base, uint32_t dram, int mode,
-                                           uint16_t *prog42, uint16_t *prog44)
-{
-    uint32_t a = dram;
-    uint16_t r42 = 0;
-    uint16_t r44 = 0;
-
-    switch (mode) {
-    default:
-    case 0:
-        /*
-            Legacy comparison: many old test commands effectively reduced this
-            to low DMA address bits. Keep it available for before/after.
-        */
-        a = dram >> 4;
-        r42 = (uint16_t)(a & 0xffffu);
-        r44 = (uint16_t)(((a >> 16) & 0xffu) << 8);
-        break;
-
-    case 1:
-        /* raw byte-address style */
-        a = dram;
-        r42 = (uint16_t)(a & 0xffffu);
-        r44 = (uint16_t)(((a >> 16) & 0xffu) << 8);
-        break;
-
-    case 2:
-        /* GF1-style shifted by 4 */
-        a = dram >> 4;
-        r42 = (uint16_t)(a & 0xffffu);
-        r44 = (uint16_t)(((a >> 16) & 0xffu) << 8);
-        break;
-
-    case 3:
-        /* GF1 voice-address-like shifted by 5 */
-        a = dram >> 5;
-        r42 = (uint16_t)(a & 0xffffu);
-        r44 = (uint16_t)(((a >> 16) & 0xffu) << 8);
-        break;
-    }
-
-    *prog42 = r42;
-    *prog44 = r44;
-
-    /*
-        DMA start register is 0x42. For high byte, reuse confirmed mode3 style
-        of writing high address byte into high side of 0x44. If the hardware
-        ignores 0x44 for DMA, the readback will tell us.
-    */
-    if (gus_dbg_global_write16(h, base, 0x42, r42)) return 1;
-    if (gus_dbg_global_write16(h, base, 0x44, r44)) return 1;
-
-    return 0;
-}
-
-static int cmd_gus_dma_kick_debug_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-dma-kick-debug-safe <base> <dram_addr> <ctrl> [settle_ms] [addr_mode]");
-        puts("addr_mode: 0=legacy/shift4 compare, 1=raw byte, 2=shift4, 3=shift5");
-        puts("recommended: one case at a time; avoid ctrl sweeps after hang");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint32_t dram = u32(av[3]);
-    uint8_t ctrl = (uint8_t)u32(av[4]);
-    uint32_t settle_ms = (ac > 5) ? u32(av[5]) : 100;
-    int mode = (ac > 6) ? (int)u32(av[6]) : 0;
-
-    uint16_t before42 = 0, after42 = 0;
-    uint16_t before44 = 0, after44 = 0;
-    uint8_t before41 = 0, after41 = 0;
-    uint16_t prog42 = 0, prog44 = 0;
-
-    if (settle_ms > 1000) settle_ms = 1000;
-
-    if (gus_dbg_global_read16(h, base, 0x42, &before42)) return 1;
-    if (gus_dbg_global_read16(h, base, 0x44, &before44)) return 1;
-    if (gus_dbg_global_read8_high(h, base, 0x41, &before41)) return 1;
-
-    printf("gus-dma-kick-debug-safe base=0x%04x requested_dram=0x%06x ctrl=0x%02x settle=%ums addr_mode=%d\n",
-           base, dram, ctrl, settle_ms, mode);
-    printf("  before: reg42=0x%04x reg44=0x%04x ctrl41hi=0x%02x\n",
-           before42, before44, before41);
-
-    /*
-        Stop/clear DMA-ish ctrl first, but keep conservative. Do not do loops.
-    */
-    if (gus_dbg_global_write8_high(h, base, 0x41, 0x00)) return 1;
-
-    if (gus_dma_program_addr_debug_mode(h, base, dram, mode, &prog42, &prog44)) return 1;
-
-    printf("  programmed: reg42=0x%04x reg44=0x%04x\n", prog42, prog44);
-
-    if (gus_dbg_global_read16(h, base, 0x42, &after42)) return 1;
-    if (gus_dbg_global_read16(h, base, 0x44, &after44)) return 1;
-    if (gus_dbg_global_read8_high(h, base, 0x41, &after41)) return 1;
-
-    printf("  readback-before-start: reg42=0x%04x reg44=0x%04x ctrl41hi=0x%02x\n",
-           after42, after44, after41);
-
-    if (gus_dbg_global_write8_high(h, base, 0x41, ctrl)) return 1;
-
-    Sleep(settle_ms);
-
-    if (gus_dbg_global_read16(h, base, 0x42, &after42)) return 1;
-    if (gus_dbg_global_read16(h, base, 0x44, &after44)) return 1;
-    if (gus_dbg_global_read8_high(h, base, 0x41, &after41)) return 1;
-
-    printf("  after-start: reg42=0x%04x reg44=0x%04x ctrl41hi=0x%02x\n",
-           after42, after44, after41);
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Safe GUS DMA state/probe                                                   */
 /* ------------------------------------------------------------------------- */
 
-static int gus_state_sel(HANDLE h, uint16_t base, uint8_t reg)
-{
-    return port_out8(h, (uint16_t)(base + 0x103), reg);
-}
 
-static int gus_state_read_lo(HANDLE h, uint16_t base, uint8_t *v)
-{
-    return port_in8(h, (uint16_t)(base + 0x104), v);
-}
 
-static int gus_state_read_hi(HANDLE h, uint16_t base, uint8_t *v)
-{
-    return port_in8(h, (uint16_t)(base + 0x105), v);
-}
 
-static int gus_state_write_hi(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    if (gus_state_sel(h, base, reg)) return 1;
-    return port_out8(h, (uint16_t)(base + 0x105), value);
-}
 
-static int gus_state_read16(HANDLE h, uint16_t base, uint8_t reg, uint16_t *out)
-{
-    uint8_t lo = 0, hi = 0;
-    if (gus_state_sel(h, base, reg)) return 1;
-    if (gus_state_read_lo(h, base, &lo)) return 1;
-    if (gus_state_read_hi(h, base, &hi)) return 1;
-    *out = (uint16_t)(lo | ((uint16_t)hi << 8));
-    return 0;
-}
 
-static int gus_state_read_hi8(HANDLE h, uint16_t base, uint8_t reg, uint8_t *out)
-{
-    if (gus_state_sel(h, base, reg)) return 1;
-    if (gus_state_read_hi(h, base, out)) return 1;
-    return 0;
-}
 
 static void gus_decode_dma_ctrl41(uint8_t v)
 {
@@ -6616,22 +2131,22 @@ static int gus_dump_dma_related_state(HANDLE h, uint16_t base, const char *tag)
 
     printf("---- GUS DMA state: %s ----\n", tag ? tag : "");
 
-    if (gus_state_read16(h, base, 0x40, &r40)) return 1;
-    if (gus_state_read_hi8(h, base, 0x41, &ctrl41)) return 1;
-    if (gus_state_read16(h, base, 0x42, &r42)) return 1;
-    if (gus_state_read16(h, base, 0x43, &r43)) return 1;
-    if (gus_state_read16(h, base, 0x44, &r44)) return 1;
-    if (gus_state_read16(h, base, 0x45, &r45)) return 1;
-    if (gus_state_read16(h, base, 0x46, &r46)) return 1;
-    if (gus_state_read16(h, base, 0x47, &r47)) return 1;
-    if (gus_state_read16(h, base, 0x48, &r48)) return 1;
-    if (gus_state_read16(h, base, 0x49, &r49)) return 1;
-    if (gus_state_read16(h, base, 0x4a, &r4a)) return 1;
-    if (gus_state_read16(h, base, 0x4b, &r4b)) return 1;
-    if (gus_state_read16(h, base, 0x4c, &r4c)) return 1;
-    if (gus_state_read16(h, base, 0x4d, &r4d)) return 1;
-    if (gus_state_read16(h, base, 0x4e, &r4e)) return 1;
-    if (gus_state_read16(h, base, 0x4f, &r4f)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x40, &r40)) return 1;
+    if (isa8888_gf1_read8(gb(h), base, 0x41, &ctrl41)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x42, &r42)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x43, &r43)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x44, &r44)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x45, &r45)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x46, &r46)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x47, &r47)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x48, &r48)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x49, &r49)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x4a, &r4a)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x4b, &r4b)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x4c, &r4c)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x4d, &r4d)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x4e, &r4e)) return 1;
+    if (isa8888_gf1_read16(gb(h), base, 0x4f, &r4f)) return 1;
 
     /*
         These selector/data ports are useful for sanity when traces show access
@@ -6673,156 +2188,13 @@ static int cmd_gus_dma_state_safe(HANDLE h, int ac, char **av)
     return gus_dump_dma_related_state(h, base, "snapshot");
 }
 
-static int cmd_gus_dma_ctrl_probe_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("gus-dma-ctrl-probe-safe <base> [ctrl] [settle_ms]");
-        puts("default ctrl=0x01 settle=500");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    uint8_t ctrl = (ac > 3) ? (uint8_t)u32(av[3]) : 0x01;
-    uint32_t settle_ms = (ac > 4) ? u32(av[4]) : 500;
-    if (settle_ms > 2000) settle_ms = 2000;
-
-    printf("gus-dma-ctrl-probe-safe base=0x%04x ctrl=0x%02x settle=%u ms\n",
-           base, ctrl, settle_ms);
-
-    if (gus_dump_dma_related_state(h, base, "before ctrl write")) return 1;
-
-    /*
-        Conservative: write only reg41 high byte, same as the debug kick,
-        and do not alter address registers.
-    */
-    if (gus_state_write_hi(h, base, 0x41, ctrl)) return 1;
-
-    Sleep(settle_ms);
-
-    if (gus_dump_dma_related_state(h, base, "after ctrl write")) return 1;
-
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
-/* Raw IT8888 DDMA register dump/poke                                         */
-/* ------------------------------------------------------------------------- */
 
-static uint16_t ddma_base_for_channel_safe(unsigned ch)
-{
-    switch (ch) {
-    case 0: return 0x8380;
-    case 1: return 0x8390;
-    case 2: return 0x83a0;
-    case 3: return 0x83b0;
-    case 4: return 0x0000;
-    case 5: return 0x83d0;
-    case 6: return 0x83e0;
-    case 7: return 0x83f0;
-    default: return 0x0000;
-    }
-}
 
-static int ddma_read_reg8_safe(HANDLE h, uint16_t base, uint8_t off, uint8_t *out)
-{
-    return port_in8(h, (uint16_t)(base + off), out);
-}
 
-static int ddma_write_reg8_safe(HANDLE h, uint16_t base, uint8_t off, uint8_t value)
-{
-    return port_out8(h, (uint16_t)(base + off), value);
-}
 
-static uint16_t ddma_le16_from_regs(const uint8_t *r, unsigned off)
-{
-    return (uint16_t)(r[off] | ((uint16_t)r[off + 1] << 8));
-}
 
-static uint32_t ddma_le32_from_regs(const uint8_t *r, unsigned off)
-{
-    return (uint32_t)r[off] |
-           ((uint32_t)r[off + 1] << 8) |
-           ((uint32_t)r[off + 2] << 16) |
-           ((uint32_t)r[off + 3] << 24);
-}
-
-static int cmd_ddma_reg_dump_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("ddma-reg-dump-safe <channel>");
-        puts("known bases: ch0=8380 ch1=8390 ch2=83a0 ch3=83b0 ch5=83d0 ch6=83e0 ch7=83f0");
-        return 2;
-    }
-
-    unsigned ch = (unsigned)u32(av[2]);
-    uint16_t base = ddma_base_for_channel_safe(ch);
-    uint8_t r[16];
-
-    if (!base) {
-        printf("ddma-reg-dump-safe: invalid/unsupported channel %u\n", ch);
-        return 2;
-    }
-
-    for (unsigned i = 0; i < 16; i++) {
-        if (ddma_read_reg8_safe(h, base, (uint8_t)i, &r[i])) return 1;
-    }
-
-    printf("ddma-reg-dump-safe ch=%u base=0x%04x\n", ch, base);
-    printf("  raw:");
-    for (unsigned i = 0; i < 16; i++) {
-        printf(" %02x", r[i]);
-    }
-    printf("\n");
-
-    printf("  +00..+03 phys/log bytes? : %02x %02x %02x %02x  le32=0x%08x\n",
-           r[0], r[1], r[2], r[3], ddma_le32_from_regs(r, 0));
-    printf("  +04..+05 count/end?      : %02x %02x        le16=0x%04x\n",
-           r[4], r[5], ddma_le16_from_regs(r, 4));
-    printf("  +06 +07                 : %02x %02x\n", r[6], r[7]);
-    printf("  +08 cmd                 : 0x%02x\n", r[8]);
-    printf("  +09                     : 0x%02x\n", r[9]);
-    printf("  +0a                     : 0x%02x\n", r[10]);
-    printf("  +0b mode                : 0x%02x\n", r[11]);
-    printf("  +0c                     : 0x%02x\n", r[12]);
-    printf("  +0d status?/mask?       : 0x%02x\n", r[13]);
-    printf("  +0e                     : 0x%02x\n", r[14]);
-    printf("  +0f terminal/status?    : 0x%02x\n", r[15]);
-
-    printf("  bit hints:\n");
-    printf("    cmd bit2=%u bit3=%u raw=0x%02x\n", (r[8] >> 2) & 1, (r[8] >> 3) & 1, r[8]);
-    printf("    mode raw=0x%02x status/raw0f=0x%02x\n", r[11], r[15]);
-
-    return 0;
-}
-
-static int cmd_ddma_reg_poke_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("ddma-reg-poke-safe <channel> <offset> <value>");
-        puts("Careful: raw one-byte write to IT8888 DDMA register window.");
-        return 2;
-    }
-
-    unsigned ch = (unsigned)u32(av[2]);
-    uint32_t off32 = u32(av[3]);
-    uint8_t value = (uint8_t)u32(av[4]);
-    uint16_t base = ddma_base_for_channel_safe(ch);
-    uint8_t before = 0, after = 0;
-
-    if (!base || off32 > 0x0f) {
-        printf("ddma-reg-poke-safe: invalid ch/off ch=%u off=0x%x\n", ch, off32);
-        return 2;
-    }
-
-    if (ddma_read_reg8_safe(h, base, (uint8_t)off32, &before)) return 1;
-    if (ddma_write_reg8_safe(h, base, (uint8_t)off32, value)) return 1;
-    if (ddma_read_reg8_safe(h, base, (uint8_t)off32, &after)) return 1;
-
-    printf("ddma-reg-poke-safe ch=%u base=0x%04x off=0x%02x before=0x%02x write=0x%02x after=0x%02x\n",
-           ch, base, (unsigned)off32, before, value, after);
-
-    return 0;
-}
 
 /* DDMA safe register probing: only safe read offsets */
 static uint16_t ddma_tool_base_for_channel_safe(unsigned ch)
@@ -6852,37 +2224,6 @@ static int ddma_tool_read_port8(HANDLE h, uint16_t port, uint8_t *out)
     return 0;
 }
 
-static int cmd_ddma_reg_dump_safe_defined(HANDLE h, int ac, char **av)
-{
-    if (ac < 3) {
-        puts("ddma-reg-dump-safe <channel>");
-        return 2;
-    }
-
-    unsigned ch = (unsigned)u32(av[2]);
-    uint16_t base = ddma_tool_base_for_channel_safe(ch);
-    uint8_t v[16];
-    memset(v, 0, sizeof(v));
-
-    if (!base) {
-        printf("ddma-reg-dump-safe: unsupported channel %u\n", ch);
-        return 2;
-    }
-
-    for (int i = 0; i <= 5; i++) {
-        if (ddma_tool_read_port8(h, (uint16_t)(base + i), &v[i])) return 1;
-    }
-    if (ddma_tool_read_port8(h, (uint16_t)(base + 0x08), &v[0x08])) return 1;
-    if (ddma_tool_read_port8(h, (uint16_t)(base + 0x0f), &v[0x0f])) return 1;
-
-    printf("ddma-reg-dump-safe ch=%u base=0x%04x\n", ch, base);
-    printf("  +00..+03 addr/current? %02x %02x %02x %02x\n", v[0], v[1], v[2], v[3]);
-    printf("  +04..+05 count?        %02x %02x\n", v[4], v[5]);
-    printf("  +08 status             %02x\n", v[0x08]);
-    printf("  +0f mask               %02x\n", v[0x0f]);
-    printf("  note: +09 request and +0b mode are not read here.\n");
-    return 0;
-}
 
 static int cmd_ddma_probe_ch_safe_defined(HANDLE h, int ac, char **av)
 {
@@ -7062,100 +2403,13 @@ static int cmd_trace(HANDLE h) {
 /* Official low-memory GUS DDMA landing test                                  */
 /* ------------------------------------------------------------------------- */
 
-static int land_port_out8(HANDLE h, uint16_t port, uint8_t value)
-{
-    IT8888_PORT_ACCESS a;
-    DWORD r;
-    memset(&a, 0, sizeof(a));
-    a.Port = port;
-    a.Width = 1;
-    a.Value = value;
-    return ioctl(h, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r) ? 0 : 1;
-}
 
-static int land_port_in8(HANDLE h, uint16_t port, uint8_t *value)
-{
-    IT8888_PORT_ACCESS a;
-    DWORD r;
-    memset(&a, 0, sizeof(a));
-    a.Port = port;
-    a.Width = 1;
-    if (!ioctl(h, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a), &r))
-        return 1;
-    *value = (uint8_t)a.Value;
-    return 0;
-}
 
-static int land_gus_sel(HANDLE h, uint16_t base, uint8_t reg)
-{
-    return land_port_out8(h, (uint16_t)(base + 0x103), reg);
-}
 
-static int land_gus_write16(HANDLE h, uint16_t base, uint8_t reg, uint16_t value)
-{
-    if (land_gus_sel(h, base, reg)) return 1;
-    if (land_port_out8(h, (uint16_t)(base + 0x104), (uint8_t)(value & 0xff))) return 1;
-    if (land_port_out8(h, (uint16_t)(base + 0x105), (uint8_t)(value >> 8))) return 1;
-    return 0;
-}
 
-static int land_gus_write_hi8(HANDLE h, uint16_t base, uint8_t reg, uint8_t value)
-{
-    if (land_gus_sel(h, base, reg)) return 1;
-    if (land_port_out8(h, (uint16_t)(base + 0x105), value)) return 1;
-    return 0;
-}
 
-/*
-   CPU DRAM port access used by the already-proven safe GUS DRAM path:
-     reg43 = low 16 address
-     reg44 = high 16 address
-     base+0x107 = DRAM data port, auto-incrementing
-*/
-static int land_gus_set_dram_addr(HANDLE h, uint16_t base, uint32_t addr)
-{
-    if (land_gus_write16(h, base, 0x43, (uint16_t)(addr & 0xffff))) return 1;
-    if (land_gus_write16(h, base, 0x44, (uint16_t)((addr >> 16) & 0xffff))) return 1;
-    return 0;
-}
 
-static int land_gus_dram_fill(HANDLE h, uint16_t base, uint32_t addr, uint32_t count, uint8_t value)
-{
-    /*
-       Do NOT assume the GF1 DRAM data port auto-increments on write.
 
-       After land_gus_dram_read() was fixed to use per-byte addressing,
-       preclear exposed that this fill helper had the same bad assumption:
-       it was not clearing the whole requested window.
-
-       Use conservative per-byte addressing for correctness.
-    */
-    for (uint32_t i = 0; i < count; ++i) {
-        if (land_gus_set_dram_addr(h, base, addr + i)) return 1;
-        if (land_port_out8(h, (uint16_t)(base + 0x107), value)) return 1;
-    }
-    return 0;
-}
-
-static int land_gus_dram_read(HANDLE h, uint16_t base, uint32_t addr, uint8_t *buf, uint32_t count)
-{
-    /*
-       Do NOT assume the GF1 DRAM read port auto-increments.
-
-       Empirical result:
-         - external gus-dram-dump showed correct changing bytes
-         - this helper, when it set address once and read repeatedly, returned
-           the first byte over and over: fc fc fc fc ...
-
-       So for verification, use the conservative proven behavior: set the DRAM
-       address for each byte, then read one byte from base+0x107.
-    */
-    for (uint32_t i = 0; i < count; ++i) {
-        if (land_gus_set_dram_addr(h, base, addr + i)) return 1;
-        if (land_port_in8(h, (uint16_t)(base + 0x107), &buf[i])) return 1;
-    }
-    return 0;
-}
 
 /*
    GUS DMA address uses the observed GF1 DMA address register format:
@@ -7170,10 +2424,10 @@ static int land_gus_dma_kick_writeonly(HANDLE h, uint16_t base, uint32_t dram, u
     uint16_t lo = (uint16_t)(gf1_dma_addr & 0xffff);
     uint16_t hi = (uint16_t)((gf1_dma_addr >> 16) & 0xffff);
 
-    if (land_gus_write_hi8(h, base, 0x41, 0x00)) return 1;
-    if (land_gus_write16(h, base, 0x42, lo)) return 1;
-    if (land_gus_write16(h, base, 0x44, hi)) return 1;
-    if (land_gus_write_hi8(h, base, 0x41, ctrl)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x41, 0x00)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x42, lo)) return 1;
+    if (isa8888_gf1_write16(gb(h), base, 0x44, hi)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x41, ctrl)) return 1;
 
     Sleep(settle_ms);
     return 0;
@@ -7243,12 +2497,12 @@ static int cmd_gus_ddma_land_low_safe(HANDLE h, int ac, char **av)
     printf("host dma filled offset=0 count=%u value=0x%02x\n", count, marker);
 
     printf("clearing GUS DRAM target with 0x00...\n");
-    if (land_gus_dram_fill(h, base, dram, count, 0x00))
+    if (isa8888_gf1_dram_fill(gb(h), base, dram, count, 0x00))
         return 1;
 
     uint8_t pre[4096];
     memset(pre, 0, sizeof(pre));
-    if (land_gus_dram_read(h, base, dram, pre, count))
+    if (isa8888_gf1_dram_read(gb(h), base, dram, pre, count))
         return 1;
 
     uint32_t pre_bad = 0;
@@ -7289,7 +2543,7 @@ static int cmd_gus_ddma_land_low_safe(HANDLE h, int ac, char **av)
 
     uint8_t got[4096];
     memset(got, 0, sizeof(got));
-    if (land_gus_dram_read(h, base, dram, got, count))
+    if (isa8888_gf1_dram_read(gb(h), base, dram, got, count))
         return 1;
         uint32_t bad = 0;
     uint32_t first_bad = 0xffffffffu;
@@ -7528,64 +2782,18 @@ static int dma_write_low_buffer(HANDLE h, const uint8_t *buf, uint32_t count)
 
 /* ------------------------------------------------------------------------- */
 /* Play already-DDMA-loaded GUS DRAM region using GF1 packed byte addresses    */
-/* ------------------------------------------------------------------------- */
 
-static void land_gf1_pack_addr(uint32_t byte_addr, uint16_t *msw, uint16_t *lsw)
-{
-    *msw = (uint16_t)((byte_addr >> 7) & 0xffff);
-    *lsw = (uint16_t)((byte_addr & 0x7f) << 9);
-}
 
-static int land_gus_set_active_voices(HANDLE h, uint16_t base, uint8_t active)
-{
-    /*
-       Matches the known-good clean/xor80 path active voice setting.
-       This is local/minimal and only used by the DDMA audition command.
-    */
-    if (land_port_out8(h, (uint16_t)(base + 0x103), 0x0e)) return 1;
-    if (land_port_out8(h, (uint16_t)(base + 0x105), active)) return 1;
-    return 0;
-}
-
-static int land_gus_select_voice(HANDLE h, uint16_t base, uint8_t voice)
-{
-    return land_port_out8(h, (uint16_t)(base + 0x102), voice);
-}
 
 static int land_gus_voice_stop_local(HANDLE h, uint16_t base, uint8_t voice)
 {
-    if (land_gus_select_voice(h, base, voice)) return 1;
-    if (land_gus_write_hi8(h, base, 0x00, 0x03)) return 1; /* stop voice */
-    if (land_gus_write_hi8(h, base, 0x0d, 0x03)) return 1; /* stop vol ramp */
+    if (isa8888_gf1_voice(gb(h), base, voice)) return 1;
+    if (isa8888_gf1_write8(gb(h), base, 0x00, 0x03)) return 1; /* stop voice */
+    if (isa8888_gf1_write8(gb(h), base, 0x0d, 0x03)) return 1; /* stop vol ramp */
     return 0;
 }
 
 
-static int land_gus_enable_dac_local(HANDLE h, uint16_t base)
-{
-    /*
-       GF1 reset/DAC register is global register 0x4c.
-       The known-good path reports reset-readback=0x07.
-
-       Sequence used here:
-         0x01 : master reset deassert/known reset base state
-         delay
-         0x07 : master + DAC enable + IRQ enable bits, matching known-good readback
-
-       Do not read back here; this is a write-only/safe playback setup helper.
-    */
-    printf("play setup: enable GF1 DAC/reset reg 0x4c -> 0x07\n");
-
-    if (land_port_out8(h, (uint16_t)(base + 0x103), 0x4c)) return 1;
-    if (land_port_out8(h, (uint16_t)(base + 0x105), 0x01)) return 1;
-    Sleep(20);
-
-    if (land_port_out8(h, (uint16_t)(base + 0x103), 0x4c)) return 1;
-    if (land_port_out8(h, (uint16_t)(base + 0x105), 0x07)) return 1;
-    Sleep(20);
-
-    return 0;
-}
 static int land_gus_play_ddma_loaded_region(HANDLE h,
                                             uint16_t base,
                                             uint32_t dram,
@@ -7646,30 +2854,6 @@ static int land_gus_play_ddma_loaded_region(HANDLE h,
 
 /* ------------------------------------------------------------------------- */
 /* Post-transfer DDMA quiesce: write-only, no DDMA/status reads                */
-/* ------------------------------------------------------------------------- */
-
-static int land_ddma_quiesce_channel(HANDLE h, uint16_t ddma_base, uint8_t ch)
-{
-    /*
-       IT8888 DDMA window mirrors 8237-ish registers.
-       +0F is the mask register.  0x04 | channel masks that channel.
-       +08 is command/status depending on direction; write 0x00 to leave command
-       neutral for the next bring-up transfer.
-
-       Do not read the DDMA window here. Raw/status reads have already proven
-       risky on this platform.
-    */
-    uint8_t mask = (uint8_t)(0x04u | (ch & 3u));
-
-    printf("post-quiesce: mask DDMA ch%u base=0x%04x mask=0x%02x\n",
-           (unsigned)(ch & 3u), ddma_base, mask);
-
-    if (land_port_out8(h, (uint16_t)(ddma_base + 0x0f), mask)) return 1;
-    if (land_port_out8(h, (uint16_t)(ddma_base + 0x08), 0x00)) return 1;
-
-    Sleep(100);
-    return 0;
-}
 static int cmd_gus_ddma_wav_load_low_safe(HANDLE h, int ac, char **av)
 {
     if (ac < 5) {
@@ -7801,7 +2985,7 @@ if (!ioctl(h, IOCTL_IT8888_DDMA_CLEAR, NULL, 0, NULL, 0, &r)) {
     uint32_t attempt = 0;
 
     for (attempt = 1; attempt <= 10; ++attempt) {
-        if (land_gus_dram_read(h, base, dram, got, n)) {
+        if (isa8888_gf1_dram_read(gb(h), base, dram, got, n)) {
             free(got);
             free(encoded);
             return 1;
@@ -7860,201 +3044,6 @@ free(got);
 
 /* ------------------------------------------------------------------------- */
 /* Chunked DMA-fed WAV upload: repeats proven <=4KiB DDMA primitive            */
-/* ------------------------------------------------------------------------- */
-
-static int cmd_gus_ddma_wav_chunked_low_safe(HANDLE h, int ac, char **av)
-{
-    if (ac < 5) {
-        puts("gus-ddma-wav-chunked-low-safe <gus_base> <wav> <dram_addr> [src_offset_samples] [total_samples] [gain] [freq] [ctrl] [settle_ms] [play_ms] [chunk_samples]");
-        puts("example: gus-ddma-wav-chunked-low-safe 0x8240 .\\test.wav 0x0100 0 32768 400 0x03c0 0x01 1200 1800 4096");
-        puts("requires prior: dma-alloc-low 65536");
-        return 2;
-    }
-
-    uint16_t base = (uint16_t)u32(av[2]);
-    const char *wav_path = av[3];
-    uint32_t dram0 = u32(av[4]);
-    uint32_t src_off0 = (ac > 5) ? u32(av[5]) : 0;
-    uint32_t total_req = (ac > 6) ? u32(av[6]) : 32768;
-    int gain = (ac > 7) ? (int)u32(av[7]) : 400;
-    uint32_t freq = (ac > 8) ? u32(av[8]) : 0x03c0;
-    uint8_t ctrl = (ac > 9) ? (uint8_t)u32(av[9]) : 0x01;
-    uint32_t settle_ms = (ac > 10) ? u32(av[10]) : 1200;
-    uint32_t play_ms = (ac > 11) ? u32(av[11]) : 0;
-    uint32_t chunk_req = (ac > 12) ? u32(av[12]) : 4096;
-
-    if (total_req == 0) total_req = 32768;
-    if (total_req > 65536) total_req = 65536;
-    if (chunk_req == 0 || chunk_req > 4096) chunk_req = 4096;
-    if (settle_ms > 3000) settle_ms = 3000;
-    if (play_ms > 10000) play_ms = 10000;
-    if (gain < 1) gain = 1;
-    if (gain > 2000) gain = 2000;
-
-    printf("gus-ddma-wav-chunked-low-safe base=0x%04x wav=%s dram=0x%06x src_off=%u total_req=%u chunk=%u gain=%d freq=0x%04x ctrl=0x%02x settle=%ums play_ms=%u\n",
-           base, wav_path, dram0, src_off0, total_req, chunk_req, gain, freq, ctrl, settle_ms, play_ms);
-
-    DWORD r;
-    IT8888_DMA_INFO info;
-    memset(&info, 0, sizeof(info));
-    if (!ioctl(h, IOCTL_IT8888_DMA_INFO, NULL, 0, &info, sizeof(info), &r))
-        return 1;
-
-    printf("dma-info: logical=0x%llx size=%u kva=0x%llx\n",
-           (unsigned long long)info.LogicalAddress,
-           info.Size,
-           (unsigned long long)info.KernelVaForDebug);
-
-    if (info.Size < chunk_req || info.LogicalAddress >= 0x01000000ULL) {
-        fprintf(stderr, "ERROR: need existing low DMA buffer below 16MiB; run dma-alloc-low 65536 first\n");
-        return 3;
-    }
-
-    WAV_LOW_INFO w;
-    if (wav_low_load(wav_path, &w))
-        return 1;
-
-    printf("wav: rate=%u channels=%u bits=%u data=%u block_align=%u\n",
-           w.rate, w.channels, w.bits, w.data_size, w.block_align);
-
-    uint8_t *encoded = (uint8_t*)malloc(chunk_req);
-    uint8_t *got = (uint8_t*)malloc(chunk_req);
-    if (!encoded || !got) {
-        if (encoded) free(encoded);
-        if (got) free(got);
-        wav_low_free(&w);
-        return 1;
-    }
-
-    uint32_t done = 0;
-    uint32_t chunk_index = 0;
-    uint32_t total_hash = 2166136261u;
-
-    while (done < total_req) {
-        uint32_t want = total_req - done;
-        if (want > chunk_req) want = chunk_req;
-
-        uint32_t n = 0;
-        if (wav_low_decode_xor80(&w, src_off0 + done, want, gain, encoded, &n) || n == 0) {
-            fprintf(stderr, "decode stopped at done=%u\n", done);
-            break;
-        }
-
-        uint32_t dram = dram0 + done;
-        uint32_t exp_hash = fnv1a_low(encoded, n);
-
-        printf("chunk %u: src=%u dram=0x%06x bytes=%u hash=%08x first:",
-               chunk_index, src_off0 + done, dram, n, exp_hash);
-        for (uint32_t i = 0; i < 8 && i < n; ++i)
-            printf(" %02x", encoded[i]);
-        printf("\n");
-        if (dma_write_low_buffer(h, encoded, n)) {
-            fprintf(stderr, "chunk %u: DMA_WRITE failed\n", chunk_index);
-            free(got);
-            free(encoded);
-            wav_low_free(&w);
-            return 1;
-        }
-        /* no pre-clear: exact post-DDMA verify is sufficient and safer */
-        if (!ioctl(h, IOCTL_IT8888_DDMA_CLEAR, NULL, 0, NULL, 0, &r)) {
-            fprintf(stderr, "chunk %u: DDMA_CLEAR failed\n", chunk_index);
-            free(got);
-            free(encoded);
-            wav_low_free(&w);
-            return 1;
-        }
-
-        IT8888_DDMA_REQUEST q;
-        IT8888_DDMA_STATUS s;
-        memset(&q, 0, sizeof(q));
-        memset(&s, 0, sizeof(s));
-        q.Channel = 1;
-        q.Direction = 2;
-        q.BufferOffset = 0;
-        q.Count = n;
-        q.Flags = 0x280;
-        if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &s, sizeof(s), &r)) {
-            fprintf(stderr, "chunk %u: DDMA_ARM failed\n", chunk_index);
-            free(got);
-            free(encoded);
-            wav_low_free(&w);
-            return 1;
-        }
-        if (land_gus_dma_kick_writeonly(h, base, dram, ctrl, settle_ms)) {
-            fprintf(stderr, "chunk %u: GUS DMA kick failed\n", chunk_index);
-            free(got);
-            free(encoded);
-            wav_low_free(&w);
-            return 1;
-        }
-
-        memset(got, 0, n);
-        if (land_gus_dram_read(h, base, dram, got, n)) {
-            fprintf(stderr, "chunk %u: GUS DRAM verify read failed\n", chunk_index);
-            free(got);
-            free(encoded);
-            wav_low_free(&w);
-            return 1;
-        }
-        uint32_t bad = 0;
-        uint32_t first_bad = 0xffffffffu;
-        for (uint32_t i = 0; i < n; ++i) {
-            if (got[i] != encoded[i]) {
-                if (first_bad == 0xffffffffu) first_bad = i;
-                bad++;
-            }
-        }
-
-        if (bad) {
-            printf("chunk %u verify FAILED bad=%u first_bad=0x%x got=0x%02x expected=0x%02x got_hash=%08x exp_hash=%08x\n",
-                   chunk_index, bad, first_bad,
-                   first_bad == 0xffffffffu ? 0 : got[first_bad],
-                   first_bad == 0xffffffffu ? 0 : encoded[first_bad],
-                   fnv1a_low(got, n), exp_hash);
-            free(got);
-            free(encoded);
-            wav_low_free(&w);
-            return 5;
-        }
-
-        for (uint32_t i = 0; i < n; ++i) {
-            total_hash ^= encoded[i];
-            total_hash *= 16777619u;
-        }
-
-        printf("chunk %u verify OK\n", chunk_index);
-
-        done += n;
-        chunk_index++;
-
-        if (n < want)
-            break;
-    }
-
-    wav_low_free(&w);
-
-    printf("chunked upload OK bytes=%u chunks=%u rolling_hash=%08x\n", done, chunk_index, total_hash);
-
-    if (done == 0) {
-        free(got);
-        free(encoded);
-        return 5;
-    }
-
-    if (play_ms > 0) {
-        if (play_ms > 0) {
-        if (land_gus_play_ddma_loaded_region(h, base, dram0, done, (uint16_t)freq, play_ms)) {
-            free(got);
-            free(encoded);
-            return 1;
-        }
-    }
-    }
-
-    free(got);
-    free(encoded);
-    return 0;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Play an already-loaded GUS/PicoGUS DRAM region                             */
@@ -8128,7 +3117,7 @@ static int gus_wait_dma_tc(HANDLE h, uint16_t base, uint32_t timeout_ms, uint8_t
     uint32_t waited = 0;
     uint8_t ctrl = 0;
     while (waited <= timeout_ms) {
-        if (gus_selected_reg_read8_value(h, base, 0x41, &ctrl)) return 1;
+        if (isa8888_gf1_read8(gb(h), base, 0x41, &ctrl)) return 1;
         if (ctrl & 0x40) { if (ctrl_out) *ctrl_out = ctrl; return 0; }
         Sleep(10);
         waited += 10;
@@ -8249,7 +3238,7 @@ static int cmd_gus_ddma_tone_test(HANDLE h, int ac, char **av)
     {
         uint32_t i;
         for (i = 0; i < 64 && i < bytes; ++i) {
-            if (gus_dram_set_addr(h, base, dram + i)) { free(wr); return 1; }
+            if (isa8888_gf1_dram_addr(gb(h), base, dram + i)) { free(wr); return 1; }
             if (port_out8(h, (uint16_t)(base + 0x107), 0x80)) { free(wr); return 1; }
         }
     }
@@ -8305,7 +3294,7 @@ static int cmd_gus_ddma_tone_test(HANDLE h, int ac, char **av)
         uint32_t i, bad = 0, n = (bytes < 64) ? bytes : 64;
         for (i = 0; i < n; ++i) {
             uint8_t v = 0;
-            if (gus_dram_read8(h, base, dram + i, &v)) { free(wr); return 1; }
+            if (isa8888_gf1_peek(gb(h), base, dram + i, &v)) { free(wr); return 1; }
             if (v != wr->Data[i]) {
                 if (bad < 8) printf("  mismatch @%u: dram=%02x buf=%02x\n", i, v, wr->Data[i]);
                 bad++;
@@ -8476,7 +3465,7 @@ static int cmd_gus_ddma_wav_stream(HANDLE h, int ac, char **av)
             uint32_t i;
             for (i = 0; i < 16; ++i) {
                 uint8_t v = 0;
-                if (gus_dram_read8(h, base, dram0 + k * chunk + i, &v)) break;
+                if (isa8888_gf1_peek(gb(h), base, dram0 + k * chunk + i, &v)) break;
                 if (v != pcm[k * chunk + i]) bad++;
             }
         }
@@ -8989,9 +3978,9 @@ static int ddst_bisect(HANDLE h, int ac, char **av) {
              cfg_settle(h); ioctl(h, IOCTL_IT8888_CFG_READ, &c5c, sizeof(c5c), &c5c, sizeof(c5c), &r);
              ioctl(h, IOCTL_IT8888_CFG_READ, &c60, sizeof(c60), &c60, sizeof(c60), &r);
              ddst_say("  5C=%08X 60=%08X", (unsigned)c5c.Value, (unsigned)c60.Value));
-    B11_STEP("GF1 4Ch = 01 (out of reset, DAC and IRQs off)", if (gus_reg_write8(h, base, 0x4C, 0x01)) { rc = 1; goto b11_out; });
-    B11_STEP("GF1 41h = 00", if (gus_reg_write8(h, base, 0x41, 0x00)) { rc = 1; goto b11_out; });
-    B11_STEP("GF1 read 41h", if (gus_reg_read8(h, base, 0x41, &v)) { rc = 1; goto b11_out; } ddst_say("  41h=%02X", v));
+    B11_STEP("GF1 4Ch = 01 (out of reset, DAC and IRQs off)", if (isa8888_gf1_write8(gb(h), base, 0x4C, 0x01)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 41h = 00", if (isa8888_gf1_write8(gb(h), base, 0x41, 0x00)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 read 41h", if (isa8888_gf1_read8(gb(h), base, 0x41, &v)) { rc = 1; goto b11_out; } ddst_say("  41h=%02X", v));
     if (have_buf) {
       wr = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wr));
       if (!wr) { rc = 1; goto b11_out; }
@@ -9001,9 +3990,9 @@ static int ddst_bisect(HANDLE h, int ac, char **av) {
       free(wr); wr = NULL;
     } else ddst_say("step: DMA_WRITE skipped (no DMA buffer: dma-alloc-low 65536 not run; it touches no hardware anyway)");
     B11_STEP("PIO: zero DRAM 00100..+15 and 020F0..+15 (32 DRAM writes)",
-             for (k = 0; k < 16; ++k) if (gus_dram_write8_2(h, base, 0x100 + k, 0) || gus_dram_write8_2(h, base, 0x100 + 8192 - 16 + k, 0)) { rc = 1; goto b11_out; });
-    B11_STEP("GF1 42h = 0010", if (gus_selected_reg_write16_value(h, base, 0x42, 0x0010)) { rc = 1; goto b11_out; });
-    B11_STEP("GF1 read 41h", if (gus_selected_reg_read8_value(h, base, 0x41, &v)) { rc = 1; goto b11_out; } ddst_say("  41h=%02X", v));
+             for (k = 0; k < 16; ++k) if (isa8888_gf1_poke(gb(h), base, 0x100 + k, 0) || isa8888_gf1_poke(gb(h), base, 0x100 + 8192 - 16 + k, 0)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 42h = 0010", if (isa8888_gf1_write16(gb(h), base, 0x42, 0x0010)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 read 41h", if (isa8888_gf1_read8(gb(h), base, 0x41, &v)) { rc = 1; goto b11_out; } ddst_say("  41h=%02X", v));
     B11_STEP("select GF1 reg 41h (8343 = 41)", if (port_out8(h, 0x8343, 0x41)) { rc = 1; goto b11_out; });
     B11_STEP("IRQ_STATUS (driver counters only)", memset(&is, 0, sizeof(is)); ioctl(h, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &is, sizeof(is), &r); ddst_say("  driver IRQ count %u", is.IrqCount));
     B11_STEP("5 ms with nothing", Sleep(5));
@@ -9016,7 +4005,7 @@ static int ddst_bisect(HANDLE h, int ac, char **av) {
                for (k = 0; k < 100; ++k) if (port_out8(h, 0x8343, 0x43)) { rc = 1; goto b11_out; } });
     B11_STEP("one 32-bit upload write (44h = 0F, then 8344 dword = 0000FFFF: DRAM FFFFF = 00), as io-timing",
              { IT8888_PORT_ACCESS a = {0x8344, 4, 0, 0x0000FFFFu};
-               if (gus_reg_write8(h, base, 0x44, 0x0F) || port_out8(h, 0x8343, 0x43) ||
+               if (isa8888_gf1_write8(gb(h), base, 0x44, 0x0F) || port_out8(h, 0x8343, 0x43) ||
                    !ioctl(h, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r)) { rc = 1; goto b11_out; } });
     B11_STEP("bridge exit sequence (32 voices: 8342=v, 00h=03, 0Dh=03; then 4Ch = 00; 1 ms)",
              { unsigned vv;
@@ -9025,7 +4014,7 @@ static int ddst_bisect(HANDLE h, int ac, char **av) {
                      port_out8(h, 0x8343, 0x0D) || port_out8(h, 0x8345, 0x03)) { rc = 1; goto b11_out; }
                if (port_out8(h, 0x8343, 0x4C) || port_out8(h, 0x8345, 0x00)) { rc = 1; goto b11_out; }
                Sleep(1); });
-    B11_STEP("GF1 4Ch = 01 again", if (gus_reg_write8(h, base, 0x4C, 0x01)) { rc = 1; goto b11_out; });
+    B11_STEP("GF1 4Ch = 01 again", if (isa8888_gf1_write8(gb(h), base, 0x4C, 0x01)) { rc = 1; goto b11_out; });
     ddst_say("end: every probe alive (window answered after every step)");
   }
 b11_out:
@@ -9076,7 +4065,7 @@ static void s12_cfg(HANDLE h, int kind) {
   }
 }
 static int s12_w8343(HANDLE h) { return port_out8(h, 0x8343, 0x00); }
-static int s12_gus_read41(HANDLE h) { uint8_t v; return gus_reg_read8(h, 0x8240, 0x41, &v); }
+static int s12_gus_read41(HANDLE h) { uint8_t v; return isa8888_gf1_read8(gb(h), 0x8240, 0x41, &v); }
 static int s12_w16_8344(HANDLE h) {
   IT8888_PORT_ACCESS a = {0x8344, 2, 0, 0xFFFF}; DWORD r;
   if (port_out8(h, 0x8343, 0x43)) return 1;
@@ -9084,7 +4073,7 @@ static int s12_w16_8344(HANDLE h) {
 }
 static int s12_upl32(HANDLE h) {
   IT8888_PORT_ACCESS a = {0x8344, 4, 0, 0x0000FFFFu}; DWORD r;
-  if (gus_reg_write8(h, 0x8240, 0x44, 0x0F) || port_out8(h, 0x8343, 0x43)) return 1;
+  if (isa8888_gf1_write8(gb(h), 0x8240, 0x44, 0x0F) || port_out8(h, 0x8343, 0x43)) return 1;
   return ioctl(h, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r) ? 0 : 1;
 }
 static int s12_batch100(HANDLE h) {
@@ -9408,7 +4397,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
   {
     uint8_t v = 0;
     ddst_say("setup: GF1 reg 4Ch = 01 (out of reset, DAC and IRQs off), 41h = 00, read 41h");
-    if (gus_reg_write8(h, base, 0x4C, 0x01) || gus_reg_write8(h, base, 0x41, 0x00) || gus_reg_read8(h, base, 0x41, &v)) {
+    if (isa8888_gf1_write8(gb(h), base, 0x4C, 0x01) || isa8888_gf1_write8(gb(h), base, 0x41, 0x00) || isa8888_gf1_read8(gb(h), base, 0x41, &v)) {
       ddst_say("setup: card access failed (card setup not run this boot?)");
       CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; free(wr); return 1;
     }
@@ -9429,7 +4418,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wr, sizeof(*wr), NULL, 0, &r)) { rc = 1; break; }
     ddst_say("#%u PIO: zero DRAM %05X..+15 and the last 16 bytes", cyc, (unsigned)dram);
     for (k = 0; k < 16 && !rc; ++k)
-      if (gus_dram_write8_2(h, base, dram + k, 0) || gus_dram_write8_2(h, base, dram + n - 16 + k, 0)) rc = 1;
+      if (isa8888_gf1_poke(gb(h), base, dram + k, 0) || isa8888_gf1_poke(gb(h), base, dram + n - 16 + k, 0)) rc = 1;
     if (rc) break;
     if (handarm) {
       /* Stage 10 (2026-12-12): stage 9 froze inside DDMA_ARM with the channel
@@ -9456,13 +4445,13 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
       wl[7].off = 0x08; wl[7].val = 0x00;                    wl[7].what = "command";
       wl[8].off = 0x0B; wl[8].val = (uint8_t)((ch & 3) | 0x08 | 0x40); wl[8].what = "mode (read transfer, single)";
       ddst_say("#%u hand-arm: GF1 reg 42h = %04X (DMA address)", cyc, (unsigned)(dram >> 4));
-      if (gus_selected_reg_write16_value(h, base, 0x42, (uint16_t)(dram >> 4))) { rc = 1; break; }
+      if (isa8888_gf1_write16(gb(h), base, 0x42, (uint16_t)(dram >> 4))) { rc = 1; break; }
       ddst_say("#%u hand-arm: read 41h (card DMA must be off: bit 0 clear)", cyc);
-      if (gus_selected_reg_read8_value(h, base, 0x41, &b41)) { rc = 1; break; }
+      if (isa8888_gf1_read8(gb(h), base, 0x41, &b41)) { rc = 1; break; }
       ddst_say("#%u hand-arm:   41h=%02X", cyc, b41);
       if (b41 & 0x01) {
         ddst_say("#%u hand-arm: card DMA already enabled: writing 41h = 00 and stopping (nothing written to the DDMA window)", cyc);
-        gus_selected_reg_write8_value(h, base, 0x41, 0x00);
+        isa8888_gf1_write8(gb(h), base, 0x41, 0x00);
         rc = 1; break;
       }
       ddst_say("#%u hand-arm: select GF1 reg 41h (8343 = 41), as stage 9", cyc);
@@ -9510,13 +4499,13 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
       IT8888_CFG_ACCESS ca;
       uint8_t b41 = 0xFF;
       ddst_say("#%u quiet: GF1 reg 42h = %04X (DMA address)", cyc, (unsigned)(dram >> 4));
-      if (gus_selected_reg_write16_value(h, base, 0x42, (uint16_t)(dram >> 4))) { rc = 1; break; }
+      if (isa8888_gf1_write16(gb(h), base, 0x42, (uint16_t)(dram >> 4))) { rc = 1; break; }
       ddst_say("#%u quiet: read 41h (card DMA must be off: bit 0 clear)", cyc);
-      if (gus_selected_reg_read8_value(h, base, 0x41, &b41)) { rc = 1; break; }
+      if (isa8888_gf1_read8(gb(h), base, 0x41, &b41)) { rc = 1; break; }
       ddst_say("#%u quiet:   41h=%02X", cyc, b41);
       if (b41 & 0x01) {
         ddst_say("#%u quiet: card DMA already enabled: writing 41h = 00 and stopping (nothing armed)", cyc);
-        gus_selected_reg_write8_value(h, base, 0x41, 0x00);
+        isa8888_gf1_write8(gb(h), base, 0x41, 0x00);
         rc = 1; break;
       }
       ddst_say("#%u quiet: select GF1 reg 41h (8343 = 41), the last card access before the unmask", cyc);
@@ -9552,7 +4541,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
       ddst_say("#%u quiet:   41h=%02X: %s", cyc, c41, (c41 & 0x40) ? "TC" : "NO TC within the window");
       if (!(c41 & 0x40)) {
         ddst_say("#%u no TC: writing 41h = 00 to drop the card's DREQ, stopping", cyc);
-        gus_selected_reg_write8_value(h, base, 0x41, 0x00);
+        isa8888_gf1_write8(gb(h), base, 0x41, 0x00);
         rc = 1; break;
       }
       t_tc = 0;
@@ -9573,15 +4562,15 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
         ddst_say("#%u start failed: finishing", cyc); ddma_finish_once(h, NULL); rc = 1; break; }
     }
     ddst_say("#%u GF1 reg 42h = %04X (DMA address)", cyc, (unsigned)(dram >> 4));
-    if (gus_selected_reg_write16_value(h, base, 0x42, (uint16_t)(dram >> 4))) { rc = 1; break; }
+    if (isa8888_gf1_write16(gb(h), base, 0x42, (uint16_t)(dram >> 4))) { rc = 1; break; }
     if (s.prereads) {
       uint16_t a42 = 0; uint8_t b41 = 0;
       ddst_say("#%u pre-kick reads of 42h and 41h (as the proven kick does)", cyc);
-      if (gus_selected_reg_read16_value(h, base, 0x42, &a42) || gus_selected_reg_read8_value(h, base, 0x41, &b41)) { rc = 1; break; }
+      if (isa8888_gf1_read16(gb(h), base, 0x42, &a42) || isa8888_gf1_read8(gb(h), base, 0x41, &b41)) { rc = 1; break; }
       ddst_say("#%u   42h=%04X 41h=%02X", cyc, a42, b41);
     }
     ddst_say("#%u GF1 reg 41h = %02X (kick: the card starts DREQ)", cyc, s.kick);
-    if (gus_selected_reg_write8_value(h, base, 0x41, s.kick)) { rc = 1; break; }
+    if (isa8888_gf1_write8(gb(h), base, 0x41, s.kick)) { rc = 1; break; }
     QueryPerformanceCounter(&tk);
     ddst_say("#%u off the bus for %u ms", cyc, s.first_ms);
     Sleep(s.first_ms);
@@ -9613,7 +4602,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     if (fr.CfgCmdStatus == 0xFFFFFFFFu) { rc = 1; break; }
     if (t_tc < 0) {
       ddst_say("#%u no TC: writing 41h = 00 to drop the card's DREQ, stopping", cyc);
-      gus_selected_reg_write8_value(h, base, 0x41, 0x00);
+      isa8888_gf1_write8(gb(h), base, 0x41, 0x00);
       rc = 1; break;
     }
     }   /* end of the normal (non-quiet) cycle */
@@ -9621,7 +4610,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     for (k = 0; k < 32 && !rc; ++k) {
       uint32_t idx = k < 16 ? k : n - 32 + k;
       uint8_t v = 0, want = ddst_expect(ddst_byte(cyc, idx), s.kick, idx);
-      if (gus_dram_read8_2(h, base, dram + idx, &v)) { rc = 1; break; }
+      if (isa8888_gf1_peek(gb(h), base, dram + idx, &v)) { rc = 1; break; }
       if (v != want) {
         if (bad < 4) ddst_say("#%u   DRAM %05X = %02X, expected %02X", cyc, (unsigned)(dram + idx), v, want);
         bad++;
@@ -12546,7 +7535,7 @@ out:
  * Only PCI configuration reads:
  *   - IOCTL_IT8888_PCI_DUMPCFG: HalGetBusDataByOffset, 256 bytes, HAL locked
  *     (the same call as `pci-dumpcfg`, used on 0:28.3 and on the IT8888 by
- *     applydefs.ps1 / restore_8888_8893.ps1);
+ *     the old restore scripts, removed 2026-12-20);
  *   - IOCTL_IT8888_PCI_CFGRW with Write=0: CF8/CFC dword reads (the same call
  *     as `pci-cfgread`, used by ddma_diag.ps1), only for the bus-0 VGA scan.
  * No I/O port access, no config writes, no DMA, no init, no GET_INFO.
@@ -12626,10 +7615,7 @@ static void pc_type1(const char *who, const uint8_t *p, pc_win *w) {
   uint16_t ss = rd16u(p, 0x1E), bc = rd16u(p, 0x3E);
   uint16_t mbr = rd16u(p, 0x20), mlr = rd16u(p, 0x22), pbr = rd16u(p, 0x24), plr = rd16u(p, 0x26);
   memset(w, 0, sizeof(*w));
-  w->iob = (uint32_t)(iob & 0xF0) << 8;
-  w->iol = ((uint32_t)(iol & 0xF0) << 8) | 0xFFF;
-  if ((iob & 0x0F) == 1) { w->iob |= (uint32_t)rd16u(p, 0x30) << 16; w->iol |= (uint32_t)rd16u(p, 0x32) << 16; }
-  w->io_on = w->iob <= w->iol;
+  w->io_on = isa8888_path_io_window(rd32u(p, 0x1C), rd32u(p, 0x30), &w->iob, &w->iol);
   w->mb = (uint32_t)(mbr & 0xFFF0) << 16;
   w->ml = ((uint32_t)(mlr & 0xFFF0) << 16) | 0xFFFFF;
   w->mem_on = w->mb <= w->ml;
@@ -12862,44 +7848,14 @@ static void pc_vga_scan(HANDLE h) {
  * bus device 0 first (a PCIe link has only device 0) and the others only if
  * device 0 is not the way on.  It never probes the IT8888's own bus.
  */
-#define BP_MAX 8
-typedef struct {
-  uint8_t b, d, f;
-  uint16_t ven, dev;
-  uint8_t progif, sec, sub;
-  unsigned pcie;            /* PCIe port type, 0xFF: no PCIe capability visible */
-} bp_node;
-
-static unsigned bp_pcie_type(HANDLE h, uint8_t b, uint8_t d, uint8_t f) {
-  uint32_t v = 0, cap = 0;
-  unsigned ptr, seen = 0;
-  if (!pc_rd32(h, b, d, f, 0x04, &v) || !(v & 0x00100000u)) return 0xFF;
-  if (!pc_rd32(h, b, d, f, 0x34, &v)) return 0xFF;
-  for (ptr = v & 0xFC; ptr >= 0x40 && seen < 48; ++seen) {
-    if (!pc_rd32(h, b, d, f, (uint8_t)ptr, &cap)) return 0xFF;
-    if ((cap & 0xFF) == 0x10) return (cap >> 20) & 0xF;
-    ptr = (cap >> 8) & 0xFC;
-  }
-  return 0xFF;
+/* the walk, names and decode rules: core hw/pci_path.c (isa8888_path_*), on
+   pc_rd32 through IOCTL_IT8888_PCI_CFGRW */
+static int bp_rd(void *h, uint8_t b, uint8_t d, uint8_t f, uint8_t off, uint32_t *v) {
+  return pc_rd32((HANDLE)h, b, d, f, off, v);
 }
 
-static int bp_is_asm108x(const bp_node *n) { return n->ven == 0x1B21 && n->dev == 0x1080; }
 
-static const char *bp_name(const bp_node *n) {
-  if (n->ven == 0x1B21 && n->dev == 0x1080) return "ASMedia ASM1083/1085 PCIe-to-PCI bridge";
-  if (n->ven == 0x1283 && n->dev == 0x8893) return "ITE IT8893 PCIe-to-PCI bridge";
-  if (n->ven == 0x1283 && n->dev == 0x8892) return "ITE IT8892 PCIe-to-PCI bridge";
-  if (n->ven == 0x12D8) return "Pericom PCIe-to-PCI bridge";
-  if (n->ven == 0x104C) return "TI PCIe-to-PCI bridge";
-  switch (n->pcie) {
-  case 4: return "PCIe root port";
-  case 5: return "PCIe switch upstream port";
-  case 6: return "PCIe switch downstream port";
-  case 7: case 8: return "PCIe-to-PCI bridge";
-  case 0xFF: return n->progif == 1 ? "PCI bridge (subtractive)" : "PCI-to-PCI bridge (no PCIe capability)";
-  default: return "PCI bridge";
-  }
-}
+
 
 /* Where the IT8888 is: bus, device and function from Plug and Play
    (DEVPKEY_Device_BusNumber / DEVPKEY_Device_Address of the present
@@ -12953,23 +7909,16 @@ static int bp_itbus(HANDLE h, uint8_t *bus) {
 static DEVINST bp_root_di;
 static unsigned bp_root_bus;
 
-static void bp_fill(HANDLE h, bp_node *x) {
-  uint32_t id = 0, cls = 0, bn = 0;
-  (void)pc_rd32(h, x->b, x->d, x->f, 0x00, &id);
-  (void)pc_rd32(h, x->b, x->d, x->f, 0x08, &cls);
-  (void)pc_rd32(h, x->b, x->d, x->f, 0x18, &bn);
-  x->ven = (uint16_t)id; x->dev = (uint16_t)(id >> 16);
-  x->progif = (uint8_t)(cls >> 8);
-  x->sec = (uint8_t)(bn >> 8); x->sub = (uint8_t)(bn >> 16);
-  x->pcie = bp_pcie_type(h, x->b, x->d, x->f);
+static void bp_fill(HANDLE h, isa8888_pci_node *x) {
+  (void)isa8888_path_read_node(bp_rd, h, x->bus, x->dev, x->fn, x);
 }
 
 /* the bridges above the IT8888 from Plug and Play: CM_Get_Parent from the
    IT8888's devnode up to the first parent that is not a PCI device (the root
    bus, ACPI\PNP0A08 / PNP0A03).  Only the bridges found are read. */
-static int bp_find_pnp(HANDLE h, uint8_t itbus, bp_node *nd, unsigned *pn) {
+static int bp_find_pnp(HANDLE h, uint8_t itbus, isa8888_pci_node *nd, unsigned *pn) {
   DEVINST di = 0, par = 0;
-  bp_node up[BP_MAX];
+  isa8888_pci_node up[ISA8888_PATH_MAX];
   unsigned n = 0, k;
   if (!it_devinst(&di)) return 0;
   while (CM_Get_Parent(&par, di, 0) == CR_SUCCESS) {
@@ -12982,30 +7931,30 @@ static int bp_find_pnp(HANDLE h, uint8_t itbus, bp_node *nd, unsigned *pn) {
       sz = sizeof(bn);
       bp_root_di = di;
       bp_root_bus = (CM_Get_DevNode_PropertyW(di, &DEVPKEY_Device_BusNumber, &t, (PBYTE)&bn, &sz, 0) == CR_SUCCESS &&
-                     t == DEVPROP_TYPE_UINT32) ? bn : (n ? up[n - 1].b : itbus);
+                     t == DEVPROP_TYPE_UINT32) ? bn : (n ? up[n - 1].bus : itbus);
       break;
     }
-    if (n >= BP_MAX) return 0;
+    if (n >= ISA8888_PATH_MAX) return 0;
     sz = sizeof(bn);
     if (CM_Get_DevNode_PropertyW(di, &DEVPKEY_Device_BusNumber, &t, (PBYTE)&bn, &sz, 0) != CR_SUCCESS || t != DEVPROP_TYPE_UINT32) return 0;
     sz = sizeof(addr);
     if (CM_Get_DevNode_PropertyW(di, &DEVPKEY_Device_Address, &t, (PBYTE)&addr, &sz, 0) != CR_SUCCESS || t != DEVPROP_TYPE_UINT32) return 0;
     if (bn > 255 || (addr >> 16) > 31 || (addr & 0xFFFF) > 7) return 0;
     memset(&up[n], 0, sizeof(up[n]));
-    up[n].b = (uint8_t)bn; up[n].d = (uint8_t)(addr >> 16); up[n].f = (uint8_t)(addr & 0xFFFF);
+    up[n].bus = (uint8_t)bn; up[n].dev = (uint8_t)(addr >> 16); up[n].fn = (uint8_t)(addr & 0xFFFF);
     ++n;
   }
   if (!bp_root_di) return 0;
   for (k = 0; k < n; ++k) { nd[k] = up[n - 1 - k]; bp_fill(h, &nd[k]); }
   /* the host bridge's own BusNumber property is not its PCI bus (DL380: 0 for
      the root at 133); the top bridge sits on the root bus */
-  bp_root_bus = n ? nd[0].b : itbus;
+  bp_root_bus = n ? nd[0].bus : itbus;
   /* the chain must hang together: each bridge's secondary bus is the next one's bus */
   for (k = 0; k < n; ++k) {
-    uint8_t below = (k + 1 < n) ? nd[k + 1].b : itbus;
-    if (nd[k].sec != below) {
+    uint8_t below = (k + 1 < n) ? nd[k + 1].bus : itbus;
+    if (nd[k].secondary != below) {
       fprintf(stderr, "PnP path: %u:%u.%u has secondary bus %u, expected %u; falling back to a bus scan\n",
-              nd[k].b, nd[k].d, nd[k].f, nd[k].sec, below);
+              nd[k].bus, nd[k].dev, nd[k].fn, nd[k].secondary, below);
       bp_root_di = 0;
       return 0;
     }
@@ -13053,15 +8002,9 @@ static int bp_root_ranges(uint32_t *rb, uint32_t *re, int max) {
    0 = none fits, -1 = the ranges are unknown (keep 8000h). */
 static long bp_pick_alias(void) {
   uint32_t rb[BP_MAX_IO], re[BP_MAX_IO];
-  int n = bp_root_ranges(rb, re, BP_MAX_IO), k;
+  int n = bp_root_ranges(rb, re, BP_MAX_IO);
   if (n < 0) return -1;
-  for (k = 0; k < n; ++k) if (rb[k] <= 0x8000u && 0x8FFFu <= re[k]) return 0x8000;
-  for (k = 0; k < n; ++k) {
-    uint32_t c = (rb[k] + 0xFFFu) & ~0xFFFu;
-    if (c < 0x1000u) c = 0x1000u;
-    if (c + 0xFFFu <= re[k] && c <= 0xF000u) return (long)c;
-  }
-  return 0;
+  return (long)isa8888_path_pick_alias(rb, re, (unsigned)n);
 }
 
 static int bp_root_io(uint32_t lo, uint32_t hi) {
@@ -13076,8 +8019,8 @@ static int bp_root_io(uint32_t lo, uint32_t hi) {
   for (k = 0; k < n; ++k) {
     any = 1;
     PC_SAY("root bus %u: I/O %04X-%04X", bp_root_bus, rb[k], re[k]);
-    if (rb[k] <= lo && hi <= re[k]) inside = 1;
   }
+  inside = isa8888_path_ranges_hold(rb, re, (unsigned)n, lo, hi);
   if (!any) { PC_FLAG("root bus %u has no I/O range at all: the CPU sends it no I/O cycles. Move the card to a slot on "
                       "another root bus (one whose bridge-path lists I/O ranges), or give this slot I/O in the BIOS", bp_root_bus);
               return 0; }
@@ -13093,64 +8036,25 @@ static int bp_root_io(uint32_t lo, uint32_t hi) {
 
 /* bridges from the root bus down to the one whose secondary bus is itbus.
    1: found (*pn bridges, 0 if the IT8888 is on a root bus), 0: not found */
-static int bp_find(HANDLE h, uint8_t itbus, bp_node *nd, unsigned *pn) {
-  unsigned n = 0, pass, d, f;
-  uint8_t bus = 0;
+static int bp_find(HANDLE h, uint8_t itbus, isa8888_pci_node *nd, unsigned *pn) {
   *pn = 0;
   if (bp_find_pnp(h, itbus, nd, pn)) return 1;
-  if (itbus == 0) return 1;
-  while (n < BP_MAX) {
-    int found = 0;
-    /* pass 0: device 0 only (off bus 0); pass 1: every device */
-    for (pass = (bus == 0) ? 1 : 0; pass < 2 && !found; ++pass) {
-      for (d = (pass == 1 && bus != 0) ? 1 : 0; d < (pass == 0 ? 1u : 32u) && !found; ++d) {
-        for (f = 0; f < 8 && !found; ++f) {
-          uint32_t id = 0, hdr = 0, bn = 0;
-          if (!pc_rd32(h, bus, (uint8_t)d, (uint8_t)f, 0x00, &id)) return 0;
-          if ((id & 0xFFFF) == 0xFFFF || id == 0) { if (f == 0) break; continue; }
-          if (!pc_rd32(h, bus, (uint8_t)d, (uint8_t)f, 0x0C, &hdr)) return 0;
-          if (((hdr >> 16) & 0x7F) == 1 && pc_rd32(h, bus, (uint8_t)d, (uint8_t)f, 0x18, &bn)) {
-            uint8_t sec = (uint8_t)(bn >> 8), sub = (uint8_t)(bn >> 16);
-            if (sec != 0 && sec <= itbus && itbus <= sub) {
-              uint32_t cls = 0;
-              bp_node *x = &nd[n++];
-              (void)pc_rd32(h, bus, (uint8_t)d, (uint8_t)f, 0x08, &cls);
-              x->b = bus; x->d = (uint8_t)d; x->f = (uint8_t)f;
-              x->ven = (uint16_t)id; x->dev = (uint16_t)(id >> 16);
-              x->progif = (uint8_t)(cls >> 8); x->sec = sec; x->sub = sub;
-              x->pcie = bp_pcie_type(h, bus, (uint8_t)d, (uint8_t)f);
-              found = 1;
-            }
-          }
-          if (f == 0 && !((hdr >> 16) & 0x80)) break;   /* not multi-function */
-        }
-      }
-    }
-    if (!found) return 0;
-    if (nd[n - 1].sec == itbus) { *pn = n; return 1; }
-    bus = nd[n - 1].sec;
-  }
-  return 0;
+  return isa8888_path_walk(bp_rd, h, 0, itbus, nd, ISA8888_PATH_MAX, pn);
 }
 
 /* the root port above the IT8888 for aspm / ddma-precheck when no rp= is given */
 static int bp_root_port(HANDLE h, unsigned *rb, unsigned *rd, unsigned *rf) {
-  bp_node nd[BP_MAX];
+  isa8888_pci_node nd[ISA8888_PATH_MAX];
   unsigned n = 0, k;
   uint8_t itbus = 0;
   if (!bp_itbus(h, &itbus) || !bp_find(h, itbus, nd, &n)) return 0;
   for (k = 0; k < n; ++k)
-    if (nd[k].pcie == 4) { *rb = nd[k].b; *rd = nd[k].d; *rf = nd[k].f; return 1; }
-  if (n) { *rb = nd[0].b; *rd = nd[0].d; *rf = nd[0].f; return 1; }
+    if (nd[k].pcie == 4) { *rb = nd[k].bus; *rd = nd[k].dev; *rf = nd[k].fn; return 1; }
+  if (n) { *rb = nd[0].bus; *rd = nd[0].dev; *rf = nd[0].fn; return 1; }
   return 0;
 }
 
 /* does this bridge pass downstream I/O it has no window for? */
-static int bp_subtractive(const bp_node *n, const uint8_t *p) {
-  if (n->progif == 0x01) return 1;
-  if (bp_is_asm108x(n) && (p[0x40] & 0x40)) return 1;   /* 40h bit 6: legacy (subtractive) mode */
-  return 0;
-}
 
 /* ASM1083 data sheet rev 2.3, 8.2.2: 40h hiding / legacy, 41h legacy mode */
 static void bp_asm108x(const uint8_t *p) {
@@ -13187,16 +8091,16 @@ static void bp_log_close(const char *logpath) {
 }
 
 /* other bridges on the root bus whose I/O window overlaps [lo, hi] would take those cycles first */
-static int bp_overlap_scan(HANDLE h, const bp_node *top, uint32_t lo, uint32_t hi) {
+static int bp_overlap_scan(HANDLE h, const isa8888_pci_node *top, uint32_t lo, uint32_t hi) {
   unsigned d, f;
-  uint8_t rb = top ? top->b : 0;
+  uint8_t rb = top ? top->bus : 0;
   int any = 0;
   for (d = 0; d < 32; ++d) {
     for (f = 0; f < 8; ++f) {
       uint32_t id, hdr, io, up;
       if (!pc_rd32(h, rb, (uint8_t)d, (uint8_t)f, 0x00, &id) || (id & 0xFFFF) == 0xFFFF) { if (f == 0) break; continue; }
       if (!pc_rd32(h, rb, (uint8_t)d, (uint8_t)f, 0x0C, &hdr)) continue;
-      if (((hdr >> 16) & 0x7F) == 1 && !(top && top->d == d && top->f == f) &&
+      if (((hdr >> 16) & 0x7F) == 1 && !(top && top->dev == d && top->fn == f) &&
           pc_rd32(h, rb, (uint8_t)d, (uint8_t)f, 0x1C, &io) && pc_rd32(h, rb, (uint8_t)d, (uint8_t)f, 0x30, &up)) {
         uint32_t b = (io & 0xF0) << 8, l = ((io & 0xF000) | 0xFFF);
         if ((io & 0x0F) == 1) { b |= (up & 0xFFFF) << 16; l |= (up & 0xFFFF0000u); }
@@ -13248,7 +8152,7 @@ static int alias_set(HANDLE h, uint32_t base) {
 static int alias_auto(HANDLE h, int verbose) {
   uint8_t itbus = 0;
   unsigned n = 0;
-  bp_node nd[BP_MAX];
+  isa8888_pci_node nd[ISA8888_PATH_MAX];
   uint32_t cur = 0x8000;
   long pick;
   int have = alias_get(h, &cur);
@@ -13304,7 +8208,7 @@ static int cmd_alias(HANDLE h, int ac, char **av) {
 }
 
 static int cmd_bridge_path(HANDLE h, int ac, char **av) {
-  bp_node nd[BP_MAX];
+  isa8888_pci_node nd[ISA8888_PATH_MAX];
   unsigned n = 0, k;
   uint8_t itbus = 0, p[256], it[256];
   char logpath[MAX_PATH];
@@ -13323,21 +8227,21 @@ static int cmd_bridge_path(HANDLE h, int ac, char **av) {
   if (bp_root_di) PC_SAY("root bus %u (from Plug and Play)%s", bp_root_bus,
                          bp_root_bus ? ": not bus 0, a second PCIe root (server CPU stack)" : "");
   for (k = 0; k < n; ++k) {
-    const bp_node *x = &nd[k];
+    const isa8888_pci_node *x = &nd[k];
     char who[16];
     pc_win w;
     uint16_t c;
     int sub, covers;
     snprintf(who, sizeof(who), "[%u]", k);
-    PC_SAY("== [%u] %u:%u.%u %04X:%04X %s, prog-if %02X, buses %u-%u", k, x->b, x->d, x->f, x->ven, x->dev,
-           bp_name(x), x->progif, x->sec, x->sub);
-    if (!pc_dump(h, x->b, x->d, x->f, p)) { PC_SAY("cannot read %u:%u.%u; stopping", x->b, x->d, x->f); bp_log_close(logpath); return 1; }
+    PC_SAY("== [%u] %u:%u.%u %04X:%04X %s, prog-if %02X, buses %u-%u", k, x->bus, x->dev, x->fn, x->vendor, x->device,
+           isa8888_path_name(x), x->progif, x->secondary, x->subordinate);
+    if (!pc_dump(h, x->bus, x->dev, x->fn, p)) { PC_SAY("cannot read %u:%u.%u; stopping", x->bus, x->dev, x->fn); bp_log_close(logpath); return 1; }
     c = pc_cmdsts(who, p);
     pc_type1(who, p, &w);
     pc_caps(who, p);
-    if (bp_is_asm108x(x)) bp_asm108x(p);
-    if (x->ven == 0x1283 && x->dev == 0x8893) pc_it8893(p);
-    sub = bp_subtractive(x, p);
+    if (isa8888_path_is_asm108x(x->vendor, x->device)) bp_asm108x(p);
+    if (x->vendor == 0x1283 && x->device == 0x8893) pc_it8893(p);
+    sub = isa8888_path_subtractive(x, p[0x40]);
     covers = w.io_on && pc_in(0x8000, w.iob, w.iol) && pc_in(0x8FFF, w.iob, w.iol);
     if (!(c & 1)) { PC_FLAG("%s I/O enable is off: no PIO passes it", who); pio_ok = 0; }
     if (sub) PC_SAY("%s subtractive decode: passes 8000-8FFF without a window", who);
@@ -13363,8 +8267,8 @@ static int cmd_bridge_path(HANDLE h, int ac, char **av) {
     } else PC_SAY("IT8888 %u:%u.%u did not answer the HAL read (see the first-read note in DDMA_LOCK_INVESTIGATION.md)", itbus, bp_it_dev, bp_it_fn);
   }
   PC_SAY("== summary");
-  PC_SAY("path: %s%u:%u.%u", n ? "" : "(none) ", n ? nd[0].b : 0, n ? nd[0].d : 0, n ? nd[0].f : 0);
-  for (k = 1; k < n; ++k) PC_SAY("      -> %u:%u.%u %s", nd[k].b, nd[k].d, nd[k].f, bp_name(&nd[k]));
+  PC_SAY("path: %s%u:%u.%u", n ? "" : "(none) ", n ? nd[0].bus : 0, n ? nd[0].dev : 0, n ? nd[0].fn : 0);
+  for (k = 1; k < n; ++k) PC_SAY("      -> %u:%u.%u %s", nd[k].bus, nd[k].dev, nd[k].fn, isa8888_path_name(&nd[k]));
   PC_SAY("      -> IT8888 %u:%u.%u", itbus, bp_it_dev, bp_it_fn);
   PC_SAY("PIO to 8000-8FFF: %s", pio_ok ? "every bridge passes it" : "BLOCKED: run `it8888ctl bridge-open` (once per boot, before any card access)");
   PC_SAY("DDMA upstream: %s", dma_ok ? "bus master on along the path" : "BLOCKED: see the FLAG lines");
@@ -13381,11 +8285,11 @@ static int cmd_bridge_path(HANDLE h, int ac, char **av) {
   return 0;
 }
 
-static int bp_cfgw(HANDLE h, const bp_node *x, uint8_t off, uint8_t width, uint32_t v) {
+static int bp_cfgw(HANDLE h, const isa8888_pci_node *x, uint8_t off, uint8_t width, uint32_t v) {
   IT8888_PCI_CFG_RW rw;
   DWORD r = 0;
   memset(&rw, 0, sizeof(rw));
-  rw.Bus = x->b; rw.Device = x->d; rw.Function = x->f; rw.Offset = off; rw.Width = width; rw.Value = v; rw.Write = 1;
+  rw.Bus = x->bus; rw.Device = x->dev; rw.Function = x->fn; rw.Offset = off; rw.Width = width; rw.Value = v; rw.Write = 1;
   return ioctl(h, IOCTL_IT8888_PCI_CFGRW, &rw, sizeof(rw), &rw, sizeof(rw), &r) ? 1 : 0;
 }
 
@@ -13397,7 +8301,7 @@ static int bp_cfgw(HANDLE h, const bp_node *x, uint8_t off, uint8_t width, uint3
    too.  The two writes go to the bridge itself, never to the IT8888's bus.
    Then the driver's config lock is opened again. */
 static int cmd_bridge_reset(HANDLE h, int ac, char **av) {
-  bp_node nd[BP_MAX];
+  isa8888_pci_node nd[ISA8888_PATH_MAX];
   unsigned n = 0;
   uint8_t itbus = 0, p[256];
   uint16_t bc;
@@ -13411,29 +8315,29 @@ static int cmd_bridge_reset(HANDLE h, int ac, char **av) {
     fprintf(stderr, "bridge-reset: no bridge found above the IT8888 (bus %u)\n", itbus);
     return 1;
   }
-  if (nd[n - 1].b == 0 || nd[n - 1].pcie == 4 || (bp_root_di && nd[n - 1].b == bp_root_bus)) {
+  if (nd[n - 1].bus == 0 || nd[n - 1].pcie == 4 || (bp_root_di && nd[n - 1].bus == bp_root_bus)) {
     fprintf(stderr, "bridge-reset: the bridge above the IT8888 is on the root bus (%u:%u.%u): not resetting a root port or chipset bridge\n",
-            nd[n - 1].b, nd[n - 1].d, nd[n - 1].f);
+            nd[n - 1].bus, nd[n - 1].dev, nd[n - 1].fn);
     return 1;
   }
   if (!go) {
     printf("bridge-reset: would reset the bus behind %u:%u.%u (%04X:%04X %s).\n"
            "  This resets the IT8888 to power-on values and restarts the ISA card. Nothing was done.\n"
            "  Stop DOSBox-X and anything else using the card, then run: it8888ctl bridge-reset yes\n",
-           nd[n - 1].b, nd[n - 1].d, nd[n - 1].f, nd[n - 1].ven, nd[n - 1].dev, bp_name(&nd[n - 1]));
+           nd[n - 1].bus, nd[n - 1].dev, nd[n - 1].fn, nd[n - 1].vendor, nd[n - 1].device, isa8888_path_name(&nd[n - 1]));
     return 2;
   }
   bp_log_open("bridge-reset", logpath, sizeof(logpath));
-  if (!pc_dump(h, nd[n - 1].b, nd[n - 1].d, nd[n - 1].f, p)) { PC_SAY("cannot read the bridge"); bp_log_close(logpath); return 1; }
+  if (!pc_dump(h, nd[n - 1].bus, nd[n - 1].dev, nd[n - 1].fn, p)) { PC_SAY("cannot read the bridge"); bp_log_close(logpath); return 1; }
   bc = (uint16_t)(p[0x3E] | (p[0x3F] << 8));
   bc &= (uint16_t)~0x0400u;   /* bit 10 is write-1-to-clear */
-  PC_SAY("%u:%u.%u %04X:%04X %s: bridge control %04X; secondary bus reset on", nd[n - 1].b, nd[n - 1].d, nd[n - 1].f,
-         nd[n - 1].ven, nd[n - 1].dev, bp_name(&nd[n - 1]), bc);
+  PC_SAY("%u:%u.%u %04X:%04X %s: bridge control %04X; secondary bus reset on", nd[n - 1].bus, nd[n - 1].dev, nd[n - 1].fn,
+         nd[n - 1].vendor, nd[n - 1].device, isa8888_path_name(&nd[n - 1]), bc);
   if (!bp_cfgw(h, &nd[n - 1], 0x3E, 2, (uint32_t)(bc | 0x0040u))) { bp_log_close(logpath); return 1; }
   Sleep(100);
   if (!bp_cfgw(h, &nd[n - 1], 0x3E, 2, (uint32_t)(bc & ~0x0040u))) {
     PC_SAY("could NOT turn the reset off again: the bus stays in reset. Run: it8888ctl pci-cfgwrite %u %u %u 0x3e 2 0x%04x",
-           nd[n - 1].b, nd[n - 1].d, nd[n - 1].f, bc & ~0x0040u);
+           nd[n - 1].bus, nd[n - 1].dev, nd[n - 1].fn, bc & ~0x0040u);
     bp_log_close(logpath);
     return 1;
   }
@@ -13459,7 +8363,7 @@ static int cmd_bridge_reset(HANDLE h, int ac, char **av) {
 }
 
 static int cmd_bridge_open(HANDLE h, int ac, char **av) {
-  bp_node nd[BP_MAX];
+  isa8888_pci_node nd[ISA8888_PATH_MAX];
   unsigned n = 0, k, writes = 0;
   uint8_t itbus = 0, p[256];
   uint32_t base = 0x8000, limit = 0x8FFF;
@@ -13507,35 +8411,26 @@ static int cmd_bridge_open(HANDLE h, int ac, char **av) {
     return 1;
   }
   for (k = 0; k < n && rc == 0; ++k) {
-    const bp_node *x = &nd[k];
-    pc_win w;
-    uint16_t c, bc;
-    int sub, covers;
-    memset(&w, 0, sizeof(w));
-    if (!pc_dump(h, x->b, x->d, x->f, p)) { PC_SAY("cannot read %u:%u.%u; stopping", x->b, x->d, x->f); rc = 1; break; }
-    {
-      uint8_t iob = p[0x1C], iol = p[0x1D];
-      w.iob = (uint32_t)(iob & 0xF0) << 8;
-      w.iol = ((uint32_t)(iol & 0xF0) << 8) | 0xFFF;
-      if ((iob & 0x0F) == 1) { w.iob |= (uint32_t)rd16u(p, 0x30) << 16; w.iol |= (uint32_t)rd16u(p, 0x32) << 16; }
-      w.io_on = w.iob <= w.iol;
-    }
-    c = rd16u(p, 0x04);
-    bc = rd16u(p, 0x3E);
-    sub = bp_subtractive(x, p);
-    covers = w.io_on && w.iob <= base && limit <= w.iol;
-    PC_SAY("[%u] %u:%u.%u %04X:%04X %s: command %04X, I/O window %s %04X-%04X, bridge control %04X%s", k, x->b, x->d, x->f,
-           x->ven, x->dev, bp_name(x), c, w.io_on ? "open" : "closed", w.iob, w.iol, bc, sub ? ", subtractive" : "");
-    if (!sub && !covers) {
-      if (w.io_on)
+    const isa8888_pci_node *x = &nd[k];
+    isa8888_bridge_plan pl;
+    uint16_t c;
+    if (!pc_dump(h, x->bus, x->dev, x->fn, p)) { PC_SAY("cannot read %u:%u.%u; stopping", x->bus, x->dev, x->fn); rc = 1; break; }
+    /* what this bridge needs: core hw/pci_path.c (it8dos gussetup uses the same plan) */
+    isa8888_path_bridge_plan(x, rd32u(p, 0x04), rd32u(p, 0x1C), rd32u(p, 0x30), rd32u(p, 0x3C), p[0x40], base, limit, &pl);
+    PC_SAY("[%u] %u:%u.%u %04X:%04X %s: command %04X, I/O window %s %04X-%04X, bridge control %04X%s", k, x->bus, x->dev, x->fn,
+           x->vendor, x->device, isa8888_path_name(x), pl.old_command, pl.window_open ? "open" : "closed", pl.win_base, pl.win_limit,
+           pl.old_bridge_control, pl.subtractive ? ", subtractive" : "");
+    c = pl.old_command;
+    if (pl.flags & ISA8888_PLAN_OPEN_WINDOW) {
+      if (pl.window_open)
         PC_SAY("[%u] replacing the open window %04X-%04X (to undo: pci-cfgwrite %u %u %u 0x1c 1 0x%02x, 0x1d 1 0x%02x, "
-               "0x30 2 0x%04x, 0x32 2 0x%04x)", k, w.iob, w.iol, x->b, x->d, x->f, p[0x1C], p[0x1D], rd16u(p, 0x30), rd16u(p, 0x32));
+               "0x30 2 0x%04x, 0x32 2 0x%04x)", k, pl.win_base, pl.win_limit, x->bus, x->dev, x->fn, p[0x1C], p[0x1D], rd16u(p, 0x30), rd16u(p, 0x32));
       PC_SAY("[%u] %s I/O window %04X-%04X (and I/O enable)", k, dry ? "would open" : "opening", base, limit);
       if (!dry) {
         IT8888_BRIDGE_IOWIN win;
         DWORD r = 0;
         memset(&win, 0, sizeof(win));
-        win.Bus = x->b; win.Device = x->d; win.Function = x->f; win.Base = base; win.Limit = limit;
+        win.Bus = x->bus; win.Device = x->dev; win.Function = x->fn; win.Base = base; win.Limit = limit;
         if (!ioctl(h, IOCTL_IT8888_BRIDGE_IOWIN, &win, sizeof(win), &win, sizeof(win), &r)) { rc = 1; break; }
         ++writes;
         c = win.NewCommand;
@@ -13546,21 +8441,19 @@ static int cmd_bridge_open(HANDLE h, int ac, char **av) {
              (c & 1) ? " already on" : " on", (c & 4) ? " already on" : " on");
       if (!dry) { if (!bp_cfgw(h, x, 0x04, 2, (uint32_t)(c | 5))) { rc = 1; break; } ++writes; }
     }
-    if (bc & 4) {
-      /* 3Eh bit 10 (discard timer status) is RW1C: write it as 0 */
-      uint16_t nb = (uint16_t)(bc & ~0x0404u);
+    if (pl.flags & ISA8888_PLAN_BRIDGE_CONTROL) {
       PC_SAY("[%u] %s bridge control %04X -> %04X (ISA Enable off: it blocks A[9:8] != 0, the card ports)", k,
-             dry ? "would write" : "writing", bc, nb);
-      if (!dry) { if (!bp_cfgw(h, x, 0x3E, 2, nb)) { rc = 1; break; } ++writes; }
+             dry ? "would write" : "writing", pl.old_bridge_control, pl.bridge_control);
+      if (!dry) { if (!bp_cfgw(h, x, 0x3E, 2, pl.bridge_control)) { rc = 1; break; } ++writes; }
     }
-    if (bp_is_asm108x(x) && (p[0x40] & 0x40) && !(p[0x41] & 0x20))
+    if (isa8888_path_is_asm108x(x->vendor, x->device) && (p[0x40] & 0x40) && !(p[0x41] & 0x20))
       PC_FLAG("[%u] ASM108x legacy mode with INTx forwarding off (41h bit 5): not changed here", k);
   }
   if (rc == 0 && !dry) {
     /* read back */
     for (k = 0; k < n; ++k) {
-      const bp_node *x = &nd[k];
-      if (!pc_dump(h, x->b, x->d, x->f, p)) continue;
+      const isa8888_pci_node *x = &nd[k];
+      if (!pc_dump(h, x->bus, x->dev, x->fn, p)) continue;
       PC_SAY("[%u] now: command %04X, 1C=%02X 1D=%02X 30=%04X 32=%04X, bridge control %04X", k, rd16u(p, 4), p[0x1C], p[0x1D],
              rd16u(p, 0x30), rd16u(p, 0x32), rd16u(p, 0x3E));
     }
@@ -14209,7 +9102,7 @@ static int pc_watch(HANDLE h, unsigned secs, unsigned rb, unsigned rd, unsigned 
  *   restore  write Link Control back with bits 1:0 = <bits> (default 3), read back
  * Reads: IOCTL_IT8888_PCI_DUMPCFG (as pci-dumpcfg).  The one write:
  * IOCTL_IT8888_PCI_CFGRW Write=1 width 2 (as pci-cfgwrite, used by
- * applydefs.ps1 / restore_8888_8893*.ps1 on 0:28.3).  The driver writes it as
+ * the old restore scripts on 0:28.3, removed 2026-12-20).  The driver writes it as
  * a read-modify-write of the whole dword 50h-53h, so Link Status (52h) is
  * written with its own value: its two RW1C bandwidth-status bits (14, 15) are
  * cleared if set; nothing else changes.  Nothing else is written, on no other
@@ -14586,596 +9479,20 @@ static int cmd_alive(HANDLE h) {
   return 3;
 }
 
-/* ---- fdc-read (2026-12-14): one floppy sector over DDMA channel 2 ----
-   PC floppy controller (765-compatible, DTK PII-101) behind the IT8888 at
-   base (default 87F0h: cfg60 = E30087F0, the card decodes 10 bits).  One
-   process, one sector, one arm, one finish:
-     1. preflight: driver not reinstalled this power-on, channel 2 in the
-        driver's allow mask (registry ChannelAllowMask, e.g. 0E);
-     2. host buffer below 16 MB, first 512 bytes filled with A5h;
-     3. FDC reset with DOR bit 3 on (the FDC drives DREQ2/IRQ6 from now on,
-        so channel 2 never sees a floating DREQ), SPECIFY with ND=0 (DMA),
-        motor on, RECALIBRATE, SEEK (polled SENSE INTERRUPT: no IRQ line);
-     4. a card read (MSR) after the last card write, then 10 ms off the bus;
-     5. gate read, DDMA_ARM ch2 ISA->RAM 512 bytes (master clear, no config
-        init), DDMA_START (unmask);
-     6. READ DATA (one sector, EOT = R), poll MSR to the result phase, read
-        the 7 result bytes (the last card access before the finish is a read);
-        if the FDC never finishes: DOR 08 (reset, gate still on: DRQ inactive),
-        then an MSR read, then the finish;
-     7. sbst_finish (gate read, mask + master clear, config read);
-     8. DOR 0C (motor off, gate on), MSR read, dump the buffer.
-   No config access between the arm and the finish other than the finish's
-   own gate.  DOR bit 3 is never cleared while channel 2 can be unmasked. */
-/* 2026-12-20: behind the ASM1083 two MSR reads during a running READ DATA
-   took 39-43 ms (safety stop).  While the FDC and the DMA channel are moving
-   data: stay off the bus for the shortest possible transfer time, then poll
-   the MSR every fdc_poll_gap ms instead of back to back. */
-static DWORD fdc_poll_gap;
-static int fdc_result_dma(HANDLE h, uint16_t base, uint8_t *res, unsigned bytes);
-
-static int fdc_dead;
-static int fdc_io(HANDLE h, int wr, uint16_t port, uint8_t *v) {
-  IT8888_PORT_ACCESS a;
-  DWORD r = 0;
-  double t0, dt;
-  BOOL ok;
-  if (fdc_dead) return 1;
-  memset(&a, 0, sizeof(a));
-  a.Port = port; a.Width = 1; a.Value = wr ? *v : 0;
-  t0 = sbst_ms();
-  ok = rule6_dioc(h, wr ? IOCTL_IT8888_PORT_WRITE : IOCTL_IT8888_PORT_READ, &a, sizeof(a),
-                  wr ? NULL : &a, wr ? 0 : sizeof(a), &r, NULL);
-  dt = sbst_ms() - t0;
-  if (!ok || dt >= SBST_SLOW_MS) {
-    ddst_say("FDC %s %04X: %s after %.3f ms: stopping, no more card or window access", wr ? "write" : "read", port,
-             ok ? "SLOW" : "REFUSED", dt);
-    fdc_dead = 1; sbst_dead = 1; sbst_nowin = 1;
-    return 1;
-  }
-  if (!wr) *v = (uint8_t)a.Value;
-  return 0;
-}
-static int fdc_in(HANDLE h, uint16_t p, uint8_t *v) { return fdc_io(h, 0, p, v); }
-static int fdc_out(HANDLE h, uint16_t p, uint8_t v) { return fdc_io(h, 1, p, &v); }
-/* Poll MSR until (MSR & mask) == want, up to ms.  1 = error, 2 = timeout. */
-static int fdc_wait(HANDLE h, uint16_t base, uint8_t mask, uint8_t want, double ms, uint8_t *last) {
-  double t0 = sbst_ms();
-  uint8_t m = 0;
-  do {
-    if (fdc_in(h, (uint16_t)(base + 4), &m)) return 1;
-    if (m == 0xFF) { ddst_say("FDC MSR reads FF: nothing answers at %04X", base + 4); if (last) *last = m; return 1; }
-    if ((m & mask) == want) { if (last) *last = m; return 0; }
-    if (fdc_poll_gap) Sleep(fdc_poll_gap);   /* while a DMA transfer runs: a few MSR reads, not a tight loop */
-  } while (sbst_ms() - t0 < ms);
-  if (last) *last = m;
-  return 2;
-}
-static int fdc_send(HANDLE h, uint16_t base, const uint8_t *b, int n, const char *what) {
-  int i, w;
-  uint8_t m = 0;
-  for (i = 0; i < n; ++i) {
-    w = fdc_wait(h, base, 0xC0, 0x80, 500.0, &m);
-    if (w) { ddst_say("FDC %s: byte %d not accepted (MSR %02X%s)", what, i, m, w == 2 ? ", timeout" : ""); return 1; }
-    if (fdc_out(h, (uint16_t)(base + 5), b[i])) return 1;
-  }
-  return 0;
-}
-/* Result phase: read while MSR = RQM|DIO|CB.  Returns the byte count. */
-static int fdc_result(HANDLE h, uint16_t base, uint8_t *res, int max, double first_ms) {
-  int n = 0;
-  double wait = first_ms;
-  uint8_t m = 0;
-  while (n < max) {
-    if (fdc_wait(h, base, 0xD0, 0xD0, wait, &m)) break;
-    if (fdc_in(h, (uint16_t)(base + 5), &res[n])) break;
-    ++n;
-    wait = 200.0;
-  }
-  return n;
-}
-static int fdc_result_dma(HANDLE h, uint16_t base, uint8_t *res, unsigned bytes) {
-  /* 250 kbps MFM moves at most 31.25 bytes/ms: the transfer cannot end sooner */
-  DWORD quiet = (DWORD)(bytes / 32u);
-  int n;
-  if (quiet > 10) Sleep(quiet - 5);
-  fdc_poll_gap = 3;
-  n = fdc_result(h, base, res, 7, 2500.0);
-  fdc_poll_gap = 0;
-  return n;
-}
-static int fdc_sense(HANDLE h, uint16_t base, uint8_t *st0, uint8_t *pcn) {
-  uint8_t c = 0x08, r[2] = {0, 0};
-  if (fdc_send(h, base, &c, 1, "SENSE INTERRUPT")) return 1;
-  if (fdc_result(h, base, r, 2, 500.0) != 2) return 1;
-  *st0 = r[0]; *pcn = r[1];
-  return 0;
-}
-
-static int cmd_fdc_read(HANDLE h, int ac, char **av) {
-  uint16_t base = 0x87F0;
-  unsigned lba = 0, cyl = 0, head = 0, sec = 1, step = 2, gpl = 0x2A;
-  int have_lba = 1, force = 0, a, rc = 1, n, i, armed = 0, untouched = 0, changed_hi = 0, shown = 0;
-  unsigned quiet = 0, cmdfix = 1, dcount = 512, boff = 0, readback = 0, verify = 0, oldarm = 0, wbase = 0x83A0;
-  static uint8_t whole[4096];
-  uint8_t ccr = 0x01, st0 = 0, pcn = 0, m = 0, res[7];
-  char logpath[MAX_PATH] = "", outpath[MAX_PATH] = "", geo[16] = "360k", msg[512];
-  IT8888_STATE ds;
-  IT8888_DMA_ALLOC_REQUEST aq;
-  IT8888_DMA_INFO di;
-  IT8888_DMA_WRITE *wbuf = NULL;
-  IT8888_DMA_DUMP dd;
-  IT8888_DDMA_REQUEST q;
-  IT8888_DDMA_STATUS dst;
-  uint8_t sector[512];
-  DWORD r;
-  for (a = 2; a < ac; ++a) {
-    if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
-    else if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
-    else if (!strncmp(av[a], "base=", 5)) base = (uint16_t)u32(av[a] + 5);
-    else if (!strncmp(av[a], "geom=", 5)) strncpy(geo, av[a] + 5, sizeof(geo) - 1);
-    else if (!strncmp(av[a], "chs=", 4)) {
-      if (sscanf(av[a] + 4, "%u:%u:%u", &cyl, &head, &sec) != 3) { fprintf(stderr, "chs=C:H:S\n"); return 2; }
-      have_lba = 0;
-    }
-    else if (!strncmp(av[a], "force=", 6)) force = (int)u32(av[a] + 6);
-    else if (!strncmp(av[a], "quiet=", 6)) quiet = u32(av[a] + 6);
-    else if (!strncmp(av[a], "cmdfix=", 7)) cmdfix = u32(av[a] + 7);
-    else if (!strncmp(av[a], "count=", 6)) dcount = u32(av[a] + 6);
-    else if (!strncmp(av[a], "boff=", 5)) boff = u32(av[a] + 5);
-    else if (!strncmp(av[a], "readback=", 9)) readback = u32(av[a] + 9);
-    else if (!strcmp(av[a], "dir=verify")) verify = 1;
-    else if (!strncmp(av[a], "oldarm=", 7)) oldarm = u32(av[a] + 7);
-    else if (!strncmp(av[a], "wbase=", 6)) wbase = u32(av[a] + 6) & 0xFFF0u;
-    else if (av[a][0] >= '0' && av[a][0] <= '9') { lba = u32(av[a]); have_lba = 1; }
-    else {
-      fprintf(stderr, "fdc-read [lba | chs=C:H:S] [geom=360k|360k-250|320k|320k-250|1200k] [out=file.bin] [base=0x87F0] [quiet=ms] [log=path]\n"
-                      "  quiet=ms: no bus access for ms after READ DATA, before polling for the result\n"
-                      "  count=n: DMA count (default 512). count=1024: a clean FDC result means TC came early;\n"
-                      "           end-of-cylinder means the 8237 ran past 512 without TC\n"
-                      "  boff=n: where in the 4 KB buffer the transfer starts (default 0; 2048 shows bytes landing below)\n"
-                      "  readback=1: read the channel's address and count before the unmask and again after FINISH\n"
-                      "  oldarm=1: program channel 2 with raw writes in the Dec 1 dftfdc order (no DDMA_ARM/START/FINISH)\n"
-                      "  wbase=0x88A0: oldarm only: channel 2 window base (set cfg44 to match first; Dec 1 used 88A1)\n"
-                      "  dir=verify: 8237 verify transfer (DACK and TC, no memory write)\n"
-                      "  cmdfix=0: leave the 8237 command register as the driver set it (04h, controller disable)\n"
-                      "  one sector over DDMA channel 2; the driver's allow mask must include channel 2\n");
-      return 2;
-    }
-  }
-  if (dcount == 0 || boff > 3584 || boff + dcount > 4096) { fprintf(stderr, "fdc-read: need count >= 1, boff <= 3584 and boff + count <= 4096\n"); return 2; }
-  {
-    const isa8888_fdc_geometry *g = isa8888_fdc_geometry_by_name(geo);
-    uint32_t c32 = 0, h32 = 0, s32 = 0;
-    if (!g) { fprintf(stderr, "geom must be 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
-    ccr = g->rate_select; step = g->double_step ? 2u : 1u; gpl = g->gap;
-    if (have_lba) {
-      if (isa8888_fdc_lba_to_chs(g, lba, &c32, &h32, &s32) != 0) { fprintf(stderr, "lba %u is past the end of %s\n", lba, geo); return 2; }
-      cyl = c32; head = h32; sec = s32;
-    }
-    if (!isa8888_fdc_chs_valid(g, cyl, head, sec)) { fprintf(stderr, "C/H/S out of range for %s\n", geo); return 2; }
-  }
-  if (base < 0x8000 || base > 0x8FF8 || (base >= 0x8378 && base <= 0x83FF)) {
-    fprintf(stderr, "base must be in 8000-8FF8 and clear of the IT8888 DDMA block 8380-83FF\n"); return 2;
-  }
-  if (!outpath[0]) snprintf(outpath, sizeof(outpath), "fdc_c%02u_h%u_s%02u.bin", cyl, head, sec);
-  if (!logpath[0]) {
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    snprintf(logpath, sizeof(logpath), "fdc-read-%04u%02u%02u-%02u%02u%02u.log", t.wYear, t.wMonth, t.wDay,
-             t.wHour, t.wMinute, t.wSecond);
-  }
-  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
-  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
-  ddst_flush = 1;
-  sbst_dead = 0; sbst_nowin = 0; fdc_dead = 0;
-  QueryPerformanceFrequency(&ddst_qpf);
-  QueryPerformanceCounter(&ddst_t0);
-  ddst_say("fdc-read: %s C/H/S %u/%u/%u (physical cylinder %u), FDC at %04X, out %s, log %s", geo, cyl, head, sec,
-           cyl * step, base, outpath, logpath);
-
-  /* 1. preflight: no bus cycle */
-  {
-    int re = ddst_reinstalled(msg, sizeof(msg));
-    ddst_say("preflight: %s", msg);
-    (void)ddst_features(h);
-    if (re != 0 && !force) {
-      ddst_say("refusing: %s (force=1 to run anyway)", re == 1 ? "the driver was reinstalled after this power-on, or this power-on was a Fast Startup resume; full shutdown and boot first" : "cannot tell when the driver was installed");
-      goto out;
-    }
-  }
-  if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE (too old for the channel allow mask)"); goto out; }
-  ddst_say("preflight: channel allow mask %02X%s", (unsigned)ds.ChannelAllowMask,
-           (ds.ChannelAllowMask & 0x04u) ? " (channel 2 allowed)" : "");
-  if (!(ds.ChannelAllowMask & 0x04u)) {
-    ddst_say("refusing: channel 2 is not in the driver's allow mask. Set the registry value ChannelAllowMask = 0x0E "
-             "(see dev_fdc_dma.ps1) and power-cycle. Nothing was sent to the card.");
-    goto out;
-  }
-  if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) {
-    ddst_say("refusing: the driver reports a channel %s; power off first. Nothing was sent.",
-             (ds.Flags & IT8888_STATE_ARMED) ? "armed" : "abandoned armed");
-    goto out;
-  }
-
-  /* 2. host buffer below 16 MB, A5h fill */
-  memset(&aq, 0, sizeof(aq)); aq.Size = 4096; aq.Reserved = IT8888_DMA_ALLOC_FLAG_BELOW_16M;
-  if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &aq, sizeof(aq), &di, sizeof(di), &r)) { ddst_say("DMA_ALLOC failed"); goto out; }
-  ddst_say("buffer: logical %08llX size %u%s", (unsigned long long)di.LogicalAddress, di.Size,
-           di.LogicalAddress < 0x01000000ULL ? "" : " - NOT below 16 MB");
-  if (di.LogicalAddress >= 0x01000000ULL) goto out;
-  wbuf = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wbuf));
-  if (!wbuf) goto out;
-  wbuf->Offset = 0; wbuf->Count = 4096; memset(wbuf->Data, 0xA5, 4096);
-  if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wbuf, sizeof(*wbuf), NULL, 0, &r)) { ddst_say("DMA_WRITE (A5 fill) failed"); goto out; }
-
-  /* 3. FDC bring-up, gate (DOR bit 3) on from the first release of reset */
-  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
-  ddst_say("FDC: first MSR %02X", m);
-  if (m == 0xFF) { ddst_say("nothing answers at %04X: check cfg60 = E30087F0 (dev_fdc_readid.ps1 sets it)", base + 4); goto out; }
-  ddst_say("FDC: reset (DOR 00), CCR %02X, DOR 0C (run, DMA/IRQ gate on)", ccr);
-  if (fdc_out(h, (uint16_t)(base + 2), 0x00)) goto out;
-  Sleep(50);
-  if (fdc_in(h, (uint16_t)(base + 4), &m) || fdc_out(h, (uint16_t)(base + 7), ccr) || fdc_in(h, (uint16_t)(base + 4), &m) ||
-      fdc_out(h, (uint16_t)(base + 2), 0x0C)) goto out;
-  Sleep(100);
-  for (i = 0; i < 4; ++i) { if (fdc_sense(h, base, &st0, &pcn)) goto fdc_fail; }
-  {
-    uint8_t spec[3];   /* 03 DF 20: SRT/HUT, HLT=10h, ND=0: DMA mode */
-    if (fdc_send(h, base, spec, isa8888_fdc_cmd_specify(spec, 0xDF, 0x10, 0), "SPECIFY")) goto fdc_fail;
-  }
-  ddst_say("FDC: SPECIFY 03 DF 20 (DMA mode), motor A on (DOR 1C)");
-  if (fdc_in(h, (uint16_t)(base + 4), &m) || fdc_out(h, (uint16_t)(base + 2), 0x1C)) goto out;
-  Sleep(1000);
-  for (i = 0; i < 2; ++i) {
-    uint8_t recal[2];
-    if (fdc_send(h, base, recal, isa8888_fdc_cmd_recalibrate(recal, 0), "RECALIBRATE")) goto fdc_fail;
-    Sleep(1000);   /* MSR's drive-busy bit stays set until SENSE INTERRUPT */
-    if (fdc_sense(h, base, &st0, &pcn)) goto fdc_fail;
-    ddst_say("FDC: RECALIBRATE -> ST0 %02X PCN %02X%s", st0, pcn, isa8888_fdc_seek_done(st0) && pcn == 0 ? "" : " (want 20 00)");
-  }
-  if (!isa8888_fdc_seek_done(st0) || pcn != 0) goto fdc_fail;
-  if (cyl * step != 0) {
-    uint8_t seek[3];
-    if (fdc_send(h, base, seek, isa8888_fdc_cmd_seek(seek, 0, head, cyl * step), "SEEK")) goto fdc_fail;
-    Sleep(1000);
-    if (fdc_sense(h, base, &st0, &pcn)) goto fdc_fail;
-    ddst_say("FDC: SEEK %u -> ST0 %02X PCN %02X", cyl * step, st0, pcn);
-    if (!isa8888_fdc_seek_done(st0) || pcn != cyl * step) goto fdc_fail;
-  }
-  Sleep(25);   /* head settle */
-
-  /* 4. a card read after the last card write, then off the bus */
-  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
-  ddst_say("FDC: MSR %02X before the arm; 10 ms off the bus", m);
-  Sleep(10);
-
-  /* 5. arm + start channel 2, ISA -> RAM */
-  if (sbst_arm_gate(h, "fdc")) goto out;
-  if (oldarm) {
-    /* The Dec 1 dftfdc driver (DFT_FDC_WIN10\driver\it8888_ddma.c), which
-       moved whole sectors on this card: mask, master clear, command 00,
-       address 0..3, count, mode, unmask, all as plain window writes. */
-    uint32_t pa = (uint32_t)(di.LogicalAddress + boff), cm1 = dcount - 1u;
-    uint8_t md = (uint8_t)(0x40u | (verify ? 0x00u : 0x04u) | 0x02u);
-    const uint16_t W = (uint16_t)wbase;
-    ddst_say("fdc oldarm: Dec 1 order at %04X: +F=04 +D=00 +8=00 addr %08X count %04X mode %02X +F=00", W, (unsigned)pa, (unsigned)cm1, md);
-    if (sbst_out(h, W + 0xF, 0x04) || sbst_out(h, W + 0xD, 0x00) || sbst_out(h, W + 0x8, 0x00) ||
-        sbst_out(h, W + 0x0, (uint8_t)pa) || sbst_out(h, W + 0x1, (uint8_t)(pa >> 8)) ||
-        sbst_out(h, W + 0x2, (uint8_t)(pa >> 16)) || sbst_out(h, W + 0x3, (uint8_t)(pa >> 24)) ||
-        sbst_out(h, W + 0x4, (uint8_t)cm1) || sbst_out(h, W + 0x5, (uint8_t)(cm1 >> 8)) ||
-        sbst_out(h, W + 0xB, md) || sbst_out(h, W + 0xF, 0x00)) { ddst_say("fdc oldarm: a window write failed: stopping"); goto out; }
-    armed = 2;   /* raw arm: finished with raw writes, not DDMA_FINISH */
-    goto oldarm_go;
-  }
-  memset(&q, 0, sizeof(q));
-  q.Channel = 2; q.Direction = verify ? IT8888_DIR_VERIFY : IT8888_DIR_ISA_TO_RAM; q.BufferOffset = boff; q.Count = dcount;
-  q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
-  ddst_say("fdc DDMA_ARM ch2 %s count %u at buffer offset %u", verify ? "VERIFY (no memory write)" : "ISA->RAM", dcount, boff);
-  ddst_say("fdc DDMA_ARM ch2 ISA->RAM (master clear, address/count/command/mode; channel stays masked)");
-  if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &dst, sizeof(dst), &r)) { ddst_say("fdc DDMA_ARM failed: nothing armed"); goto out; }
-  armed = 1;
-  /* 2026-12-14: the installed driver writes the 8237 command register with
-     04h for ISA->RAM (BuildCommand in ddma.c).  In the 8237, command bit 2 is
-     "controller disable": the first run got 1-2 bytes and a clean FDC result.
-     The Dec 1 driver that read whole sectors wrote 00h.  Until a rebuilt
-     driver is installed, write 00h here once, the same shape as sbst_arm_ai:
-     a throw-away config read, then the one window write, channel still masked. */
-  if (cmdfix) {
-    IT8888_CFG_ACCESS ca;
-    double t0, dt;
-    BOOL ok;
-    uint16_t cp = (uint16_t)(0x83A0u + 0x08u);   /* ch2 DDMA base + command */
-    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
-    t0 = sbst_ms();
-    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-    dt = sbst_ms() - t0;
-    ddst_say("fdc throw-away IT8888 config read before the one window write: %08X in %.3f ms", (unsigned)ca.Value, dt);
-    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("fdc   config read %s: stopping (armed but masked)", ok ? "SLOW" : "refused"); sbst_dead = 1; sbst_nowin = 1; goto out; }
-    ddst_say("fdc write %04X = 00: 8237 command register, controller enabled (driver wrote 04h; channel still masked)", (unsigned)cp);
-    if (sbst_out(h, cp, 0x00)) goto finish;
-  } else {
-    ddst_say("fdc cmdfix=0: 8237 command register left at the driver's 04h");
-  }
-  if (readback) {
-    /* Channel still masked, nothing started: read what the 8237 holds.
-       Four flip-flop reads (+0 +1 +4 +5) leave the flip-flop where it was. */
-    IT8888_CFG_ACCESS ca;
-    double t0, dt;
-    BOOL ok;
-    uint8_t a0 = 0, a1 = 0, a2 = 0, c0 = 0, c1 = 0;
-    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
-    t0 = sbst_ms();
-    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-    dt = sbst_ms() - t0;
-    ddst_say("fdc throw-away IT8888 config read before the readback: %08X in %.3f ms", (unsigned)ca.Value, dt);
-    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("fdc   config read %s: stopping (armed but masked)", ok ? "SLOW" : "refused"); sbst_dead = 1; sbst_nowin = 1; goto out; }
-    if (sbst_in(h, (uint16_t)wbase, &a0) || sbst_in(h, (uint16_t)(wbase + 1), &a1) || sbst_in(h, (uint16_t)(wbase + 2), &a2) ||
-        sbst_in(h, (uint16_t)(wbase + 4), &c0) || sbst_in(h, (uint16_t)(wbase + 5), &c1)) { ddst_say("fdc readback failed or slow: stopping (armed but masked)"); goto out; }
-    ddst_say("fdc readback: address %02X%02X%02X, count %02X%02X (want %06X, %04X)", a2, a1, a0, c1, c0,
-             (unsigned)((di.LogicalAddress + boff) & 0xFFFFFFu), (unsigned)(dcount - 1));
-  }
-  ddst_say("fdc DDMA_START (unmask channel 2; the FDC holds DREQ2 low until READ DATA runs)");
-  if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &dst, sizeof(dst), &r)) { ddst_say("fdc DDMA_START failed"); goto finish; }
-
-  /* 6. READ DATA, one sector */
-oldarm_go:
-  {
-    uint8_t cmd[9];
-    isa8888_fdc_cmd_read_sector(cmd, 0, cyl, head, sec, (uint8_t)gpl);
-    ddst_say("FDC: READ DATA 46 %02X %02X %02X %02X 02 %02X %02X FF", cmd[1], cmd[2], cmd[3], cmd[4], cmd[6], cmd[7]);
-    if (fdc_send(h, base, cmd, 9, "READ DATA")) goto stop_fdc;
-  }
-  memset(res, 0, sizeof(res));
-  if (quiet) { ddst_say("FDC: %u ms off the bus before polling for the result", quiet); Sleep(quiet); }
-  n = fdc_result(h, base, res, 7, 1500.0);
-  ddst_say("FDC: result (%d bytes) %02X %02X %02X %02X %02X %02X %02X", n, res[0], res[1], res[2], res[3], res[4], res[5], res[6]);
-  if (n == 7) goto finish;   /* the last card access was a result read */
-
-stop_fdc:
-  if (fdc_dead) goto finish;   /* finish is refused anyway (sbst_dead): the gate decides */
-  ddst_say("FDC: no full result: DOR 08 (reset, gate still on: DRQ inactive), MSR read, then the finish");
-  fdc_out(h, (uint16_t)(base + 2), 0x08);
-  fdc_in(h, (uint16_t)(base + 4), &m);
-  n = 0;
-
-finish:
-  /* 7. finish (the gate read is inside); never after a slow access */
-  if (sbst_dead) {
-    ddst_say("fdc: NOT finishing (a slow or refused access was seen): channel 2 stays armed; power off at the wall for 30 s");
-    goto out;
-  }
-  if (armed == 2) {
-    /* raw finish, the proven post-TC shape: posted writes first (mask, master
-       clear), then one config read */
-    IT8888_CFG_ACCESS ca;
-    double t0, dt;
-    BOOL ok;
-    /* 2026-12-14 04:31: without this throw-away config read the mask write
-       right after the FDC result reads took 40.9 ms (the window is slow after
-       an ISA I/O cycle until a config cycle); DDMA_FINISH does the same read. */
-    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
-    t0 = sbst_ms();
-    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-    dt = sbst_ms() - t0;
-    ddst_say("fdc oldarm finish: throw-away config read %08X in %.3f ms, then +F=04, +D=00 (posted writes), then a config read", (unsigned)ca.Value, dt);
-    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("fdc: config read %s: not finishing; power off at the wall for 30 s", ok ? "SLOW" : "refused"); sbst_dead = 1; goto out; }
-    if (sbst_out(h, (uint16_t)(wbase + 0xF), 0x04) || sbst_out(h, (uint16_t)(wbase + 0xD), 0x00)) { ddst_say("fdc: raw finish failed: power off at the wall for 30 s"); goto out; }
-    memset(&ca, 0, sizeof(ca)); ca.Offset = 4; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
-    DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-    ddst_say("fdc   cfg04 = %08X%s", (unsigned)ca.Value, ca.Value == 0xFFFFFFFFu ? " (the lost first cycle; reading once more)" : "");
-    if (ca.Value == 0xFFFFFFFFu) {
-      DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-      ddst_say("fdc   cfg04 = %08X", (unsigned)ca.Value);
-      if (ca.Value == 0xFFFFFFFFu) { ddst_say("fdc: IT8888 not answering: touch nothing, power off at the wall"); sbst_dead = 1; goto out; }
-    }
-  } else if (sbst_finish(h, "fdc")) { ddst_say("fdc: finish failed or slow: power off at the wall for 30 s"); goto out; }
-  armed = 0;
-  if (readback) {
-    /* After FINISH (mask + master clear, then a config read): master clear
-       leaves the 8237 address and count registers alone, so the current
-       count says how many cycles the channel really ran. */
-    IT8888_CFG_ACCESS ca;
-    double t0, dt;
-    BOOL ok;
-    uint8_t a0 = 0, a1 = 0, a2 = 0, c0 = 0, c1 = 0;
-    unsigned left, ran;
-    memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
-    t0 = sbst_ms();
-    ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-    dt = sbst_ms() - t0;
-    ddst_say("fdc throw-away IT8888 config read before the after-readback: %08X in %.3f ms", (unsigned)ca.Value, dt);
-    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("fdc   config read %s: not reading the window", ok ? "SLOW" : "refused"); sbst_dead = 1; sbst_nowin = 1; goto out; }
-    if (sbst_in(h, (uint16_t)wbase, &a0) || sbst_in(h, (uint16_t)(wbase + 1), &a1) || sbst_in(h, (uint16_t)(wbase + 2), &a2) ||
-        sbst_in(h, (uint16_t)(wbase + 4), &c0) || sbst_in(h, (uint16_t)(wbase + 5), &c1)) { ddst_say("fdc after-readback failed or slow"); goto out; }
-    left = ((unsigned)c1 << 8) | c0;
-    /* 2026-12-14 06:04: after a full transfer the IT8888 shows the base
-       address and count again (it reloads at terminal count), not FFFF. */
-    if (left == 0xFFFFu || (left == dcount - 1u && ((uint32_t)a2 << 16 | (uint32_t)a1 << 8 | a0) == (uint32_t)((di.LogicalAddress + boff) & 0xFFFFFFu))) {
-      ddst_say("fdc after: address %02X%02X%02X, count %04X: back at the start values: the channel reached terminal count (all %u cycles)", a2, a1, a0, left, dcount);
-    } else {
-      ran = dcount - 1u - left;
-      ddst_say("fdc after: address %02X%02X%02X, count %04X: the channel ran %u of %u cycles and stopped early", a2, a1, a0, left, ran, dcount);
-    }
-  }
-
-  /* 8. motor off, gate stays on */
-  if (!fdc_out(h, (uint16_t)(base + 2), 0x0C)) fdc_in(h, (uint16_t)(base + 4), &m);
-  memset(whole, 0, sizeof(whole));
-  for (i = 0; i < 16; ++i) {
-    memset(&dd, 0, sizeof(dd)); dd.Offset = (uint32_t)(i * 256); dd.Count = 256;
-    if (!ioctl(h, IOCTL_IT8888_DMA_DUMP, &dd, sizeof(dd), &dd, sizeof(dd), &r)) { ddst_say("DMA_DUMP failed"); goto out; }
-    memcpy(whole + i * 256, dd.Data, 256);
-  }
-  memcpy(sector, whole + boff, 512);
-  for (i = 0; i < 512; ++i) if (sector[i] == 0xA5) ++untouched;
-  for (i = 0; i < 4096; ++i) if ((i < (int)boff || i >= (int)boff + 512) && whole[i] != 0xA5) ++changed_hi;
-  ddst_say("buffer: %d bytes changed outside %u-%u (the rest of the 4 KB buffer)", changed_hi, boff, boff + 511);
-  for (i = 0; i < 4096 && shown < 24; ++i) {
-    if (whole[i] != 0xA5) { ddst_say("  changed: offset %03X = %02X", i, whole[i]); ++shown; }
-  }
-  {
-    FILE *f = fopen(outpath, "wb");
-    if (f) { fwrite(sector, 1, 512, f); fclose(f); }
-    ddst_say("buffer: %d of 512 bytes still A5h (512 = DMA wrote nothing); %s %s", untouched, f ? "wrote" : "could not write", outpath);
-  }
-  {
-    char line[100];
-    for (i = 0; i < 64; i += 16) {
-      int k, o = 0;
-      for (k = 0; k < 16; ++k) o += snprintf(line + o, sizeof(line) - (size_t)o, "%02X ", sector[i + k]);
-      ddst_say("  %03X: %s", i, line);
-    }
-  }
-  if (n == 7 && (res[0] & 0xC0) == 0 && res[1] == 0 && res[2] == 0 && untouched < 512) {
-    ddst_say("RESULT: OK, sector read over DDMA channel 2 (result C/H/R/N %02X/%02X/%02X/%02X)", res[3], res[4], res[5], res[6]);
-    rc = 0;
-  } else if (n == 7 && (res[0] & 0xC0) == 0x40 && (res[1] & 0x80) && res[2] == 0) {
-    ddst_say("RESULT: data phase ended on end-of-cylinder, not terminal count: the FDC never saw TC from the bridge (ST0 %02X ST1 %02X)", res[0], res[1]);
-    rc = 3;
-  } else {
-    ddst_say("RESULT: FAILED (ST0 %02X ST1 %02X ST2 %02X, %d result bytes, %d bytes untouched)", res[0], res[1], res[2], n, untouched);
-    rc = 3;
-  }
-  goto out;
-
-fdc_fail:
-  ddst_say("FDC bring-up failed before any arm: nothing armed");
-out:
-  if (armed && !sbst_dead) ddst_say("fdc: channel 2 may still be armed: power off at the wall for 30 s");
-  free(wbuf);
-  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
-  return rc;
-}
-
-/* ---- fdc-image: a whole disk (or a range) one sector at a time ----------
-   2026-12-14 06:45: fdc-read moves whole sectors once the ISA slot contacts
-   were cleaned.  fdc-image repeats that proven one-sector sequence for every
-   sector: gate read, DDMA_ARM ch2 (512 bytes at buffer offset 0), throw-away
-   config read + 83A8 = 00, DDMA_START, READ DATA (EOT = R), 7 result reads
-   (the last card access before the finish is a read), sbst_finish.  The FDC
-   is brought up once; the motor stays on; SEEK per cylinder.  A sector that
-   fails is retried (recalibrate + seek between tries); after the last try it
-   is zero-filled in the image and listed.  Any slow or refused access stops
-   everything at once (the image so far is written). */
-static int fdc_bringup(HANDLE h, uint16_t base, uint8_t ccr) {
-  uint8_t m = 0, st0 = 0, pcn = 0;
-  int i;
-  uint8_t spec[3];   /* 03 DF 20: ND=0, DMA mode */
-  isa8888_fdc_cmd_specify(spec, 0xDF, 0x10, 0);
-  if (fdc_out(h, (uint16_t)(base + 2), 0x00)) return 1;
-  Sleep(50);
-  if (fdc_in(h, (uint16_t)(base + 4), &m) || fdc_out(h, (uint16_t)(base + 7), ccr) || fdc_in(h, (uint16_t)(base + 4), &m) ||
-      fdc_out(h, (uint16_t)(base + 2), 0x0C)) return 1;
-  Sleep(100);
-  for (i = 0; i < 4; ++i) if (fdc_sense(h, base, &st0, &pcn)) return 1;
-  if (fdc_send(h, base, spec, 3, "SPECIFY")) return 1;
-  if (fdc_in(h, (uint16_t)(base + 4), &m) || fdc_out(h, (uint16_t)(base + 2), 0x1C)) return 1;
-  Sleep(1000);
-  return 0;
-}
-static int fdc_recal(HANDLE h, uint16_t base) {
-  uint8_t st0 = 0, pcn = 0;
-  int i;
-  uint8_t recal[2];
-  isa8888_fdc_cmd_recalibrate(recal, 0);
-  for (i = 0; i < 2; ++i) {
-    if (fdc_send(h, base, recal, 2, "RECALIBRATE")) return 1;
-    Sleep(1000);
-    if (fdc_sense(h, base, &st0, &pcn)) return 1;
-  }
-  ddst_say("img: RECALIBRATE -> ST0 %02X PCN %02X", st0, pcn);
-  return (isa8888_fdc_seek_done(st0) && pcn == 0) ? 0 : 1;
-}
-static int fdc_seek_to(HANDLE h, uint16_t base, unsigned head, unsigned pcyl, unsigned from) {
-  uint8_t seek[3], st0 = 0, pcn = 0;
-  unsigned d = pcyl > from ? pcyl - from : from - pcyl;
-  if (d == 0) return 0;
-  if (fdc_send(h, base, seek, isa8888_fdc_cmd_seek(seek, 0, head, pcyl), "SEEK")) return 1;
-  Sleep(d * 10u + 60u > 1000u ? 1000u : d * 10u + 60u);
-  if (fdc_sense(h, base, &st0, &pcn)) return 1;
-  ddst_say("img: SEEK %u -> ST0 %02X PCN %02X", pcyl, st0, pcn);
-  if (!isa8888_fdc_seek_done(st0) || pcn != pcyl) return 1;
-  Sleep(25);
-  return 0;
-}
-/* 0 = sector read; 1 = FDC or data error, channel finished cleanly;
-   2 = the FDC never finished and was reset (bring it up again);
-   -1 = stop now (slow, refused, or not finished). */
-/* Sectors sec..eot of one track (one head), (eot - sec + 1) * 512 bytes at
-   buffer offset boff, in one arm.  Same codes as before. */
-static int fdc_dma_xfer(HANDLE h, uint16_t base, IT8888_DMA_WRITE *wbuf, unsigned boff, unsigned cyl, unsigned head,
-                        unsigned sec, unsigned eot, unsigned gpl, uint8_t *out, uint8_t *res, int *nres) {
-  unsigned cnt = (eot - sec + 1u) * 512u;
-  IT8888_DDMA_REQUEST q;
-  IT8888_DDMA_STATUS dst;
-  IT8888_DMA_DUMP dd;
-  IT8888_CFG_ACCESS ca;
-  DWORD r;
-  uint8_t m = 0, cmd[9];
-  int n = 0, i, untouched = 0, reset = 0;
-  double t0, dt;
-  BOOL ok;
-  memset(res, 0, 7);
-  *nres = 0;
-  wbuf->Offset = boff; wbuf->Count = cnt; memset(wbuf->Data, 0xA5, cnt);
-  if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wbuf, sizeof(*wbuf), NULL, 0, &r)) { ddst_say("img: DMA_WRITE (A5 fill) failed"); return -1; }
-  if (fdc_in(h, (uint16_t)(base + 4), &m)) return -1;
-  Sleep(10);
-  if (sbst_arm_gate(h, "img")) return -1;
-  memset(&q, 0, sizeof(q));
-  q.Channel = 2; q.Direction = IT8888_DIR_ISA_TO_RAM; q.BufferOffset = boff; q.Count = cnt;
-  q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
-  if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &dst, sizeof(dst), &r)) { ddst_say("img: DDMA_ARM failed: nothing armed"); return -1; }
-  /* the installed driver writes command 04h (controller disable): 00h, as fdc-read cmdfix=1 */
-  memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
-  t0 = sbst_ms();
-  ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-  dt = sbst_ms() - t0;
-  if (!ok || dt >= SBST_SLOW_MS) {
-    ddst_say("img: config read before 83A8 %s after %.3f ms: stopping (armed but masked); power off at the wall for 30 s", ok ? "SLOW" : "refused", dt);
-    sbst_dead = 1; sbst_nowin = 1; return -1;
-  }
-  if (sbst_out(h, 0x83A8, 0x00)) goto finish;
-  if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &dst, sizeof(dst), &r)) { ddst_say("img: DDMA_START failed"); goto finish; }
-  isa8888_fdc_cmd_read_data(cmd, 0, cyl, head, sec, eot, (uint8_t)gpl);
-  ddst_say("img: READ DATA C/H %u/%u sectors %u-%u (%u bytes)", cyl, head, sec, eot, cnt);
-  if (fdc_send(h, base, cmd, 9, "READ DATA")) goto stop_fdc;
-  n = fdc_result_dma(h, base, res, cnt);
-  ddst_say("img: result (%d) %02X %02X %02X %02X %02X %02X %02X", n, res[0], res[1], res[2], res[3], res[4], res[5], res[6]);
-  if (n == 7) goto finish;
-stop_fdc:
-  if (fdc_dead) goto finish;
-  ddst_say("img: no full result: DOR 08 (reset, gate still on), MSR read, then the finish");
-  fdc_out(h, (uint16_t)(base + 2), 0x08);
-  fdc_in(h, (uint16_t)(base + 4), &m);
-  reset = 1;
-finish:
-  if (sbst_dead) { ddst_say("img: NOT finishing (a slow or refused access): power off at the wall for 30 s"); return -1; }
-  if (sbst_finish(h, "img") || sbst_dead) { ddst_say("img: finish failed or slow: power off at the wall for 30 s"); return -1; }
-  if (fdc_dead) return -1;
-  for (i = 0; i < (int)(cnt / 256u); ++i) {
-    memset(&dd, 0, sizeof(dd)); dd.Offset = boff + (uint32_t)(i * 256); dd.Count = 256;
-    if (!ioctl(h, IOCTL_IT8888_DMA_DUMP, &dd, sizeof(dd), &dd, sizeof(dd), &r)) { ddst_say("img: DMA_DUMP failed"); return -1; }
-    memcpy(out + i * 256, dd.Data, 256);
-  }
-  for (i = 0; i < 512; ++i) if (out[cnt - 512u + (unsigned)i] == 0xA5) ++untouched;   /* the last sector */
-  *nres = n;
-  if (reset) return 2;
-  if (n == 7 && (res[0] & 0xC0) == 0 && res[1] == 0 && res[2] == 0 && untouched < 512) return 0;
-  ddst_say("img: C/H %u/%u sectors %u-%u failed: ST0 %02X ST1 %02X ST2 %02X (at R %u), %d bytes of the last sector still A5h", cyl, head, sec, eot,
-           res[0], res[1], res[2], res[5], untouched);
-  return 1;
-}
-static int fdc_dma_one(HANDLE h, uint16_t base, IT8888_DMA_WRITE *wbuf, unsigned boff, unsigned cyl, unsigned head, unsigned sec,
-                       unsigned gpl, uint8_t *out512, uint8_t *res, int *nres) {
-  return fdc_dma_xfer(h, base, wbuf, boff, cyl, head, sec, sec, gpl, out512, res, nres);
-}
+/* ---- floppy commands: thin wrappers on the core floppy engine ------------
+   2026-12-20: fdc-read, fdc-image, fdc-write-test and fdc-write-image used to
+   carry their own copy of the FDC sequence.  The sequence now lives once, in
+   software/core/cards/isa8888_floppy.c (the same code DOSBox-X's live A:
+   runs), on the core's win32 backend (it8888ctl_core.c).  What stays here:
+   arguments, the driver preflight, the image file, Ctrl-C, the console and
+   log lines.  The card rules are the core's: a timed gate read before every
+   arm and finish, 00h into the 8237 command register, MSR polled every 3 ms
+   while DMA runs, any access of 20 ms or more stops all card access for good
+   (no finish: power off at the wall). */
 
 /* 2026-12-14 07:38: Ctrl-C during fdc-image left channel 2 armed (abandoned
-   arm, wall power-off).  Ctrl-C now only asks; the loop stops between
-   transfers, after the current one has finished cleanly. */
+   arm, wall power-off).  Ctrl-C only asks; the loop stops between core calls,
+   each of which ends with the channel finished. */
 static volatile LONG fdc_stop_req;
 static BOOL WINAPI fdc_ctrl(DWORD t) {
   if (t == CTRL_C_EVENT || t == CTRL_BREAK_EVENT) {
@@ -15185,61 +9502,206 @@ static BOOL WINAPI fdc_ctrl(DWORD t) {
   }
   return FALSE;
 }
-static int cmd_fdc_image(HANDLE h, int ac, char **av) {
-  uint16_t base = 0x87F0;
-  unsigned step = 2, spt = 9, heads = 2, cyls = 40, gpl = 0x2A, start = 0, count = 0, retries = 5, total;
-  unsigned lba, cyl, head, sec, curp = 0, nbad = 0, nretried = 0, lastcyl = 0xFFFFu, t;
-  int force = 0, a, rc = 1, k = 0, nres = 0, stopped = 0, ok_cnt = 0;
-  unsigned trackmode = 1, boff = 0, ntrack_ok = 0, ntrack_fail = 0, ma_run = 0;
-  int user_stop = 0, wrong_geom = 0;
-  unsigned bpbcheck = 1;
-  uint8_t ccr = 0x01, m = 0, res[7], sector[512];
-  static uint8_t trk[8192];
-  uint8_t *img = NULL;
-  unsigned *bad = NULL;
-  char logpath[MAX_PATH] = "", outpath[MAX_PATH] = "", geo[16] = "360k", msg[512];
+
+/* The core's lines go to the log; a stop reason also to the console. */
+static void fdc_core_log(void *ctx, const char *m) {
+  int keep = ddst_console;
+  (void)ctx;
+  if (strstr(m, "no more card access")) { fdc_dead = 1; ddst_console = 1; }
+  ddst_say("%s", m);
+  ddst_console = keep;
+}
+
+typedef struct fdc_run {
+  isa8888_backend be;
+  isa8888_floppy *f;
+  int be_open;
+} fdc_run;
+
+static int fdc_log_open(const char *logpath) {
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
+  ddst_flush = 1; ddst_console = 1;
+  sbst_dead = 0; sbst_nowin = 0; fdc_dead = 0;
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  return 0;
+}
+static void fdc_log_close(void) {
+  ddst_console = 1;
+  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+}
+
+/* Preflight on it8888ctl's own handle (hardware-free calls only, so it never
+   becomes the driver's owner), then the core backend and the floppy engine.
+   0 = ready; nothing reached the card otherwise. */
+static int fdc_start(HANDLE h, fdc_run *r, const char *geo, unsigned base, unsigned retries, int force) {
   IT8888_STATE ds;
-  IT8888_DMA_ALLOC_REQUEST aq;
-  IT8888_DMA_INFO di;
-  IT8888_DMA_WRITE *wbuf = NULL;
-  DWORD r;
-  double tstart;
+  isa8888_floppy_opts fo;
+  char msg[512], err[400];
+  memset(r, 0, sizeof(*r));
+  {
+    int re = ddst_reinstalled(msg, sizeof(msg));
+    ddst_say("preflight: %s", msg);
+    (void)ddst_features(h);
+    if (re != 0 && !force) { ddst_say("refusing: the driver was reinstalled after this power-on (or cannot tell); full shutdown and boot first (force=1 to run anyway)"); return 1; }
+  }
+  if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); return 1; }
+  if (!(ds.ChannelAllowMask & 0x04u)) {
+    ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X): set_channel_mask.ps1 -Mask 0x0E, then power off", (unsigned)ds.ChannelAllowMask);
+    return 1;
+  }
+  if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); return 1; }
+  if (ctl_core_open(&r->be, err, sizeof(err)) != 0) { ddst_say("refusing: %s", err); return 1; }
+  r->be_open = 1;
+  memset(&fo, 0, sizeof(fo));
+  fo.base = (uint16_t)base;
+  fo.geometry = geo;
+  fo.retries = retries;
+  fo.log = fdc_core_log;
+  r->f = isa8888_floppy_create(&r->be, &fo, err, sizeof(err));
+  if (!r->f) { ddst_say("refusing: %s", err); ctl_core_close(&r->be); r->be_open = 0; return 1; }
+  ddst_say("core: floppy engine on %s, %s, FDC at %04X", ctl_core_kind(), isa8888_floppy_geometry(r->f)->short_name, base);
+  return 0;
+}
+static void fdc_end(fdc_run *r) {
+  if (r->f) isa8888_floppy_destroy(r->f);   /* motor off (a read after the DOR write), unless stopped */
+  if (r->be_open) ctl_core_close(&r->be);
+  r->f = NULL; r->be_open = 0;
+}
+static const char *fdc_code_name(int rc) {
+  switch (rc) {
+  case ISA8888_FLOPPY_OK: return "OK";
+  case ISA8888_FLOPPY_BAD_DATA: return "CRC error";
+  case ISA8888_FLOPPY_NOT_FOUND: return "not found";
+  case ISA8888_FLOPPY_FAILED: return "FDC error";
+  case ISA8888_FLOPPY_STOPPED: return "STOPPED (slow or refused access)";
+  case ISA8888_FLOPPY_BAD_ARG: return "bad argument";
+  case ISA8888_FLOPPY_PROTECTED: return "write protected";
+  case ISA8888_FLOPPY_VERIFY: return "read back failed";
+  default: return "?";
+  }
+}
+#define FDC_POWER_OFF "a slow or refused access: power off at the wall for 30 s before anything else"
+
+static int fdc_common_arg(const char *a, char *geo, size_t geolen, unsigned *base, char *logpath, int *force) {
+  if (!strncmp(a, "geom=", 5)) { strncpy(geo, a + 5, geolen - 1); return 1; }
+  if (!strncmp(a, "base=", 5)) { *base = u32(a + 5); return 1; }
+  if (!strncmp(a, "log=", 4)) { strncpy(logpath, a + 4, MAX_PATH - 1); return 1; }
+  if (!strncmp(a, "force=", 6)) { *force = (int)u32(a + 6); return 1; }
+  return 0;
+}
+
+/* ---- fdc-read: one sector, its bytes on the console ---- */
+static int cmd_fdc_read(HANDLE h, int ac, char **av) {
+  unsigned base = 0x87F0, lba = 0, c = 0, hd = 0, s = 1, have_chs = 0, retries = 5, i;
+  int force = 0, a, rc = 1, k;
+  uint8_t sec[512];
+  char logpath[MAX_PATH] = "", outpath[MAX_PATH] = "", geo[16] = "360k";
+  fdc_run r;
   for (a = 2; a < ac; ++a) {
-    if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
+    if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
+    if (!strncmp(av[a], "chs=", 4)) { if (sscanf(av[a] + 4, "%u:%u:%u", &c, &hd, &s) != 3) { fprintf(stderr, "chs=C:H:S\n"); return 2; } have_chs = 1; }
     else if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
-    else if (!strncmp(av[a], "base=", 5)) base = (uint16_t)u32(av[a] + 5);
-    else if (!strncmp(av[a], "geom=", 5)) strncpy(geo, av[a] + 5, sizeof(geo) - 1);
-    else if (!strncmp(av[a], "start=", 6)) start = u32(av[a] + 6);
-    else if (!strncmp(av[a], "count=", 6)) count = u32(av[a] + 6);
     else if (!strncmp(av[a], "retries=", 8)) retries = u32(av[a] + 8);
-    else if (!strncmp(av[a], "force=", 6)) force = (int)u32(av[a] + 6);
-    else if (!strncmp(av[a], "track=", 6)) trackmode = u32(av[a] + 6);
-    else if (!strncmp(av[a], "bpb=", 4)) bpbcheck = u32(av[a] + 4);
+    else if (isdigit((unsigned char)av[a][0])) lba = u32(av[a]);
     else {
-      fprintf(stderr, "fdc-image [track=1|0] [out=disk.img] [geom=360k|360k-250|320k|320k-250|1200k] [bpb=1] [start=lba] [count=n] [retries=5] [base=0x87F0] [log=path]\n"
-                      "  reads the disk one sector at a time over DDMA channel 2 (the fdc-read sequence) into one image file\n"
-                      "  default: the whole disk; a sector that still fails after the retries is zero-filled and listed\n"
-                      "  track=1 (default): one DMA arm per track side (READ DATA R=1..EOT); a track that fails falls back\n"
-                      "           to single sectors from the failing one.  track=0: one sector per arm, as before\n"
-                      "  bpb=1 (default): after the first track, check the boot sector's sectors per track and size against\n"
-                      "         geom= and stop with the right geom= if they differ (bpb=0: no check)\n"
-                      "  the console shows one line per track; every step is in the log\n");
+      fprintf(stderr, "fdc-read [lba | chs=C:H:S] [geom=360k|360k-250|320k|320k-250|1200k] [out=file.bin] [retries=5] [base=0x87F0] [log=path]\n"
+                      "  one 512-byte sector through the core floppy engine (its track is read in one arm)\n");
       return 2;
     }
   }
   {
     const isa8888_fdc_geometry *g = isa8888_fdc_geometry_by_name(geo);
     if (!g) { fprintf(stderr, "geom must be 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
-    ccr = g->rate_select; step = g->double_step ? 2u : 1u; spt = g->sectors_per_track; cyls = g->cylinders;
-    heads = g->heads; gpl = g->gap;
+    if (have_chs) {
+      if (!isa8888_fdc_chs_valid(g, c, hd, s)) { fprintf(stderr, "chs=%u:%u:%u is not on a %s disk\n", c, hd, s, geo); return 2; }
+      lba = isa8888_fdc_chs_to_lba(g, c, hd, s);
+    } else if (isa8888_fdc_lba_to_chs(g, lba, (uint32_t *)&c, (uint32_t *)&hd, (uint32_t *)&s) != 0) {
+      fprintf(stderr, "lba %u is not on a %s disk\n", lba, geo); return 2;
+    }
   }
-  total = cyls * heads * spt;
+  if (!logpath[0]) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(logpath, sizeof(logpath), "fdc-read-%04u%02u%02u-%02u%02u%02u.log", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  }
+  if (fdc_log_open(logpath)) return 1;
+  ddst_say("fdc-read: lba %u (C/H/S %u/%u/%u), %s, FDC at %04X, log %s", lba, c, hd, s, geo, base, logpath);
+  if (fdc_start(h, &r, geo, base, retries, force)) goto out;
+  ddst_console = 0;
+  k = isa8888_floppy_read(r.f, lba, sec);
+  ddst_console = 1;
+  if (k == ISA8888_FLOPPY_OK || k == ISA8888_FLOPPY_BAD_DATA) {
+    for (i = 0; i < 512u; i += 16u) {
+      unsigned j;
+      char line[100];
+      int n = snprintf(line, sizeof(line), "%03X:", i);
+      for (j = 0; j < 16u; ++j) n += snprintf(line + n, sizeof(line) - (size_t)n, " %02X", sec[i + j]);
+      n += snprintf(line + n, sizeof(line) - (size_t)n, "  ");
+      for (j = 0; j < 16u; ++j) line[n++] = (char)(sec[i + j] >= 0x20 && sec[i + j] < 0x7F ? sec[i + j] : '.');
+      line[n] = 0;
+      ddst_say("%s", line);
+    }
+    if (outpath[0]) {
+      FILE *f = fopen(outpath, "wb");
+      if (f) { fwrite(sec, 1, 512, f); fclose(f); }
+      ddst_say("%s %s", f ? "wrote" : "could not write", outpath);
+    }
+  }
+  ddst_say("RESULT: %s%s", fdc_code_name(k), k == ISA8888_FLOPPY_STOPPED ? ": " FDC_POWER_OFF : k == ISA8888_FLOPPY_BAD_DATA ? " on every try: the bytes above are the last try's" : "");
+  rc = k == ISA8888_FLOPPY_OK ? 0 : k == ISA8888_FLOPPY_STOPPED ? 3 : 1;
+out:
+  fdc_end(&r);
+  fdc_log_close();
+  return rc;
+}
+
+/* ---- fdc-image: the whole disk (or start/count) into an image file ----
+   Sector by sector through isa8888_floppy_read: the core reads each track
+   side in one arm and, for a track that stops early, the rest one sector at
+   a time with retries.  A sector that keeps its CRC error keeps the last
+   try's bytes (like ddrescue); one not found is zero-filled.  Both are
+   listed.  The checks of the old command stay: no headers on the first track
+   or 4 "no address mark" sectors in a row (wrong geom=), the boot sector's
+   layout against geom= (bpb=1), Ctrl-C between sectors. */
+static int cmd_fdc_image(HANDLE h, int ac, char **av) {
+  unsigned base = 0x87F0, start = 0, count = 0, retries = 5, total, spt, heads, lba, ma_run = 0, nbad = 0, bpbcheck = 1;
+  int force = 0, a, rc = 1, k = 0, stopped = 0, user_stop = 0, wrong_geom = 0, ok_cnt = 0;
+  uint8_t *img = NULL, res[7];
+  unsigned *bad = NULL;
+  char logpath[MAX_PATH] = "", outpath[MAX_PATH] = "", geo[16] = "360k";
+  double tstart;
+  fdc_run r;
+  isa8888_floppy_stats fs;
+  memset(&r, 0, sizeof(r));
+  for (a = 2; a < ac; ++a) {
+    if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
+    if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
+    else if (!strncmp(av[a], "start=", 6)) start = u32(av[a] + 6);
+    else if (!strncmp(av[a], "count=", 6)) count = u32(av[a] + 6);
+    else if (!strncmp(av[a], "retries=", 8)) retries = u32(av[a] + 8);
+    else if (!strncmp(av[a], "bpb=", 4)) bpbcheck = u32(av[a] + 4);
+    else if (!strncmp(av[a], "track=", 6)) { /* track reads are always on now (the core's sequence) */ }
+    else {
+      fprintf(stderr, "fdc-image [out=disk.img] [geom=360k|360k-250|320k|320k-250|1200k] [bpb=1] [start=lba] [count=n] [retries=5] [base=0x87F0] [log=path]\n"
+                      "  reads the disk through the core floppy engine into one image file: one DMA arm per track side;\n"
+                      "  a track that stops early is read on one sector at a time, with retries\n"
+                      "  a sector with a CRC error on every try keeps the last try's bytes; one not found is zero-filled; both are listed\n"
+                      "  bpb=1 (default): after the first track, check the boot sector's layout against geom= and stop with the right geom=\n"
+                      "  the console shows one line per track; every step is in the log.  Ctrl-C stops between sectors\n");
+      return 2;
+    }
+  }
+  {
+    const isa8888_fdc_geometry *g = isa8888_fdc_geometry_by_name(geo);
+    if (!g) { fprintf(stderr, "geom must be 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
+    spt = g->sectors_per_track; heads = g->heads; total = isa8888_fdc_total_sectors(g);
+  }
   if (count == 0) count = total - (start < total ? start : total);
   if (start >= total || start + count > total || retries < 1 || retries > 50) {
     fprintf(stderr, "fdc-image: start + count must be within %u sectors for %s, retries 1-50\n", total, geo); return 2;
-  }
-  if (base < 0x8000 || base > 0x8FF8 || (base >= 0x8378 && base <= 0x83FF)) {
-    fprintf(stderr, "base must be in 8000-8FF8 and clear of the IT8888 DDMA block 8380-83FF\n"); return 2;
   }
   if (!outpath[0]) {
     SYSTEMTIME st;
@@ -15249,136 +9711,42 @@ static int cmd_fdc_image(HANDLE h, int ac, char **av) {
   if (!logpath[0]) snprintf(logpath, sizeof(logpath), "%s.log", outpath);
   img = (uint8_t *)calloc(count, 512);
   bad = (unsigned *)calloc(count, sizeof(unsigned));
-  wbuf = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wbuf));
-  if (!img || !bad || !wbuf) { fprintf(stderr, "out of memory\n"); goto out_nolog; }
-  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
-  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); goto out_nolog; }
-  ddst_flush = 1; ddst_console = 1;
-  sbst_dead = 0; sbst_nowin = 0; fdc_dead = 0;
+  if (!img || !bad) { fprintf(stderr, "out of memory\n"); free(img); free(bad); return 1; }
+  if (fdc_log_open(logpath)) { free(img); free(bad); return 1; }
+  ddst_say("fdc-image: %s, sectors %u-%u of %u, FDC at %04X, out %s, log %s", geo, start, start + count - 1, total, base, outpath, logpath);
+  if (fdc_start(h, &r, geo, base, retries, force)) goto out;
   fdc_stop_req = 0;
   SetConsoleCtrlHandler(fdc_ctrl, TRUE);
-  QueryPerformanceFrequency(&ddst_qpf);
-  QueryPerformanceCounter(&ddst_t0);
-  ddst_say("fdc-image: %s, sectors %u-%u of %u, FDC at %04X, out %s, log %s", geo, start, start + count - 1, total, base, outpath, logpath);
-  {
-    int re = ddst_reinstalled(msg, sizeof(msg));
-    ddst_say("preflight: %s", msg);
-    (void)ddst_features(h);
-    if (re != 0 && !force) { ddst_say("refusing: the driver was reinstalled after this power-on (or cannot tell); full shutdown and boot first (force=1 to run anyway)"); goto out; }
-  }
-  if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); goto out; }
-  if (!(ds.ChannelAllowMask & 0x04u)) { ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X); run set_channel_mask.ps1 0x0E and power-cycle", (unsigned)ds.ChannelAllowMask); goto out; }
-  if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); goto out; }
-  memset(&aq, 0, sizeof(aq)); aq.Size = 16384; aq.Reserved = IT8888_DMA_ALLOC_FLAG_BELOW_16M;
-  if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &aq, sizeof(aq), &di, sizeof(di), &r)) { ddst_say("DMA_ALLOC failed"); goto out; }
-  ddst_say("buffer: logical %08llX size %u", (unsigned long long)di.LogicalAddress, di.Size);
-  if (di.LogicalAddress + di.Size > 0x01000000ULL) { ddst_say("buffer is not below 16 MB: stopping"); goto out; }
-  /* the 8237 address counter is 16 bits: keep a whole track inside one 64 KB page */
-  {
-    unsigned lo = (unsigned)(di.LogicalAddress & 0xFFFFu), need = spt * 512u;
-    if (lo + need > 0x10000u) boff = 0x10000u - lo;
-    if (boff + need > di.Size) { ddst_say("buffer: no %u bytes inside one 64 KB page: stopping", need); goto out; }
-    ddst_say("buffer: transfers start at offset %u (physical %06llX), %u bytes per track inside one 64 KB page", boff,
-             (unsigned long long)(di.LogicalAddress + boff), need);
-  }
-
-  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
-  ddst_say("FDC: first MSR %02X", m);
-  if (m == 0xFF) { ddst_say("nothing answers at %04X: run dev_fdc_readid.ps1 first this boot (it sets cfg60 = E30087F0)", base + 4); goto out; }
-  ddst_say("FDC: reset, CCR %02X, SPECIFY 03 DF 20 (DMA), motor A on, RECALIBRATE", ccr);
-  if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { ddst_say("FDC bring-up failed before any arm: nothing armed"); goto out; }
-  curp = 0;
   tstart = sbst_ms();
-  for (lba = start; lba < start + count && !stopped; ++lba) {
-    cyl = lba / (heads * spt); head = (lba / spt) % heads; sec = lba % spt + 1;
+  for (lba = start; lba < start + count; ++lba) {
+    unsigned cyl = lba / (heads * spt), head = (lba / spt) % heads, sec = lba % spt + 1;
+    int nres = 0;
     if (fdc_stop_req) { ddst_say("img: Ctrl-C: stopped cleanly before C/H/S %u/%u/%u (lba %u), channel finished", cyl, head, sec, lba); stopped = 1; user_stop = 1; break; }
-    if (cyl != lastcyl) {
-      if (fdc_seek_to(h, base, head, cyl * step, curp)) {
-        ddst_say("img: SEEK to %u failed: recalibrate and try once more", cyl * step);
-        if (fdc_dead || fdc_recal(h, base)) { stopped = 1; break; }
-        curp = 0;
-        if (fdc_seek_to(h, base, head, cyl * step, curp)) { ddst_say("img: SEEK failed twice: stopping"); stopped = 1; break; }
-      }
-      curp = cyl * step; lastcyl = cyl;
-    }
-    if (trackmode && sec == 1 && lba + spt <= start + count) {
-      /* one arm for the whole track side */
-      ddst_console = 0;
-      k = fdc_dma_xfer(h, base, wbuf, boff, cyl, head, 1, spt, gpl, trk, res, &nres);
-      ddst_console = 1;
-      if (k < 0) { stopped = 1; ddst_say("img: stopped at C/H %u/%u (track read)", cyl, head); break; }
-      if (k == 0) {
-        memcpy(img + (size_t)(lba - start) * 512, trk, spt * 512u);
-        ok_cnt += (int)spt; ++ntrack_ok;
-        lba += spt - 1u;
-        goto track_done;
-      }
-      ++ntrack_fail;
-      if (k == 1 && nres == 7 && lba == start && (res[1] & 0x01) && res[5] == 1) {
-        ddst_say("img: no sector headers found on the first track (ST1 %02X: missing address mark) at this data rate: the disk is not %s "
-                 "(try another geom=), or the track is unformatted. Stopping; the channel is finished.", res[1], geo);
-        stopped = 1; wrong_geom = 1; break;
-      }
-      if (k == 1 && nres == 7 && res[5] > 1 && res[5] <= spt && res[3] == cyl && res[4] == head) {
-        /* the FDC stopped at R = res[5]: sectors before it came in whole */
-        unsigned good = res[5] - 1u;
-        memcpy(img + (size_t)(lba - start) * 512, trk, good * 512u);
-        ok_cnt += (int)good;
-        lba += good; sec += good;
-        ddst_say("img: C%02u H%u: track read stopped at sector %u; sectors 1-%u kept, single sectors from %u", cyl, head, res[5], good, res[5]);
-      } else {
-        ddst_say("img: C%02u H%u: track read failed; single sectors for the whole track", cyl, head);
-      }
-      if (k == 2) {
-        if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { stopped = 1; break; }
-        curp = 0;
-        if (fdc_seek_to(h, base, head, cyl * step, curp)) { stopped = 1; break; }
-        curp = cyl * step;
-      }
-    }
     ddst_console = 0;
-    for (t = 0; t < retries; ++t) {
-      k = fdc_dma_one(h, base, wbuf, boff, cyl, head, sec, gpl, sector, res, &nres);
-      if (k == 0) break;
-      if (k < 0) { stopped = 1; break; }
-      if (fdc_stop_req) break;   /* the transfer finished cleanly; stop at the top of the loop */
-      ++nretried;
-      if (k == 2) {
-        ddst_say("img: bring the FDC up again after the reset");
-        if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { stopped = 1; break; }
-        curp = 0;
-      } else if (t + 2 == retries && retries > 1) {
-        /* 2026-12-14 07:18: a CRC retry is just another pass under the head
-           (~0.2 s); recalibrate + seek (~2.5 s) only before the last try */
-        if (fdc_recal(h, base)) { stopped = 1; break; }
-        curp = 0;
-      }
-      if (curp != cyl * step) {
-        if (fdc_seek_to(h, base, head, cyl * step, curp)) { stopped = 1; break; }
-        curp = cyl * step;
-      }
-    }
+    k = isa8888_floppy_read(r.f, lba, img + (size_t)(lba - start) * 512u);
     ddst_console = 1;
-    if (stopped) { ddst_say("img: stopped at C/H/S %u/%u/%u (lba %u)", cyl, head, sec, lba); break; }
-    if (k == 0) { memcpy(img + (size_t)(lba - start) * 512, sector, 512); ++ok_cnt; }
-    else if (k == 1 && (res[1] & 0x20) && nres == 7) {
-      /* 2026-12-14 07:03: ST1/ST2 20 = CRC error in the data field: the DMA
-         moved all 512 bytes, the media read was bad.  Keep the last try's
-         data (usually a few bits off) rather than zeros, like ddrescue. */
-      memcpy(img + (size_t)(lba - start) * 512, sector, 512);
+    isa8888_floppy_last_result(r.f, res, &nres);
+    if (k == ISA8888_FLOPPY_STOPPED) { stopped = 1; ddst_say("img: stopped at C/H/S %u/%u/%u (lba %u)", cyl, head, sec, lba); break; }
+    if (k == ISA8888_FLOPPY_OK) { ++ok_cnt; ma_run = 0; }
+    else if (k == ISA8888_FLOPPY_BAD_DATA) {
       bad[nbad++] = lba;
       ddst_say("img: lba %u (C/H/S %u/%u/%u) CRC error on all %u tries: kept the last try's data", lba, cyl, head, sec, retries);
-    }
-    else { bad[nbad++] = lba; ddst_say("img: lba %u (C/H/S %u/%u/%u) unreadable after %u tries: zero-filled", lba, cyl, head, sec, retries); }
-    if (k == 1 && nres == 7 && (res[1] & 0x01)) {
-      if (++ma_run >= 4) {
-        ddst_say("img: 4 sectors in a row with no address mark: wrong geom= (data rate) or an unformatted area. Stopping; the channel is finished.");
-        stopped = 1; wrong_geom = 1; ++lba; break;
+    } else {
+      memset(img + (size_t)(lba - start) * 512u, 0, 512);
+      bad[nbad++] = lba;
+      ddst_say("img: lba %u (C/H/S %u/%u/%u) unreadable (%s): zero-filled", lba, cyl, head, sec, fdc_code_name(k));
+      if (k == ISA8888_FLOPPY_NOT_FOUND && nres == 7 && (res[1] & 0x01)) {
+        if (lba == start && sec == 1) {
+          ddst_say("img: no sector headers on the first track (ST1 %02X: missing address mark) at this data rate: the disk is not %s "
+                   "(try another geom=), or the track is unformatted. Stopping; the channel is finished.", res[1], geo);
+          stopped = 1; wrong_geom = 1; ++lba; break;
+        }
+        if (++ma_run >= 4) {
+          ddst_say("img: 4 sectors in a row with no address mark: wrong geom= (data rate) or an unformatted area. Stopping; the channel is finished.");
+          stopped = 1; wrong_geom = 1; ++lba; break;
+        }
       }
-    } else if (k == 0) ma_run = 0;
-  track_done:
-    sec = lba % spt + 1;
+    }
     if (bpbcheck && start == 0 && lba + 1 == spt) {
       /* 2026-12-14 08:01: a DOS 2.0 320K disk (8 sectors/track, media FF) read
          as 360K gave a "bad" sector 9 on every track (ST1 04: no such sector). */
@@ -15390,9 +9758,8 @@ static int cmd_fdc_image(HANDLE h, int ac, char **av) {
         ddst_say("img: boot sector: %u sectors/track, %u heads, %u sectors, media %02X", bspt, bhd, btot, b[21]);
         if (bspt != spt || btot != total || bhd != heads) {
           const isa8888_fdc_geometry *bg = isa8888_fdc_geometry_match(bspt, bhd, btot);
-          const char *g = bg ? bg->short_name : NULL;
-          ddst_say("img: the disk's own boot sector says it is not %s%s%s%s. Stopping cleanly (bpb=0 reads it as %s anyway).", geo,
-                   g ? ": run again with geom=" : " (no matching geom= here)", g ? g : "", "", geo);
+          ddst_say("img: the disk's own boot sector says it is not %s%s%s. Stopping cleanly (bpb=0 reads it as %s anyway).", geo,
+                   bg ? ": run again with geom=" : " (no matching geom= here)", bg ? bg->short_name : "", geo);
           stopped = 1; wrong_geom = 1; ++lba; break;
         }
       } else {
@@ -15406,297 +9773,144 @@ static int cmd_fdc_image(HANDLE h, int ac, char **av) {
                el / done * (count - done));
     }
   }
-  /* motor off, gate stays on */
-  if (!sbst_dead && !fdc_dead && !fdc_out(h, (uint16_t)(base + 2), 0x0C)) fdc_in(h, (uint16_t)(base + 4), &m);
+  SetConsoleCtrlHandler(fdc_ctrl, FALSE);
   {
     FILE *f = fopen(outpath, "wb");
     size_t want = (size_t)(stopped ? (lba - start) : count) * 512;
     if (f) { fwrite(img, 1, want, f); fclose(f); }
     ddst_say("image: %s %s (%u bytes)", f ? "wrote" : "could not write", outpath, (unsigned)want);
   }
-  if (nbad) {
+  {
     unsigned i;
     for (i = 0; i < nbad; ++i) ddst_say("  bad: lba %u (C/H/S %u/%u/%u)", bad[i], bad[i] / (heads * spt), (bad[i] / spt) % heads, bad[i] % spt + 1);
   }
+  isa8888_floppy_get_stats(r.f, &fs);
   if (stopped) ddst_say("RESULT: STOPPED after %d good sectors (see the log); %s", ok_cnt,
-                        sbst_dead ? "a slow or refused access: power off at the wall for 30 s before anything else" :
+                        k == ISA8888_FLOPPY_STOPPED ? FDC_POWER_OFF :
                         user_stop ? "you pressed Ctrl-C; the channel was finished cleanly, nothing to power off" :
                         wrong_geom ? "wrong geom= or unformatted; the channel was finished cleanly" : "FDC error");
   else ddst_say("RESULT: %s, %d of %u sectors read, %u bad, %u retries; track reads %u whole, %u fell back to single sectors (%.0f s)",
-                nbad ? "DONE WITH BAD SECTORS" : "OK", ok_cnt, count, nbad, nretried, ntrack_ok, ntrack_fail, (sbst_ms() - tstart) / 1000.0);
+                nbad ? "DONE WITH BAD SECTORS" : "OK", ok_cnt, count, nbad, fs.sector_tries, fs.track_ok,
+                fs.track_partial + fs.track_failed, (sbst_ms() - tstart) / 1000.0);
   rc = stopped ? 3 : (nbad ? 1 : 0);
 out:
-  ddst_console = 1;
-  SetConsoleCtrlHandler(fdc_ctrl, FALSE);
-  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
-out_nolog:
-  free(img); free(bad); free(wbuf);
+  fdc_end(&r);
+  fdc_log_close();
+  free(img); free(bad);
   return rc;
 }
 
-/* ---- fdc-write-test: the RAM->ISA direction on one scratch track ----------
-   2026-12-14 08:13: every floppy transfer so far was ISA->RAM.  This formats
-   ONE track (FORMAT TRACK: the C/H/R/N table goes out over DMA), writes a
-   known pattern to all its sectors in one WRITE DATA (one arm), then reads
-   the track back with the proven fdc-image path and compares.  It destroys
-   that track: refused without wipe=yes and an explicit cyl=.  Same safety
-   shape as fdc_dma_xfer: gate read, DDMA_ARM (RAM->ISA), throw-away config
-   read + 83A8 = 00 (as the Dec 1 driver), DDMA_START, the FDC command, 7
-   result reads (the last card access before the finish is a read), finish. */
-static int fdc_dma_out(HANDLE h, uint16_t base, IT8888_DMA_WRITE *wbuf, unsigned boff, const uint8_t *data, unsigned cnt,
-                       const uint8_t *cmd, int ncmd, const char *what, uint8_t *res, int *nres) {
-  IT8888_DDMA_REQUEST q;
-  IT8888_DDMA_STATUS dst;
-  IT8888_CFG_ACCESS ca;
-  DWORD r;
-  uint8_t m = 0;
-  int n = 0, reset = 0;
-  double t0, dt;
-  BOOL ok;
-  memset(res, 0, 7);
-  *nres = 0;
-  wbuf->Offset = boff; wbuf->Count = cnt; memcpy(wbuf->Data, data, cnt);
-  if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wbuf, sizeof(*wbuf), NULL, 0, &r)) { ddst_say("wr: DMA_WRITE (load) failed"); return -1; }
-  if (fdc_in(h, (uint16_t)(base + 4), &m)) return -1;
-  Sleep(10);
-  if (sbst_arm_gate(h, "wr")) return -1;
-  memset(&q, 0, sizeof(q));
-  q.Channel = 2; q.Direction = IT8888_DIR_RAM_TO_ISA; q.BufferOffset = boff; q.Count = cnt;
-  q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
-  if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &dst, sizeof(dst), &r)) { ddst_say("wr: DDMA_ARM failed: nothing armed"); return -1; }
-  /* the driver writes command 08h for RAM->ISA (compressed timing); the Dec 1
-     floppy driver wrote 00h in both directions: 00h here, as for reads */
-  memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
-  t0 = sbst_ms();
-  ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
-  dt = sbst_ms() - t0;
-  if (!ok || dt >= SBST_SLOW_MS) {
-    ddst_say("wr: config read before 83A8 %s after %.3f ms: stopping (armed but masked); power off at the wall for 30 s", ok ? "SLOW" : "refused", dt);
-    sbst_dead = 1; sbst_nowin = 1; return -1;
-  }
-  if (sbst_out(h, 0x83A8, 0x00)) goto finish;
-  if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &dst, sizeof(dst), &r)) { ddst_say("wr: DDMA_START failed"); goto finish; }
-  ddst_say("wr: %s (%u bytes RAM->ISA)", what, cnt);
-  if (fdc_send(h, base, cmd, ncmd, what)) goto stop_fdc;
-  n = fdc_result_dma(h, base, res, cnt);
-  ddst_say("wr: result (%d) %02X %02X %02X %02X %02X %02X %02X", n, res[0], res[1], res[2], res[3], res[4], res[5], res[6]);
-  if (n == 7) goto finish;
-stop_fdc:
-  if (fdc_dead) goto finish;
-  ddst_say("wr: no full result: DOR 08 (reset, gate still on), MSR read, then the finish");
-  fdc_out(h, (uint16_t)(base + 2), 0x08);
-  fdc_in(h, (uint16_t)(base + 4), &m);
-  reset = 1;
-finish:
-  if (sbst_dead) { ddst_say("wr: NOT finishing (a slow or refused access): power off at the wall for 30 s"); return -1; }
-  if (sbst_finish(h, "wr") || sbst_dead) { ddst_say("wr: finish failed or slow: power off at the wall for 30 s"); return -1; }
-  if (fdc_dead) return -1;
-  *nres = n;
-  if (reset) return 2;
-  if (n == 7 && (res[0] & 0xC0) == 0 && res[1] == 0 && res[2] == 0) return 0;
-  return 1;
-}
-
-/* READ ID on the current cylinder, no DMA: prints C/H/R/N or the error */
-static int fdc_readid(HANDLE h, uint16_t base, unsigned head, const char *when) {
-  uint8_t c[2], r7[7];
-  int n;
-  c[0] = 0x4A; c[1] = (uint8_t)(head << 2);
-  if (fdc_send(h, base, c, 2, "READ ID")) return -1;
-  memset(r7, 0, sizeof(r7));
-  n = fdc_result(h, base, r7, 7, 1500.0);
-  if (n != 7) { ddst_say("READ ID %s: %d result bytes", when, n); return -1; }
-  ddst_say("READ ID %s: %02X %02X %02X  C=%02X H=%02X R=%02X N=%02X%s", when, r7[0], r7[1], r7[2], r7[3], r7[4], r7[5], r7[6],
-           (r7[0] & 0xC0) == 0 ? "  (ID found)" : (r7[1] & 0x01) ? "  (no ID address mark: nothing readable on this track)" : "  (error)");
-  return (r7[0] & 0xC0) == 0 ? 0 : 1;
-}
+/* ---- fdc-write-test: format + write + read back ONE scratch track ----
+   It destroys that track: refused without wipe=yes and an explicit cyl=.
+   READ ID before and after the format and after the write show what the
+   track holds at each step.  format=0 writes onto the existing format. */
 static int cmd_fdc_write_test(HANDLE h, int ac, char **av) {
-  uint16_t base = 0x87F0;
-  unsigned step = 2, spt = 9, heads = 2, cyls = 40, gpl = 0x2A, fgpl = 0x50, cyl = 0xFFFFu, head = 0, have_cyl = 0, wipe = 0, seed = 0x5A;
-  unsigned boff = 0, i, s, diffs = 0, firstdiff = 0xFFFFFFFFu, nofmt = 0;
-  int force = 0, a, rc = 1, k, nres = 0;
-  uint8_t ccr = 0x01, m = 0, res[7], st3 = 0;
-  static uint8_t ids[18 * 4], pat[8192], back[8192];
-  char logpath[MAX_PATH] = "", geo[16] = "360k", msg[512];
-  IT8888_STATE ds;
-  IT8888_DMA_ALLOC_REQUEST aq;
-  IT8888_DMA_INFO di;
-  IT8888_DMA_WRITE *wbuf = NULL;
-  DWORD r;
+  unsigned base = 0x87F0, cyl = 0xFFFFu, head = 0, wipe = 0, dofmt = 1, seed = 0x5A, spt, i;
+  int force = 0, a, rc = 1, k;
+  uint8_t chrn[4];
+  static uint8_t pat[18 * 512], back[18 * 512];
+  char logpath[MAX_PATH] = "", geo[16] = "360k";
+  fdc_run r;
+  memset(&r, 0, sizeof(r));
   for (a = 2; a < ac; ++a) {
-    if (!strncmp(av[a], "cyl=", 4)) { cyl = u32(av[a] + 4); have_cyl = 1; }
+    if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
+    if (!strncmp(av[a], "cyl=", 4)) cyl = u32(av[a] + 4);
     else if (!strncmp(av[a], "head=", 5)) head = u32(av[a] + 5);
     else if (!strcmp(av[a], "wipe=yes")) wipe = 1;
-    else if (!strncmp(av[a], "format=", 7)) nofmt = u32(av[a] + 7) ? 0u : 1u;
-    else if (!strncmp(av[a], "geom=", 5)) strncpy(geo, av[a] + 5, sizeof(geo) - 1);
-    else if (!strncmp(av[a], "seed=", 5)) seed = u32(av[a] + 5) & 0xFFu;
-    else if (!strncmp(av[a], "base=", 5)) base = (uint16_t)u32(av[a] + 5);
-    else if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
-    else if (!strncmp(av[a], "force=", 6)) force = (int)u32(av[a] + 6);
+    else if (!strncmp(av[a], "format=", 7)) dofmt = u32(av[a] + 7) ? 1u : 0u;
+    else if (!strncmp(av[a], "seed=", 5)) seed = u32(av[a] + 5);
     else {
-      fprintf(stderr, "fdc-write-test cyl=C [head=0|1] wipe=yes [format=1|0] [geom=360k|360k-250|320k|320k-250|1200k] [seed=n] [log=path]\n"
-                      "  DESTROYS one track: formats cylinder C head H, writes a pattern to every sector over DMA (RAM->ISA),\n"
-                      "  reads the track back over DMA (ISA->RAM) and compares.  Use a scratch disk with the notch uncovered.\n"
-                      "  format=0: no FORMAT TRACK; WRITE DATA onto the sectors already on that track (tests the write alone)\n"
-                      "  READ ID runs before and after each step (no DMA) to show what is on the track\n");
+      fprintf(stderr, "fdc-write-test cyl=N head=0|1 wipe=yes [format=1|0] [geom=360k|360k-250|320k|320k-250|1200k] [seed=0x5A] [log=path]\n"
+                      "  DESTROYS one track: FORMAT TRACK, WRITE DATA of a pattern to every sector, read back and compare\n");
       return 2;
     }
   }
-  if (!strcmp(geo, "360k")) { ccr = 0x01; step = 2; spt = 9; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
-  else if (!strcmp(geo, "360k-250")) { ccr = 0x02; step = 2; spt = 9; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
-  else if (!strcmp(geo, "320k")) { ccr = 0x01; step = 2; spt = 8; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
-  else if (!strcmp(geo, "320k-250")) { ccr = 0x02; step = 2; spt = 8; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
-  else if (!strcmp(geo, "1200k")) { ccr = 0x00; step = 1; spt = 15; cyls = 80; gpl = 0x1B; fgpl = 0x54; }
-  else { fprintf(stderr, "geom must be 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
-  if (!wipe || !have_cyl) { fprintf(stderr, "fdc-write-test: refusing: it erases a track. Give cyl=C and wipe=yes (and use a scratch disk).\n"); return 2; }
-  if (cyl >= cyls || head >= heads) { fprintf(stderr, "cyl must be 0-%u and head 0-1 for %s\n", cyls - 1, geo); return 2; }
+  {
+    const isa8888_fdc_geometry *g = isa8888_fdc_geometry_by_name(geo);
+    if (!g) { fprintf(stderr, "geom must be 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
+    if (!wipe || cyl == 0xFFFFu) { fprintf(stderr, "fdc-write-test: refusing: it overwrites a track. Give cyl=N and wipe=yes, on a scratch disk.\n"); return 2; }
+    if (cyl >= g->cylinders || head >= g->heads) { fprintf(stderr, "cyl must be 0-%u, head 0-%u for %s\n", g->cylinders - 1u, g->heads - 1u, geo); return 2; }
+    spt = g->sectors_per_track;
+  }
+  for (i = 0; i < spt * 512u; ++i) pat[i] = (uint8_t)(seed + i * 7u + (i / 512u) * 31u);
   if (!logpath[0]) {
     SYSTEMTIME st;
     GetLocalTime(&st);
     snprintf(logpath, sizeof(logpath), "fdc-write-test-%04u%02u%02u-%02u%02u%02u.log", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
   }
-  wbuf = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wbuf));
-  if (!wbuf) return 1;
-  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
-  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); free(wbuf); return 1; }
-  ddst_flush = 1; ddst_console = 1;
-  sbst_dead = 0; sbst_nowin = 0; fdc_dead = 0;
-  QueryPerformanceFrequency(&ddst_qpf);
-  QueryPerformanceCounter(&ddst_t0);
-  ddst_say("fdc-write-test: %s, cylinder %u head %u (physical cylinder %u), %u sectors, FDC at %04X, log %s", geo, cyl, head, cyl * step, spt, base, logpath);
-  {
-    int re = ddst_reinstalled(msg, sizeof(msg));
-    ddst_say("preflight: %s", msg);
-    (void)ddst_features(h);
-    if (re != 0 && !force) { ddst_say("refusing: the driver was reinstalled after this power-on (or cannot tell); full shutdown and boot first"); goto out; }
-  }
-  if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); goto out; }
-  if (!(ds.ChannelAllowMask & 0x04u)) { ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X)", (unsigned)ds.ChannelAllowMask); goto out; }
-  if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); goto out; }
-  memset(&aq, 0, sizeof(aq)); aq.Size = 16384; aq.Reserved = IT8888_DMA_ALLOC_FLAG_BELOW_16M;
-  if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &aq, sizeof(aq), &di, sizeof(di), &r)) { ddst_say("DMA_ALLOC failed"); goto out; }
-  if (di.LogicalAddress + di.Size > 0x01000000ULL) { ddst_say("buffer is not below 16 MB: stopping"); goto out; }
-  {
-    unsigned lo = (unsigned)(di.LogicalAddress & 0xFFFFu), need = spt * 512u;
-    if (lo + need > 0x10000u) boff = 0x10000u - lo;
-    if (boff + need > di.Size) { ddst_say("buffer: no %u bytes inside one 64 KB page: stopping", need); goto out; }
-  }
-  ddst_say("buffer: physical %06llX, transfers at offset %u", (unsigned long long)di.LogicalAddress, boff);
-
-  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
-  if (m == 0xFF) { ddst_say("nothing answers at %04X: run dev_fdc_readid.ps1 first this boot", base + 4); goto out; }
-  if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { ddst_say("FDC bring-up failed before any arm: nothing armed"); goto out; }
-  if (fdc_seek_to(h, base, head, cyl * step, 0)) { ddst_say("SEEK failed before any arm: nothing armed"); goto out_motor; }
-  {
-    uint8_t sds[2];
-    sds[0] = 0x04; sds[1] = (uint8_t)(head << 2);
-    if (fdc_send(h, base, sds, 2, "SENSE DRIVE STATUS") || fdc_result(h, base, &st3, 1, 500.0) != 1) { ddst_say("SENSE DRIVE STATUS failed"); goto out_motor; }
-    ddst_say("FDC: SENSE DRIVE STATUS -> ST3 %02X%s", st3, (st3 & 0x40) ? " (WRITE PROTECTED)" : "");
-    if (st3 & 0x40) { ddst_say("RESULT: the disk is write protected (notch covered): nothing was written. Uncover the notch on a SCRATCH disk."); rc = 3; goto out_motor; }
-  }
-
-  fdc_readid(h, base, head, "before");
-  if (nofmt) { ddst_say("format=0: no FORMAT TRACK, writing onto the existing sectors"); goto write_data; }
-  /* 1. FORMAT TRACK: the ID table goes out over DMA */
-  for (s = 0; s < spt; ++s) { ids[s * 4] = (uint8_t)cyl; ids[s * 4 + 1] = (uint8_t)head; ids[s * 4 + 2] = (uint8_t)(s + 1); ids[s * 4 + 3] = 2; }
-  {
-    uint8_t cmd[6];
-    cmd[0] = 0x4D; cmd[1] = (uint8_t)(head << 2); cmd[2] = 0x02; cmd[3] = (uint8_t)spt; cmd[4] = (uint8_t)fgpl; cmd[5] = 0xF6;
-    k = fdc_dma_out(h, base, wbuf, boff, ids, spt * 4u, cmd, 6, "FORMAT TRACK", res, &nres);
-    if (k < 0) goto out;
-    if (k != 0) {
-      ddst_say("RESULT: FORMAT TRACK failed (ST0 %02X ST1 %02X ST2 %02X)%s", res[0], res[1], res[2],
-               (res[1] & 0x02) ? ": write protected" : (res[1] & 0x10) ? ": overrun/underrun - the DMA did not keep up" : "");
-      rc = 3; goto out_motor;
-    }
+  if (fdc_log_open(logpath)) return 1;
+  ddst_say("fdc-write-test: %s, cylinder %u head %u, %u sectors, FDC at %04X, log %s", geo, cyl, head, spt, base, logpath);
+  if (fdc_start(h, &r, geo, base, 1, force)) goto out;
+  k = isa8888_floppy_check_writable(r.f);
+  if (k == ISA8888_FLOPPY_PROTECTED) { ddst_say("RESULT: the disk is write protected (notch covered): nothing was written. Uncover the notch on a SCRATCH disk."); rc = 3; goto out; }
+  if (k != ISA8888_FLOPPY_OK) goto failed;
+  k = isa8888_floppy_read_id(r.f, cyl, head, chrn);
+  ddst_say("READ ID before: %s  C=%02X H=%02X R=%02X N=%02X", fdc_code_name(k), chrn[0], chrn[1], chrn[2], chrn[3]);
+  if (k == ISA8888_FLOPPY_STOPPED) goto failed;
+  if (dofmt) {
+    k = isa8888_floppy_format_track(r.f, cyl, head);
+    if (k != ISA8888_FLOPPY_OK) goto failed;
     ddst_say("FORMAT TRACK OK: %u sector IDs written for C%u H%u", spt, cyl, head);
+    k = isa8888_floppy_read_id(r.f, cyl, head, chrn);
+    ddst_say("READ ID after format: %s  C=%02X H=%02X R=%02X N=%02X", fdc_code_name(k), chrn[0], chrn[1], chrn[2], chrn[3]);
+    if (k == ISA8888_FLOPPY_STOPPED) goto failed;
   }
-  for (i = 0; i < 3; ++i) fdc_readid(h, base, head, "after format");
-write_data:
-  /* 2. WRITE DATA, the whole track in one arm */
-  for (i = 0; i < spt * 512u; ++i) {
-    unsigned sct = i / 512u, o = i % 512u;
-    pat[i] = (uint8_t)((o < 4) ? (o == 0 ? cyl : o == 1 ? head : o == 2 ? sct + 1 : seed) : ((i * 7u + sct * 13u + seed) & 0xFFu) ^ (uint8_t)(o >> 8));
-  }
+  k = isa8888_floppy_write_track(r.f, cyl, head, pat);
+  if (k != ISA8888_FLOPPY_OK) goto failed;
+  ddst_say("WRITE DATA OK: %u bytes written to C%u H%u sectors 1-%u", spt * 512u, cyl, head, spt);
+  k = isa8888_floppy_read_track(r.f, cyl, head, back);
+  if (k != ISA8888_FLOPPY_OK) goto failed;
+  for (i = 0; i < spt * 512u && back[i] == pat[i]; ++i)
+    ;
+  if (i < spt * 512u) { ddst_say("RESULT: read back DIFFERS at sector %u offset %u (wrote %02X, read %02X)", i / 512u + 1u, i % 512u, pat[i], back[i]); rc = 1; goto out; }
+  ddst_say("RESULT: OK - formatted, wrote %u bytes over DMA RAM->ISA, read them back over DMA ISA->RAM, all identical", spt * 512u);
+  rc = 0;
+  goto out;
+failed:
   {
-    uint8_t cmd[9];
-    cmd[0] = 0x45; cmd[1] = (uint8_t)(head << 2); cmd[2] = (uint8_t)cyl; cmd[3] = (uint8_t)head; cmd[4] = 1;
-    cmd[5] = 0x02; cmd[6] = (uint8_t)spt; cmd[7] = (uint8_t)gpl; cmd[8] = 0xFF;
-    k = fdc_dma_out(h, base, wbuf, boff, pat, spt * 512u, cmd, 9, "WRITE DATA", res, &nres);
-    if (k < 0) goto out;
-    if (k != 0) {
-      ddst_say("RESULT: WRITE DATA failed at R %u (ST0 %02X ST1 %02X ST2 %02X)%s", res[5], res[0], res[1], res[2],
-               (res[1] & 0x10) ? ": underrun - the DMA did not keep up" : (res[1] & 0x02) ? ": write protected" : "");
-      rc = 3; goto out_motor;
-    }
-    ddst_say("WRITE DATA OK: %u bytes written to C%u H%u sectors 1-%u", spt * 512u, cyl, head, spt);
+    uint8_t res[7];
+    int n = 0;
+    isa8888_floppy_last_result(r.f, res, &n);
+    ddst_say("RESULT: %s%s (last result: %d bytes, ST0 %02X ST1 %02X ST2 %02X)", fdc_code_name(k),
+             k == ISA8888_FLOPPY_STOPPED ? ": " FDC_POWER_OFF : "", n, res[0], res[1], res[2]);
+    rc = k == ISA8888_FLOPPY_STOPPED ? 3 : 1;
   }
-  fdc_readid(h, base, head, "after write");
-  /* 3. read the track back (ISA->RAM, the fdc-image path) and compare */
-  ddst_console = 0;
-  k = fdc_dma_xfer(h, base, wbuf, boff, cyl, head, 1, spt, gpl, back, res, &nres);
-  ddst_console = 1;
-  if (k < 0) goto out;
-  if (k != 0) { ddst_say("RESULT: read-back failed (ST0 %02X ST1 %02X ST2 %02X at R %u)", res[0], res[1], res[2], res[5]); rc = 3; goto out_motor; }
-  for (i = 0; i < spt * 512u; ++i) if (back[i] != pat[i]) { if (firstdiff == 0xFFFFFFFFu) firstdiff = i; ++diffs; }
-  if (diffs) {
-    ddst_say("RESULT: read-back differs in %u of %u bytes (first at sector %u offset %u: wrote %02X read %02X)", diffs, spt * 512u,
-             firstdiff / 512u + 1, firstdiff % 512u, pat[firstdiff], back[firstdiff]);
-    rc = 3;
-  } else {
-    ddst_say("RESULT: OK - formatted, wrote %u bytes over DMA RAM->ISA, read them back over DMA ISA->RAM, all identical", spt * 512u);
-    rc = 0;
-  }
-out_motor:
-  if (!sbst_dead && !fdc_dead && !fdc_out(h, (uint16_t)(base + 2), 0x0C)) fdc_in(h, (uint16_t)(base + 4), &m);
 out:
-  ddst_console = 1;
-  free(wbuf);
-  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+  fdc_end(&r);
+  fdc_log_close();
   return rc;
 }
 
-/* ---- fdc-write-image: an image file back onto a disk ---------------------
-   2026-12-20: after fdc-write-test passed on the replacement FD-55GFR.  Per
-   track side: FORMAT TRACK (optional), one WRITE DATA arm for the whole side,
-   one READ DATA arm to read it back, compare.  A side that fails is formatted
-   and written again (retries=).  Same per-transfer safety as fdc-write-test
-   (fdc_dma_out / fdc_dma_xfer).  Ctrl-C stops between transfers. */
+/* ---- fdc-write-image: an image file back onto a disk ----
+   Per track side (isa8888_floppy_put_track): FORMAT TRACK, WRITE DATA, read
+   back and compare, up to retries passes (a recalibrate before the last).
+   Exit: 0 OK, 3 bad tracks or write protected, 1 stopped, 4 Ctrl-C. */
 static int cmd_fdc_write_image(HANDLE h, int ac, char **av) {
-  uint16_t base = 0x87F0;
-  unsigned step = 2, spt = 9, heads = 2, cyls = 40, gpl = 0x2A, fgpl = 0x50, wipe = 0, dofmt = 1, verify = 1, retries = 3;
-  unsigned c0 = 0, c1 = 0xFFFFu, cyl, head, s, t, i, boff = 0, curp = 0, nbad = 0, nok = 0, nretry = 0, badlist[160], nbl = 0;
-  int force = 0, a, rc = 1, k, nres = 0, stopped = 0, user_stop = 0;
-  uint8_t ccr = 0x01, m = 0, res[7], st3 = 0;
-  static uint8_t ids[18 * 4], back[8192];
+  unsigned base = 0x87F0, wipe = 0, dofmt = 1, verify = 1, retries = 3, c0 = 0, c1 = 0xFFFFu, cyl, head, spt, heads, cyls;
+  unsigned nbad = 0, nok = 0, nretry = 0, badlist[160], nbl = 0, i;
+  int force = 0, a, rc = 1, k = ISA8888_FLOPPY_OK, stopped = 0, user_stop = 0;
   uint8_t *img = NULL;
   long long isz = 0;
-  char inpath[MAX_PATH] = "", logpath[MAX_PATH] = "", geo[16] = "auto", msg[512];
+  char inpath[MAX_PATH] = "", logpath[MAX_PATH] = "", geo[16] = "auto";
   double tstart;
-  IT8888_STATE ds;
-  IT8888_DMA_ALLOC_REQUEST aq;
-  IT8888_DMA_INFO di;
-  IT8888_DMA_WRITE *wbuf = NULL;
-  DWORD r;
+  fdc_run r;
   FILE *fi;
+  memset(&r, 0, sizeof(r));
   for (a = 2; a < ac; ++a) {
+    if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
     if (!strncmp(av[a], "in=", 3)) strncpy(inpath, av[a] + 3, sizeof(inpath) - 1);
     else if (!strcmp(av[a], "wipe=yes")) wipe = 1;
-    else if (!strncmp(av[a], "geom=", 5)) strncpy(geo, av[a] + 5, sizeof(geo) - 1);
     else if (!strncmp(av[a], "format=", 7)) dofmt = u32(av[a] + 7) ? 1u : 0u;
     else if (!strncmp(av[a], "verify=", 7)) verify = u32(av[a] + 7) ? 1u : 0u;
     else if (!strncmp(av[a], "retries=", 8)) { retries = u32(av[a] + 8); if (retries < 1) retries = 1; if (retries > 10) retries = 10; }
     else if (!strncmp(av[a], "cyl=", 4)) { c0 = u32(av[a] + 4); c1 = c0; }
-    else if (!strncmp(av[a], "cyls=", 5)) { /* cyls=A-B */ char *d = strchr(av[a] + 5, '-'); c0 = u32(av[a] + 5); c1 = d ? u32(d + 1) : c0; }
-    else if (!strncmp(av[a], "base=", 5)) base = (uint16_t)u32(av[a] + 5);
-    else if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
-    else if (!strncmp(av[a], "force=", 6)) force = (int)u32(av[a] + 6);
+    else if (!strncmp(av[a], "cyls=", 5)) { char *d = strchr(av[a] + 5, '-'); c0 = u32(av[a] + 5); c1 = d ? u32(d + 1) : c0; }
     else {
       fprintf(stderr, "fdc-write-image in=file.img wipe=yes [geom=auto|360k|360k-250|320k|320k-250|1200k] [format=1|0] [verify=1|0]\n"
                       "                [retries=3] [cyls=A-B | cyl=N] [log=path]\n"
                       "  WRITES the image over the whole disk (or the cylinders named): per track side FORMAT TRACK, WRITE DATA,\n"
                       "  then a read back and compare.  geom=auto goes by the file size (368640 = 360k, 327680 = 320k, 1228800 = 1200k).\n"
-                      "  format=0 writes onto the existing format.  Ctrl-C stops between transfers.\n");
+                      "  format=0 writes onto the existing format.  Ctrl-C stops between tracks.\n");
       return 2;
     }
   }
@@ -15710,12 +9924,11 @@ static int cmd_fdc_write_image(HANDLE h, int ac, char **av) {
     else if (isz == 1228800) strcpy(geo, "1200k");
     else { fclose(fi); fprintf(stderr, "geom=auto: %lld bytes is not a 360K, 320K or 1.2M image; give geom=\n", isz); return 2; }
   }
-  if (!strcmp(geo, "360k")) { ccr = 0x01; step = 2; spt = 9; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
-  else if (!strcmp(geo, "360k-250")) { ccr = 0x02; step = 2; spt = 9; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
-  else if (!strcmp(geo, "320k")) { ccr = 0x01; step = 2; spt = 8; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
-  else if (!strcmp(geo, "320k-250")) { ccr = 0x02; step = 2; spt = 8; cyls = 40; gpl = 0x2A; fgpl = 0x50; }
-  else if (!strcmp(geo, "1200k")) { ccr = 0x00; step = 1; spt = 15; cyls = 80; gpl = 0x1B; fgpl = 0x54; }
-  else { fclose(fi); fprintf(stderr, "geom must be auto, 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
+  {
+    const isa8888_fdc_geometry *g = isa8888_fdc_geometry_by_name(geo);
+    if (!g) { fclose(fi); fprintf(stderr, "geom must be auto, 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
+    spt = g->sectors_per_track; heads = g->heads; cyls = g->cylinders;
+  }
   if (isz != (long long)cyls * heads * spt * 512) {
     fclose(fi); fprintf(stderr, "%s is %lld bytes; a %s image is %u bytes\n", inpath, isz, geo, cyls * heads * spt * 512u); return 2;
   }
@@ -15725,130 +9938,64 @@ static int cmd_fdc_write_image(HANDLE h, int ac, char **av) {
   if (!img || fread(img, 1, (size_t)isz, fi) != (size_t)isz) { fclose(fi); free(img); fprintf(stderr, "cannot read %s\n", inpath); return 1; }
   fclose(fi);
   if (!logpath[0]) snprintf(logpath, sizeof(logpath), "%s.write.log", inpath);
-  wbuf = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wbuf));
-  if (!wbuf) { free(img); return 1; }
-  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
-  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); free(wbuf); free(img); return 1; }
-  ddst_flush = 1; ddst_console = 1;
-  sbst_dead = 0; sbst_nowin = 0; fdc_dead = 0;
-  QueryPerformanceFrequency(&ddst_qpf);
-  QueryPerformanceCounter(&ddst_t0);
+  if (fdc_log_open(logpath)) { free(img); return 1; }
   ddst_say("fdc-write-image: %s -> disk, %s, cylinders %u-%u, %s%s, FDC at %04X, log %s", inpath, geo, c0, c1,
            dofmt ? "format + write" : "write onto the existing format", verify ? " + read back" : "", base, logpath);
-  {
-    int re = ddst_reinstalled(msg, sizeof(msg));
-    ddst_say("preflight: %s", msg);
-    (void)ddst_features(h);
-    if (re != 0 && !force) { ddst_say("refusing: the driver was reinstalled after this power-on (or cannot tell); full shutdown and boot first"); goto out; }
-  }
-  if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); goto out; }
-  if (!(ds.ChannelAllowMask & 0x04u)) { ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X): set_channel_mask.ps1 -Mask 0x0E, then power off", (unsigned)ds.ChannelAllowMask); goto out; }
-  if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); goto out; }
-  memset(&aq, 0, sizeof(aq)); aq.Size = 16384; aq.Reserved = IT8888_DMA_ALLOC_FLAG_BELOW_16M;
-  if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &aq, sizeof(aq), &di, sizeof(di), &r)) { ddst_say("DMA_ALLOC failed"); goto out; }
-  if (di.LogicalAddress + di.Size > 0x01000000ULL) { ddst_say("buffer is not below 16 MB: stopping"); goto out; }
-  {
-    unsigned lo = (unsigned)(di.LogicalAddress & 0xFFFFu), need = spt * 512u;
-    if (lo + need > 0x10000u) boff = 0x10000u - lo;
-    if (boff + need > di.Size) { ddst_say("buffer: no %u bytes inside one 64 KB page: stopping", need); goto out; }
-  }
-  if (fdc_in(h, (uint16_t)(base + 4), &m)) goto out;
-  if (m == 0xFF) { ddst_say("nothing answers at %04X: run dev_fdc_readid.ps1 first this boot", base + 4); goto out; }
-  if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { ddst_say("FDC bring-up failed before any arm: nothing armed"); goto out; }
-  curp = 0;
-  {
-    uint8_t sds[2];
-    sds[0] = 0x04; sds[1] = 0x00;
-    if (fdc_send(h, base, sds, 2, "SENSE DRIVE STATUS") || fdc_result(h, base, &st3, 1, 500.0) != 1) { ddst_say("SENSE DRIVE STATUS failed"); goto out_motor; }
-    if (st3 & 0x40) { ddst_say("RESULT: the disk is write protected (notch covered): nothing was written"); rc = 3; goto out_motor; }
-  }
+  if (fdc_start(h, &r, geo, base, 1, force)) goto out;
+  k = isa8888_floppy_check_writable(r.f);
+  if (k == ISA8888_FLOPPY_PROTECTED) { ddst_say("RESULT: the disk is write protected (notch covered): nothing was written"); rc = 3; goto out; }
+  if (k != ISA8888_FLOPPY_OK) { ddst_say("RESULT: %s before any write%s", fdc_code_name(k), k == ISA8888_FLOPPY_STOPPED ? ": " FDC_POWER_OFF : ""); rc = 1; goto out; }
   fdc_stop_req = 0;
   SetConsoleCtrlHandler(fdc_ctrl, TRUE);
   tstart = sbst_ms();
   for (cyl = c0; cyl <= c1 && !stopped; ++cyl) {
     for (head = 0; head < heads && !stopped; ++head) {
       const uint8_t *src = img + ((size_t)(cyl * heads + head) * spt) * 512u;
-      int good = 0;
-      for (t = 0; t < retries && !stopped; ++t) {
-        if (fdc_stop_req) { stopped = 1; user_stop = 1; break; }
-        if (curp != cyl * step) {
-          if (fdc_seek_to(h, base, head, cyl * step, curp)) {
-            if (fdc_dead || fdc_recal(h, base)) { stopped = 1; break; }
-            curp = 0;
-            if (fdc_seek_to(h, base, head, cyl * step, curp)) { ddst_say("wimg: SEEK failed twice: stopping"); stopped = 1; break; }
-          }
-          curp = cyl * step;
-        }
-        ddst_console = 0;
-        if (dofmt) {
-          uint8_t cmd[6];
-          for (s = 0; s < spt; ++s) { ids[s * 4] = (uint8_t)cyl; ids[s * 4 + 1] = (uint8_t)head; ids[s * 4 + 2] = (uint8_t)(s + 1); ids[s * 4 + 3] = 2; }
-          cmd[0] = 0x4D; cmd[1] = (uint8_t)(head << 2); cmd[2] = 0x02; cmd[3] = (uint8_t)spt; cmd[4] = (uint8_t)fgpl; cmd[5] = 0xF6;
-          k = fdc_dma_out(h, base, wbuf, boff, ids, spt * 4u, cmd, 6, "FORMAT TRACK", res, &nres);
-          if (k < 0) { ddst_console = 1; stopped = 1; break; }
-          if (k != 0) { ddst_console = 1; ddst_say("wimg: C%02u H%u: FORMAT failed (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, res[0], res[1], res[2]); goto retry; }
-        }
-        {
-          uint8_t cmd[9];
-          cmd[0] = 0x45; cmd[1] = (uint8_t)(head << 2); cmd[2] = (uint8_t)cyl; cmd[3] = (uint8_t)head; cmd[4] = 1;
-          cmd[5] = 0x02; cmd[6] = (uint8_t)spt; cmd[7] = (uint8_t)gpl; cmd[8] = 0xFF;
-          k = fdc_dma_out(h, base, wbuf, boff, src, spt * 512u, cmd, 9, "WRITE DATA", res, &nres);
-          if (k < 0) { ddst_console = 1; stopped = 1; break; }
-          if (k != 0) { ddst_console = 1; ddst_say("wimg: C%02u H%u: WRITE failed at R %u (ST0 %02X ST1 %02X ST2 %02X)%s", cyl, head, res[5], res[0], res[1], res[2],
-                                                 (res[1] & 0x02) ? " write protected" : (res[1] & 0x10) ? " underrun" : (res[1] & 0x04) ? " sector not found" : ""); goto retry; }
-        }
-        if (verify) {
-          k = fdc_dma_xfer(h, base, wbuf, boff, cyl, head, 1, spt, gpl, back, res, &nres);
-          if (k < 0) { ddst_console = 1; stopped = 1; break; }
-          if (k != 0) { ddst_console = 1; ddst_say("wimg: C%02u H%u: read back failed at R %u (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, res[5], res[0], res[1], res[2]); goto retry; }
-          for (i = 0; i < spt * 512u; ++i) if (back[i] != src[i]) break;
-          if (i < spt * 512u) { ddst_console = 1; ddst_say("wimg: C%02u H%u: read back differs at sector %u offset %u", cyl, head, i / 512u + 1, i % 512u); goto retry; }
-        }
-        ddst_console = 1;
-        good = 1;
-        break;
-      retry:
-        ddst_console = 1;
-        ++nretry;
-        if (k == 2) {
-          if (fdc_bringup(h, base, ccr) || fdc_recal(h, base)) { stopped = 1; break; }
-          curp = 0;
-        } else if (t + 2 == retries) {
-          if (fdc_recal(h, base)) { stopped = 1; break; }
-          curp = 0;
-        }
-      }
-      if (stopped) break;
-      if (good) ++nok;
+      unsigned passes = 0;
+      if (fdc_stop_req) { stopped = 1; user_stop = 1; break; }
+      ddst_console = 0;
+      k = isa8888_floppy_put_track(r.f, cyl, head, src, (dofmt ? ISA8888_FLOPPY_PUT_FORMAT : 0u) | (verify ? ISA8888_FLOPPY_PUT_VERIFY : 0u),
+                                   retries, &passes);
+      ddst_console = 1;
+      if (passes > 1) nretry += passes - 1u;
+      if (k == ISA8888_FLOPPY_STOPPED || k == ISA8888_FLOPPY_PROTECTED) { stopped = 1; break; }
+      if (k == ISA8888_FLOPPY_OK) ++nok;
       else { ++nbad; if (nbl < 160) badlist[nbl++] = cyl * 2u + head; }
-      ddst_say("track C%02u H%u: %s%s (%.0f s)", cyl, head, good ? "OK" : "FAILED", good && t ? " after a retry" : "", (sbst_ms() - tstart) / 1000.0);
+      ddst_say("track C%02u H%u: %s%s (%.0f s)", cyl, head, k == ISA8888_FLOPPY_OK ? "OK" : "FAILED",
+               k == ISA8888_FLOPPY_OK && passes > 1 ? " after a retry" : k != ISA8888_FLOPPY_OK ? (k == ISA8888_FLOPPY_VERIFY ? ": read back" : "") : "",
+               (sbst_ms() - tstart) / 1000.0);
     }
   }
   SetConsoleCtrlHandler(fdc_ctrl, FALSE);
   for (i = 0; i < nbl; ++i) ddst_say("  bad: C%02u H%u", badlist[i] / 2u, badlist[i] % 2u);
-  if (stopped && !user_stop) {
-    ddst_say("RESULT: STOPPED after %u track sides written, %u failed (see above)", nok, nbad); rc = 1;
-  } else if (user_stop) {
-    ddst_say("RESULT: stopped by Ctrl-C between transfers: %u track sides written, %u failed; the channel is finished", nok, nbad); rc = 4;
+  if (user_stop) {
+    ddst_say("RESULT: stopped by Ctrl-C between tracks: %u track sides written, %u failed; the channel is finished", nok, nbad); rc = 4;
+  } else if (stopped) {
+    ddst_say("RESULT: STOPPED after %u track sides written, %u failed: %s", nok, nbad,
+             k == ISA8888_FLOPPY_STOPPED ? FDC_POWER_OFF : "the disk became write protected"); rc = 1;
   } else {
     ddst_say("RESULT: %s - %u track sides written%s, %u failed, %u retries (%.0f s)", nbad ? "DONE WITH BAD TRACKS" : "OK", nok,
              verify ? " and verified" : "", nbad, nretry, (sbst_ms() - tstart) / 1000.0);
     rc = nbad ? 3 : 0;
   }
-out_motor:
-  if (!sbst_dead && !fdc_dead && !fdc_out(h, (uint16_t)(base + 2), 0x0C)) fdc_in(h, (uint16_t)(base + 4), &m);
 out:
-  ddst_console = 1;
-  free(wbuf); free(img);
-  if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
+  fdc_end(&r);
+  fdc_log_close();
+  free(img);
   return rc;
 }
 
 static void usage(void) {
-  puts("it8888ctl commands:\n fdc-read (one floppy sector over DDMA ch2) fdc-image (a whole floppy, sector by sector, into an image file) fdc-write-test (format + write + read back ONE scratch track) fdc-write-image (an image file back onto a disk) version (driver version and IOCTL contract, no bus cycle) state (driver owner/armed record, no bus cycle) safety (driver rule 6 / slow checks: show or set, no bus cycle) bridge-path (read-only: the bridges above the IT8888, ASM1083 / IT8893) bridge-open (open the alias block, 8000-8FFF by default, on every bridge above the IT8888, once per boot) alias (the alias block: print, auto, or set) bridge-reset (ASM1083: bus reset behind the bridge, gets config access back after card I/O) info io-timing ddma-step-test sb-step-test pgus-check port-cfg-probe ddma-precheck aspm dumpcfg init cfgread cfgwrite in out "
-       "dma-alloc dma-alloc-low dma-info dma-fill dma-ramp dma-dump dma-check dma-free\n vreset vout vin vsnap vprepare\n "
-       "ddma-arm ddma-start ddma-poll ddma-status ddma-clear ddma-finish gus-ddma-tone-test gus-ddma-wav-stream\n irq-status "
-       "irq-ack wait-irq\n trace trace-clear panic-reset clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe gus-dram-poke gus-dram-peek gus-dram-dump gus-dram-fill gus-dram-ramp gus-dram-square gus-voice-test gus-voice-loop-test gus-audible-test gus-wav-info gus-wav-load gus-wav-play gus-wav-load-safe gus-wav-play-safe gus-wav-play-once-safe gus-wav-play-loop-safe gus-wav-analyze-window gus-wav-play-window-safe gus-wav-play-guarded-poll-safe gus-wav-play-calibrated-safe gus-wav-analyze-window-signed gus-wav-play-window-signed-safe gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe gus-gen-wave-addrmode-test-safe gus-addrmode-sweep-safe gus-dram-unsigned-to-signed gus-dram-fill-safe gus-dram-square-safe gus-voice-dump gus-voice-stop ddma-probe-ch-safe gus-ddma-sweep-watch-ch ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch gus-reg-read16 gus-reg-write16 gus-dma-kick gus-dma-sweep ddma-probe-all(DISABLED) gus-dma-status-loop(DISABLED) gus-ddma-sweep-watch(DISABLED) ddma-probe-ch-safe gus-ddma-sweep-watch-ch");
+  puts("it8888ctl commands:\n"
+       " fdc-read (one floppy sector)  fdc-image (a whole floppy into an image file)\n"
+       " fdc-write-test (format + write + read back ONE scratch track)  fdc-write-image (an image file back onto a disk)\n"
+       " version, state, safety (driver only, no bus cycle)\n"
+       " bridge-path (read-only: the bridges above the IT8888)  bridge-open (open the alias block on them, once per boot)\n"
+       " alias (print, auto or set the alias block)  bridge-reset (ASM1083: bus reset, gets config access back)\n"
+       "other:\n"
+       " info alive aspm ddma-precheck ddma-step-test sb-step-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
+       "Gravis / PicoGUS:\n"
+       " pgus-check gus-ddma-tone-test gus-ddma-wav-stream pgus-fwstring pgus-read8 pgus-write8 gus-dma-kick\n gus-dram-dump gus-voice-stop gus-dram-fill-safe gus-known-good-selftest-safe gus-dma-state-safe\n gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe");
 }
 int main(int ac, char **av) {
   if (ac < 2) {
@@ -15920,6 +10067,8 @@ int main(int ac, char **av) {
     rc = cmd_cfgread(h, ac, av);
   else if (IS("cfgwrite"))
     rc = cmd_cfgwrite(h, ac, av);
+  else if (IS("window"))
+    rc = cmd_window(h, ac, av);
   else if (IS("in"))
     rc = cmd_in(h, ac, av);
   else if (IS("out"))
@@ -15952,7 +10101,7 @@ int main(int ac, char **av) {
   else if (IS("gus-ddma-tone-test")) rc = cmd_gus_ddma_tone_test(h, ac, av);
   else if (IS("gus-ddma-wav-stream")) rc = cmd_gus_ddma_wav_stream(h, ac, av);
   else if (IS("ddma-status"))
-    rc = cmd_ddma_status(h, IOCTL_IT8888_DDMA_STATUS); else if (IS("ddma-r8")) rc = cmd_ddma_r8(h, ac, av); else if (IS("ddma-w8")) rc = cmd_ddma_w8(h, ac, av); else if (IS("ddma-probe")) rc = cmd_ddma_probe(h, ac, av);
+    rc = cmd_ddma_status(h, IOCTL_IT8888_DDMA_STATUS); else if (IS("ddma-r8")) rc = cmd_ddma_r8(h, ac, av); else if (IS("ddma-w8")) rc = cmd_ddma_w8(h, ac, av); 
   else if (IS("ddma-clear"))
     rc = cmd_simple(h, IOCTL_IT8888_DDMA_CLEAR);
   else if (IS("irq-status"))
@@ -15967,58 +10116,19 @@ int main(int ac, char **av) {
     rc = cmd_simple(h, IOCTL_IT8888_TRACE_CLEAR);
   else if (IS("panic-reset"))
     rc = cmd_simple(h, IOCTL_IT8888_PANIC_RESET);
-  else if (IS("clear-errors gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe gus-ddma-wav-chunked-low-safe"))
+  else if (IS("clear-errors"))
     { cfg_settle(h); rc = cmd_simple(h, IOCTL_IT8888_CLEAR_ERRORS); }
-else if (IS("pgus-protocol")) rc = cmd_pgus_protocol(h, ac, av);
 else if (IS("pgus-fwstring")) rc = cmd_pgus_fwstring(h, ac, av);
-else if (IS("pgus-magic")) rc = cmd_pgus_magic(h, ac, av);
 else if (IS("pgus-read8")) rc = cmd_pgus_read8(h, ac, av);
 else if (IS("pgus-write8")) rc = cmd_pgus_write8(h, ac, av);
-else if (IS("pgus-write16")) rc = cmd_pgus_write16(h, ac, av);
-else if (IS("pgus-gus-get")) rc = cmd_pgus_gus_get(h, ac, av);
-else if (IS("pgus-gus-set")) rc = cmd_pgus_gus_set(h, ac, av);
-else if (IS("gus-probe")) rc = cmd_gus_probe(h, ac, av);
-else if (IS("gus-reset")) rc = cmd_gus_reset(h, ac, av);else if (IS("gus-reg-read")) rc = cmd_gus_reg_read(h, ac, av);
-else if (IS("gus-reg-write")) rc = cmd_gus_reg_write(h, ac, av);
-else if (IS("gus-reg-probe")) rc = cmd_gus_reg_probe(h, ac, av);
-else if (IS("gus-reg-reset-safe")) rc = cmd_gus_reg_reset_safe(h, ac, av);
-else if (IS("gus-map-test")) rc = cmd_gus_map_test(h, ac, av);else if (IS("gus-reg-read16")) rc = cmd_gus_reg_read16(h, ac, av);
-else if (IS("gus-reg-write16")) rc = cmd_gus_reg_write16(h, ac, av);
-else if (IS("gus-dma-kick")) rc = cmd_gus_dma_kick(h, ac, av);
-else if (IS("gus-dma-sweep")) rc = cmd_gus_dma_sweep(h, ac, av);else if (IS("ddma-probe-all")) rc = cmd_ddma_probe_all(h, ac, av);
-else if (IS("gus-dma-status-loop")) rc = cmd_gus_dma_status_loop(h, ac, av);
-else if (IS("gus-ddma-sweep-watch")) rc = cmd_gus_ddma_sweep_watch(h, ac, av);else if (IS("ddma-probe-ch-safe")) rc = cmd_ddma_probe_ch_safe_defined(h, ac, av);
-else if (IS("gus-ddma-sweep-watch-ch")) rc = cmd_gus_ddma_sweep_watch_ch(h, ac, av);else if (IS("gus-dram-poke")) rc = cmd_gus_dram_poke(h, ac, av);
-else if (IS("gus-dram-peek")) rc = cmd_gus_dram_peek(h, ac, av);
+else if (IS("gus-dma-kick")) rc = cmd_gus_dma_kick(h, ac, av);else if (IS("ddma-probe-ch-safe")) rc = cmd_ddma_probe_ch_safe_defined(h, ac, av);
 else if (IS("gus-dram-dump")) rc = cmd_gus_dram_dump(h, ac, av);
-else if (IS("gus-dram-fill")) rc = cmd_gus_dram_fill(h, ac, av);
-else if (IS("gus-dram-ramp")) rc = cmd_gus_dram_ramp(h, ac, av);
-else if (IS("gus-voice-test")) rc = cmd_gus_voice_test(h, ac, av);else if (IS("gus-dram-square")) rc = cmd_gus_dram_square(h, ac, av);
-else if (IS("gus-voice-dump")) rc = cmd_gus_voice_dump(h, ac, av);
-else if (IS("gus-voice-stop")) rc = cmd_gus_voice_stop(h, ac, av);
-else if (IS("gus-voice-loop-test")) rc = cmd_gus_voice_loop_test(h, ac, av);else if (IS("gus-audible-test")) rc = cmd_gus_audible_test(h, ac, av);else if (IS("gus-wav-info")) rc = cmd_gus_wav_info(h, ac, av);
-else if (IS("gus-wav-load")) rc = cmd_gus_wav_load(h, ac, av);
-else if (IS("gus-wav-play")) rc = cmd_gus_wav_play(h, ac, av);else if (IS("gus-dram-fill-safe")) rc = cmd_gus_dram_fill_safe(h, ac, av);
-else if (IS("gus-dram-square-safe")) rc = cmd_gus_dram_square_safe(h, ac, av);
-else if (IS("gus-wav-load-safe")) rc = cmd_gus_wav_load_safe(h, ac, av);
-else if (IS("gus-wav-play-safe")) rc = cmd_gus_wav_play_safe(h, ac, av);else if (IS("gus-wav-play-once-safe")) rc = cmd_gus_wav_play_once_safe(h, ac, av);
-else if (IS("gus-wav-play-loop-safe")) rc = cmd_gus_wav_play_loop_safe(h, ac, av);else if (IS("gus-wav-analyze-window")) rc = cmd_gus_wav_analyze_window(h, ac, av);
-else if (IS("gus-wav-play-window-safe")) rc = cmd_gus_wav_play_window_safe(h, ac, av);else if (IS("gus-wav-analyze-window-signed")) rc = cmd_gus_wav_analyze_window_signed(h, ac, av);
-else if (IS("gus-wav-play-window-signed-safe")) rc = cmd_gus_wav_play_window_signed_safe(h, ac, av);
-else if (IS("gus-dram-unsigned-to-signed")) rc = cmd_gus_dram_unsigned_to_signed(h, ac, av);else if (IS("gus-gen-wave-test-safe gus-const-test-safe gus-gen-wave-period-test-safe")) rc = cmd_gus_gen_wave_test_safe(h, ac, av);
-else if (IS("gus-gen-wave-addrmode-test-safe")) rc = cmd_gus_gen_wave_addrmode_test_safe(h, ac, av);
-else if (IS("gus-addrmode-sweep-safe")) rc = cmd_gus_addrmode_sweep_safe(h, ac, av);else if (IS("gus-gen-wave-addrmode-test-safe")) rc = cmd_gus_gen_wave_addrmode_test_safe(h, ac, av);
-else if (IS("gus-addrmode-sweep-safe")) rc = cmd_gus_addrmode_sweep_safe(h, ac, av);else if (IS("gus-const-test-safe")) rc = cmd_gus_const_test_safe(h, ac, av);
-else if (IS("gus-gen-wave-period-test-safe")) rc = cmd_gus_gen_wave_period_test_safe(h, ac, av);else if (IS("gus-wav-play-guarded-poll-safe")) rc = cmd_gus_wav_play_guarded_poll_safe(h, ac, av);else if (IS("gus-wav-play-calibrated-safe")) rc = cmd_gus_wav_play_calibrated_safe(h, ac, av);else if (IS("gus-output-sweep-safe")) rc = cmd_gus_output_sweep_safe(h, ac, av);else if (IS("gus-wav-play-loud-safe")) rc = cmd_gus_wav_play_loud_safe(h, ac, av);else if (IS("gus-wav-play-oldloud-loop-safe")) rc = cmd_gus_wav_play_oldloud_loop_safe(h, ac, av);else if (IS("gus-gf1addr-square-test-safe")) rc = cmd_gus_gf1addr_square_test_safe(h, ac, av);else if (IS("gus-wav-play-gf1addr-safe")) rc = cmd_gus_wav_play_gf1addr_safe(h, ac, av);else if (IS("gus-dram-hiaddr-test-safe")) rc = cmd_gus_dram_hiaddr_test_safe(h, ac, av);else if (IS("gus-wav-play64-gf1addr-safe")) rc = cmd_gus_wav_play64_gf1addr_safe(h, ac, av);else if (IS("gus-wav-play64-audition-safe")) rc = cmd_gus_wav_play64_audition_safe(h, ac, av);else if (IS("gus-wav-play64-quality-matrix-safe")) rc = cmd_gus_wav_play64_quality_matrix_safe(h, ac, av);else if (IS("gus-wav-play64-enc-audition-safe")) rc = cmd_gus_wav_play64_enc_audition_safe(h, ac, av);else if (IS("gus-wav-play64-clean-safe")) rc = cmd_gus_wav_play64_clean_safe(h, ac, av);else if (IS("gus-dram-hiaddr-mode-sweep-safe")) rc = cmd_gus_dram_hiaddr_mode_sweep_safe(h, ac, av);else if (IS("gus-wav-play-full-gf1-clean-safe")) rc = cmd_gus_wav_play_full_gf1_clean_safe(h, ac, av);else if (IS("gus-wav-upload-full-verify-safe")) rc = cmd_gus_wav_upload_full_verify_safe(h, ac, av);else if (IS("gus-play-safe")) rc = cmd_gus_play_safe_official(h, ac, av);else if (IS("gus-known-good-selftest-safe")) rc = cmd_gus_known_good_selftest_safe(h, ac, av);else if (IS("gus-dma-kick-debug-safe")) rc = cmd_gus_dma_kick_debug_safe(h, ac, av);else if (IS("gus-dma-state-safe")) rc = cmd_gus_dma_state_safe(h, ac, av);
-else if (IS("gus-dma-ctrl-probe-safe")) rc = cmd_gus_dma_ctrl_probe_safe(h, ac, av);else if (IS("ddma-reg-dump-safe")) rc = cmd_ddma_reg_dump_safe_defined(h, ac, av);
-else if (IS("ddma-reg-poke-safe")) rc = cmd_ddma_reg_poke_safe(h, ac, av);  else if (IS("gus-ddma-land-low-safe"))
+else if (IS("gus-voice-stop")) rc = cmd_gus_voice_stop(h, ac, av);else if (IS("gus-dram-fill-safe")) rc = cmd_gus_dram_fill_safe(h, ac, av);else if (IS("gus-known-good-selftest-safe")) rc = cmd_gus_known_good_selftest_safe(h, ac, av);else if (IS("gus-dma-state-safe")) rc = cmd_gus_dma_state_safe(h, ac, av);  else if (IS("gus-ddma-land-low-safe"))
     rc = cmd_gus_ddma_land_low_safe(h, ac, av);
   else if (IS("gus-ddma-wav-load-low-safe"))
     rc = cmd_gus_ddma_wav_load_low_safe(h, ac, av);
   else if (IS("gus-play-loaded-region-safe"))
     rc = cmd_gus_play_loaded_region_safe(h, ac, av);
-  else if (IS("gus-ddma-wav-chunked-low-safe"))
-    rc = cmd_gus_ddma_wav_chunked_low_safe(h, ac, av);
   else if (IS("dma-ramp"))
     rc = cmd_dma_ramp(h, ac, av);else {
     usage();

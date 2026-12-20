@@ -26,7 +26,12 @@ jobs:
           git init -q /tmp/dbx
           git -C /tmp/dbx fetch -q --depth 1 https://github.com/joncampbell123/dosbox-x.git "$pin"
           git -C /tmp/dbx checkout -q FETCH_HEAD
-      - run: git -C /tmp/dbx apply --check --ignore-whitespace "$GITHUB_WORKSPACE/software/emulators/dosbox-x/patches/dosbox-x-hooks.patch"
+      - name: the hook, fdc and core patches apply in build.ps1's order
+        run: |
+          p="$GITHUB_WORKSPACE/software/emulators/dosbox-x/patches"
+          for f in dosbox-x-hooks.patch dosbox-x-fdc.patch dosbox-x-core.patch; do
+            git -C /tmp/dbx apply --ignore-whitespace "$p/$f" || { echo "$f does not apply"; exit 1; }
+          done
 
   powershell:
     name: PowerShell parse and disk image

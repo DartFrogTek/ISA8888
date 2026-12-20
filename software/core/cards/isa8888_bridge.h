@@ -331,6 +331,11 @@ typedef struct isa8888_backend {
   uint32_t (*dma_isa_offset)(void *ctx, uint32_t count);
   int (*ddma_arm_read)(void *ctx, unsigned ch, uint32_t off, uint32_t count,
                        uint64_t deadline_us);
+  /* Optional, for floppy writes and formats: the same as ddma_arm_read with
+     the data going RAM->ISA (the 8237 command 00h, as for reads, not the
+     compressed timing of the sound path).  NULL when the backend cannot. */
+  int (*ddma_arm_write)(void *ctx, unsigned ch, uint32_t off, uint32_t count,
+                        uint64_t deadline_us);
 } isa8888_backend;
 
 /* The emulator. */

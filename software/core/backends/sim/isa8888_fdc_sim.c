@@ -44,7 +44,7 @@ typedef struct fs_ctx {
   unsigned nres, rpos;
   /* host DMA buffer and channel 2 */
   uint8_t hbuf[FS_BUF];
-  int armed;
+  int armed, arm_to_isa;
   uint32_t arm_off, arm_count;
   int since_arm_ok;          /* only MSR reads since the arm so far */
   int last_was_result;
@@ -222,6 +222,9 @@ static unsigned cmd_len(uint8_t c)
   case 0x0F: return 3;   /* SEEK */
   case 0x0A: return 2;   /* READ ID */
   case 0x06: return 9;   /* READ DATA */
+  case 0x05: return 9;   /* WRITE DATA */
+  case 0x0D: return 6;   /* FORMAT TRACK */
+  case 0x04: return 2;   /* SENSE DRIVE STATUS */
   default:   return 1;   /* invalid: one byte, result 80h */
   }
 }
@@ -240,10 +243,11 @@ static void do_read_data(fs_ctx *s)
   uint32_t lba = 0, moved = 0;
   uint8_t st0 = (uint8_t)(head << 2), st1 = 0, st2 = 0;
   ++s->st.read_datas;
-  if (!s->armed || !(s->dor & 0x08)) {
+  if (!s->armed || s->arm_to_isa || !(s->dor & 0x08)) {
     /* no DMA (or the gate is off): the FDC waits for DACK forever; the
        core's result wait times out and it resets */
-    rule_break(s, s->armed ? "READ DATA with the DOR gate off" : "READ DATA with no channel armed");
+    rule_break(s, !s->armed ? "READ DATA with no channel armed" : s->arm_to_isa ? "READ DATA with the channel armed RAM->ISA"
+                                                                               : "READ DATA with the DOR gate off");
     s->nres = 0;
     return;
   }
@@ -293,6 +297,87 @@ static void do_read_data(fs_ctx *s)
   /* busy (MSR CB, no RQM) for the half turn to the first sector and then
      about 20 ms a sector: the core polls MSR meanwhile */
   s->busy_until = fs_now(s) + 100000u + 20000u * (moved / 512u);
+  result(s, r, 7);
+}
+
+/* WRITE DATA: sectors from the host buffer onto the disk, as READ DATA. */
+static void do_write_data(fs_ctx *s)
+{
+  unsigned head = (s->cmd[1] >> 2) & 1u, cyl = s->cmd[2], sec = s->cmd[4], eot = s->cmd[6];
+  uint8_t r[7];
+  uint32_t lba = 0, moved = 0;
+  uint8_t st0 = (uint8_t)(head << 2), st1 = 0, st2 = 0;
+  ++s->st.write_datas;
+  if (!s->armed || !s->arm_to_isa || !(s->dor & 0x08)) {
+    rule_break(s, !s->armed ? "WRITE DATA with no channel armed" : !s->arm_to_isa ? "WRITE DATA with the channel armed ISA->RAM"
+                                                                                  : "WRITE DATA with the DOR gate off");
+    s->nres = 0;
+    return;
+  }
+  if (s->o.write_protect) {
+    st0 |= 0x40; st1 |= 0x02; /* not writable */
+  } else {
+    for (;;) {
+      int h = header_at(s, cyl, head, sec, &lba);
+      if (h < 0) { st0 |= 0x40; st1 |= 0x01; ++s->st.not_found; break; }
+      if (h == 0) { st0 |= 0x40; st1 |= 0x04; ++s->st.not_found; break; }
+      if (moved + 512u > s->arm_count) { st0 |= 0x40; st1 |= 0x10; break; }
+      memcpy(s->img + lba * 512u, s->hbuf + s->arm_off + moved, 512);
+      moved += 512u;
+      ++s->st.sectors_written;
+      if (moved == s->arm_count) { if (sec == eot) { ++cyl; sec = 1; } else { ++sec; } break; }
+      if (sec == eot) { st0 |= 0x40; st1 |= 0x80; ++cyl; sec = 1; break; }
+      ++sec;
+    }
+  }
+  r[0] = st0; r[1] = st1; r[2] = st2;
+  r[3] = (uint8_t)cyl; r[4] = (uint8_t)head; r[5] = (uint8_t)sec; r[6] = 2;
+  s->busy_until = fs_now(s) + 100000u + 20000u * (moved / 512u);
+  result(s, r, 7);
+}
+
+/* FORMAT TRACK: the ID table (spt * 4 bytes) from the host buffer; the
+   track's sectors become the fill byte.  Missing-sector faults on the track
+   are healed (a fresh format writes new headers). */
+static void do_format(fs_ctx *s)
+{
+  unsigned head = (s->cmd[1] >> 2) & 1u, n = s->cmd[3], i;
+  uint8_t r[7], fill = s->cmd[5];
+  uint8_t st0 = (uint8_t)(head << 2), st1 = 0;
+  unsigned idcyl = s->g && s->g->double_step ? s->pcn / 2u : s->pcn;
+  ++s->st.formats;
+  memset(r, 0, sizeof(r));
+  if (!s->armed || !s->arm_to_isa || !(s->dor & 0x08)) {
+    rule_break(s, !s->armed ? "FORMAT with no channel armed" : !s->arm_to_isa ? "FORMAT with the channel armed ISA->RAM"
+                                                                              : "FORMAT with the DOR gate off");
+    s->nres = 0;
+    return;
+  }
+  if (s->o.write_protect) {
+    st0 |= 0x40; st1 |= 0x02;
+  } else if (!s->img || s->ccr != s->g->rate_select || (s->g->double_step && (s->pcn & 1u)) ||
+             idcyl >= s->g->cylinders || n != s->g->sectors_per_track || s->arm_count < n * 4u) {
+    /* a format the sim's disk cannot hold: refuse rather than model it */
+    rule_break(s, "FORMAT that does not match the disk's geometry, rate or stepping");
+    st0 |= 0x40; st1 |= 0x10;
+  } else {
+    const uint8_t *ids = s->hbuf + s->arm_off;
+    for (i = 0; i < n; ++i)
+      if (ids[i * 4u] != idcyl || ids[i * 4u + 1u] != head || ids[i * 4u + 2u] != i + 1u || ids[i * 4u + 3u] != 2u) {
+        rule_break(s, "FORMAT ID table is not sectors 1..spt of this cylinder and head");
+        break;
+      }
+    for (i = 1; i <= n; ++i) {
+      uint32_t lba = isa8888_fdc_chs_to_lba(s->g, idcyl, head, i);
+      unsigned k;
+      memset(s->img + lba * 512u, fill, 512);
+      for (k = 0; k < s->nfaults; ++k)
+        if (s->faults[k].lba == lba && s->faults[k].kind == ISA8888_FDC_SIM_MISSING)
+          s->faults[k].lba = 0xFFFFFFFFu;
+    }
+  }
+  r[0] = st0; r[1] = st1; r[3] = (uint8_t)idcyl; r[4] = (uint8_t)head; r[5] = (uint8_t)n; r[6] = 2;
+  s->busy_until = fs_now(s) + 200000u;
   result(s, r, 7);
 }
 
@@ -356,6 +441,18 @@ static void execute(fs_ctx *s)
   }
   case 0x06:
     do_read_data(s);
+    break;
+  case 0x05:
+    do_write_data(s);
+    break;
+  case 0x0D:
+    do_format(s);
+    break;
+  case 0x04:
+    ++s->st.sense_drives;
+    /* ST3: write protect, ready, track 0, two-sided, head, drive */
+    r[0] = (uint8_t)((s->o.write_protect ? 0x40u : 0u) | 0x20u | (s->pcn == 0 ? 0x10u : 0u) | 0x08u | (s->cmd[1] & 7u));
+    result(s, r, 1);
     break;
   default:
     r[0] = 0x80;
@@ -485,10 +582,19 @@ static uint32_t fs_isa_offset(void *c, uint32_t count)
   return count <= FS_BUF ? 0u : 0xFFFFFFFFu;
 }
 
+static int fs_arm(fs_ctx *s, int to_isa, unsigned ch, uint32_t off, uint32_t count);
 static int fs_arm_read(void *c, unsigned ch, uint32_t off, uint32_t count, uint64_t deadline)
 {
-  fs_ctx *s = (fs_ctx *)c;
   (void)deadline;
+  return fs_arm((fs_ctx *)c, 0, ch, off, count);
+}
+static int fs_arm_write(void *c, unsigned ch, uint32_t off, uint32_t count, uint64_t deadline)
+{
+  (void)deadline;
+  return fs_arm((fs_ctx *)c, 1, ch, off, count);
+}
+static int fs_arm(fs_ctx *s, int to_isa, unsigned ch, uint32_t off, uint32_t count)
+{
   if (s->st.stopped) {
     ++s->st.accesses_after_stop;
     return -1;
@@ -501,6 +607,7 @@ static int fs_arm_read(void *c, unsigned ch, uint32_t off, uint32_t count, uint6
     rule_break(s, "arm with a card write as the last access");
   ++s->st.arms;
   s->armed = 1;
+  s->arm_to_isa = to_isa;
   s->arm_off = off;
   s->arm_count = count;
   s->since_arm_ok = 1;
@@ -568,6 +675,7 @@ int isa8888_fdc_sim_open(isa8888_backend *be, const isa8888_fdc_sim_opts *o, cha
   be->dma_read = fs_dma_read;
   be->dma_isa_offset = fs_isa_offset;
   be->ddma_arm_read = fs_arm_read;
+  be->ddma_arm_write = fs_arm_write;
   be->ddma_finish = fs_finish;
   be->now_us = fs_now;
   be->sleep_ms = fs_sleep;
@@ -590,6 +698,16 @@ void isa8888_fdc_sim_get_stats(const isa8888_backend *be, isa8888_fdc_sim_stats 
   const fs_ctx *s = be ? (const fs_ctx *)be->ctx : NULL;
   if (s && st)
     *st = s->st;
+}
+
+const uint8_t *isa8888_fdc_sim_disk(const isa8888_backend *be, uint32_t *len)
+{
+  const fs_ctx *s = be ? (const fs_ctx *)be->ctx : NULL;
+  if (!s || !s->img)
+    return NULL;
+  if (len)
+    *len = isa8888_fdc_total_sectors(s->g) * 512u;
+  return s->img;
 }
 
 int isa8888_fdc_sim_change_disk(isa8888_backend *be, const char *image, const uint8_t *data, uint32_t len,

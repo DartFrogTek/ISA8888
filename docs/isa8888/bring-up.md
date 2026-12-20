@@ -5,15 +5,15 @@ Run once per boot, before any card test, from `software\drivers\windows\win10-km
 ```bat
 .\dist\Debug_x64\it8888ctl.exe init
 .\dist\Debug_x64\it8888ctl.exe bridge-open
-.\dist\Debug_x64\it8888ctl.exe cfgwrite 0x5C 4 0xe3008340
-.\dist\Debug_x64\it8888ctl.exe cfgwrite 0x60 4 0xe2008240
+.\dist\Debug_x64\it8888ctl.exe window 0x5C 0x8340 8
+.\dist\Debug_x64\it8888ctl.exe window 0x60 0x8240 4
 ```
 
 - `init` applies the IT8888 default configuration and DDMA windows (expected values in [bring-up sequence](../dev/bringup_sequence.md)).
 - `bridge-open` finds the bridges between bus 0 and the IT8888 and opens the 8000h-8FFFh I/O window on each one that needs it (the root port, and a positive-decode PCIe-to-PCI bridge such as the ASM1083; a subtractive IT8893 needs none). It writes nothing to a bridge that is already open. `it8888ctl bridge-path` shows the path read-only. On the reference machine this is the same as the older `bridge-iowin 0 28 3 0x8000 0x8fff`. For adapters with an ASMedia ASM1083 see [PCIe-to-PCI adapters](asm1083.md).
-- The two `cfgwrite`s map ISA I/O ranges for the card (here a PicoGUS at 240h/340h).
+- The two `window` commands map ISA I/O ranges for the card (here a PicoGUS at 240h/340h).
 
-`tests\restore_8888_8893_min.ps1` puts the reference machine's bridges back to their power-on state (its addresses are fixed: elsewhere, power off instead).
+To put the bridges back to their power-on state, power off.
 
 ## Rules that keep the bus alive
 

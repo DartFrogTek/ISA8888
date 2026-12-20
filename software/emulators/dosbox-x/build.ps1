@@ -55,6 +55,14 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "could not check out $pin" }
         git add .gitmodules $sub
         Say "submodule added at $pin; commit .gitmodules and $sub"
+    } elseif (-not (git ls-files --stage -- $sub) -and (Test-Path (Join-Path $dbx "src\dosbox.cpp"))) {
+        # The tree is there but git's index has no entry for it (after a
+        # reset or a fresh index): submodule update would fail with "pathspec
+        # did not match".  Use the tree as it is.
+        $head = git -C $dbx rev-parse HEAD 2>$null
+        Say "upstream is not in git's index; using the tree as it is (HEAD $head)"
+        if ($head -ne $pin) { Say "WARNING: upstream HEAD is not the pin $pin" }
+        Say "to record it: git update-index --add --cacheinfo 160000,$pin,$sub"
     } else {
         git submodule update --init $sub
         if ($LASTEXITCODE -ne 0) { throw "git submodule update failed" }
@@ -86,6 +94,17 @@ if (Select-String -Path $vcx -Pattern "isa8888_fdc.cpp" -SimpleMatch -Quiet) {
     } finally { Pop-Location }
     Say "fdc build entries applied"
 }
+# core config values (2026-12-20): core hw/it8888_cfg.c as its own compile unit
+if (Select-String -Path $vcx -Pattern "it8888_cfg.c" -SimpleMatch -Quiet) {
+    Say "core build entries already applied"
+} else {
+    Push-Location $dbx
+    try {
+        git apply --ignore-whitespace (Join-Path $here "patches\dosbox-x-core.patch")
+        if ($LASTEXITCODE -ne 0) { throw "patches\dosbox-x-core.patch did not apply" }
+    } finally { Pop-Location }
+    Say "core build entries applied"
+}
 
 # 3. bridge files
 $files = @(
@@ -93,6 +112,7 @@ $files = @(
     @{ Src = Join-Path $here "glue\isa8888_fdc.cpp";                          Dst = "isa8888_fdc.cpp" },
     @{ Src = Join-Path $core "cards\isa8888_bridge.c";                       Dst = "isa8888_bridge.c" },
     @{ Src = Join-Path $core "cards\isa8888_bridge.h";                       Dst = "isa8888_bridge.h" },
+    @{ Src = Join-Path $core "cards\isa8888_gf1.h";                          Dst = "isa8888_gf1.h" },
     @{ Src = Join-Path $core "backends\win32\isa8888_backend_win32.c";        Dst = "isa8888_backend_win32.c" },
     @{ Src = Join-Path $core "backends\win32\isa8888_backend_win32.h";        Dst = "isa8888_backend_win32.h" },
     @{ Src = Join-Path $core "backends\sim\isa8888_backend_sim.c";            Dst = "isa8888_backend_sim.c" },
@@ -106,7 +126,10 @@ $files = @(
     @{ Src = Join-Path $core "include\isa8888\fdc.h";                        Dst = "isa8888core\include\isa8888\fdc.h" },
     @{ Src = Join-Path $core "include\isa8888\types.h";                      Dst = "isa8888core\include\isa8888\types.h" },
     @{ Src = Join-Path $core "backends\sim\isa8888_fdc_sim.c";              Dst = "isa8888core\backends\sim\isa8888_fdc_sim.c" },
-    @{ Src = Join-Path $core "backends\sim\isa8888_fdc_sim.h";              Dst = "isa8888core\backends\sim\isa8888_fdc_sim.h" }
+    @{ Src = Join-Path $core "backends\sim\isa8888_fdc_sim.h";              Dst = "isa8888core\backends\sim\isa8888_fdc_sim.h" },
+    # IT8888 config values (window words and the match the glue checks them with)
+    @{ Src = Join-Path $core "hw\it8888_cfg.c";                              Dst = "isa8888core\hw\it8888_cfg.c" },
+    @{ Src = Join-Path $core "include\isa8888\it8888_cfg.h";                Dst = "isa8888core\include\isa8888\it8888_cfg.h" }
 )
 foreach ($f in $files) {
     $dst = Join-Path $hw $f.Dst

@@ -19,29 +19,32 @@
 /* The service and its platform contract, compiled into this file.  It needs
    core ddma.c and it8888_cfg.c, which dos_ddma.c and dos_pci.c compile in. */
 #include "../../../core/hw/service_hw.c"
+/* The PCI path (the bridge above, window decode, what each bridge needs,
+   ASM1083 slow decode): core hw/pci_path.c, shared with it8888vdma and
+   it8888ctl bridge-open. */
+#include "../../../core/hw/pci_path.c"
+/* GF1 register access, DRAM peek/poke and the DDMA upload sequence: core
+   cards/isa8888_gf1.c, shared with it8888ctl. */
+#include "../../../core/cards/isa8888_gf1.c"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- the windows Windows uses for the GUS (start_isa8888.ps1, dev_gus_doom.ps1) ---- */
+/* ---- the windows Windows uses for the GUS (dev_gus_doom.ps1) ---- */
 /* All in the alias block (it8_alias, 8000h by default): */
 #define GUS_BASE        ((u16)(it8_alias + 0x240u))   /* 240h at 8240h */
 #define GUS_IOWIN_BASE  ((u32)it8_alias)              /* both bridges forward 8000h-8FFFh */
 #define GUS_IOWIN_LIMIT ((u32)it8_alias + 0xFFFul)
-#define GUS_CFG5C       (0xE3000000ul | (u32)(u16)(it8_alias + 0x340u)) /* GF1 340h-347h at 8340h */
-#define GUS_CFG60       (0xE4000000ul | (u32)(u16)(it8_alias + 0x240u)) /* 240h-24Fh at 8240h */
+/* fast decode; behind an ASM1083 written as slow (path_cfg: isa8888_path_slow_decode) */
+#define GUS_CFG5C       isa8888_cfg_pos_decode((u16)(it8_alias + 0x340u), 3, ISA8888_POS_IO_SPEED_FAST, 0) /* GF1 340h-347h at 8340h */
+#define GUS_CFG60       isa8888_cfg_pos_decode((u16)(it8_alias + 0x240u), 4, ISA8888_POS_IO_SPEED_FAST, 0) /* 240h-24Fh at 8240h */
 /* cfg40 after the default init: channels 0/1 at alias + 380h/390h (83918381) */
 #define IT8_CFG40_INIT  (((u32)(u16)(it8_alias | 0x391u) << 16) | (u32)(u16)(it8_alias | 0x381u))
 #define GUS_DMA_CH      1u
 #define DDMA_RATE       120000ul  /* bytes/s: the first TC poll at this rate (bridge default) */
 #define TC_TIMEOUT_MS   3000ul
 #define DMA_BUF_SIZE    32768ul
-
-#define GUS_REGSEL  0x103u
-#define GUS_DATALO  0x104u
-#define GUS_DATAHI  0x105u
-#define GUS_DRAMIO  0x107u
 
 #define BIOS_TICKS ((volatile u32 IT8_FAR *)MK_FP(0x40, 0x6C))
 
@@ -50,39 +53,29 @@ typedef struct dos_path {
   IT8_PCI_DEV it8893;   /* the PCI bridge whose secondary bus holds the IT8888 */
   IT8_PCI_DEV root;     /* the bridge (root port) above that */
   int have_it8893, have_root;
+  int asm108x;          /* the bridge above the IT8888 is an ASMedia ASM1083/1085 */
 } dos_path;
 
 /* ---- PCI path ---- */
 
+/* isa8888_cfg_read32_fn on CF8/CFC */
+static int path_rd(void *unused, uint8_t b, uint8_t d, uint8_t f, uint8_t off, uint32_t *v) {
+  (void)unused;
+  *v = it8_pci_read(b, d, f, off, 4);
+  return 1;
+}
+
 static int find_parent(u8 bus, IT8_PCI_DEV *out) {
-  unsigned int b, d, f;
-  for (b = 0; b < 256u; ++b) {
-    for (d = 0; d < 32u; ++d) {
-      for (f = 0; f < 8u; ++f) {
-        u16 v = (u16)it8_pci_read((u8)b, (u8)d, (u8)f, 0x00, 2);
-        u8 hdr;
-        if (v == 0xFFFFu || v == 0x0000u) {
-          if (f == 0)
-            break;
-          continue;
-        }
-        hdr = (u8)it8_pci_read((u8)b, (u8)d, (u8)f, 0x0E, 1);
-        if ((hdr & 0x7Fu) == 1u &&
-            (u8)it8_pci_read((u8)b, (u8)d, (u8)f, 0x19, 1) == bus) {
-          out->bus = (u8)b;
-          out->dev = (u8)d;
-          out->fn = (u8)f;
-          out->vendor = v;
-          out->device = (u16)it8_pci_read((u8)b, (u8)d, (u8)f, 0x02, 2);
-          out->revision = (u8)it8_pci_read((u8)b, (u8)d, (u8)f, 0x08, 1);
-          return 1;
-        }
-        if (f == 0 && (hdr & 0x80u) == 0)
-          break;
-      }
-    }
-  }
-  return 0;
+  isa8888_pci_node n;
+  if (!isa8888_path_find_parent(path_rd, NULL, bus, 255u, &n))
+    return 0;
+  out->bus = n.bus;
+  out->dev = n.dev;
+  out->fn = n.fn;
+  out->vendor = n.vendor;
+  out->device = n.device;
+  out->revision = n.revision;
+  return 1;
 }
 
 static int find_path(dos_path *p) {
@@ -95,6 +88,7 @@ static int find_path(dos_path *p) {
     p->have_it8893 = find_parent(p->it8888.bus, &p->it8893);
   if (p->have_it8893 && p->it8893.bus != 0)
     p->have_root = find_parent(p->it8893.bus, &p->root);
+  p->asm108x = p->have_it8893 && isa8888_path_is_asm108x(p->it8893.vendor, p->it8893.device);
   return 1;
 }
 
@@ -102,29 +96,33 @@ static u32 rd(const IT8_PCI_DEV *d, u8 off, u8 w) {
   return it8_pci_read(d->bus, d->dev, d->fn, off, w);
 }
 
-static void bridge_window(const IT8_PCI_DEV *d, u32 *base, u32 *limit) {
-  u8 b = (u8)rd(d, 0x1C, 1), l = (u8)rd(d, 0x1D, 1);
-  u32 bu = 0, lu = 0;
-  if ((b & 0x0Fu) == 1u) { /* 32-bit I/O addressing */
-    bu = rd(d, 0x30, 2);
-    lu = rd(d, 0x32, 2);
-  }
-  *base = (bu << 16) | ((u32)(b & 0xF0u) << 8);
-  *limit = (lu << 16) | ((u32)(l & 0xF0u) << 8) | 0xFFFul;
+/* an IT8888 window value as this path needs it: slow decode behind an ASM1083
+   (a fast window there freezes the PC at the next config cycle after card I/O) */
+static u32 path_cfg(const dos_path *p, u8 off, u32 v) {
+  return p->asm108x ? (u32)isa8888_path_slow_decode(off, 4, v, NULL) : v;
 }
 
-/* 1 = forwards 8000h-8FFFh with I/O and bus master on */
+/* what the bridge needs so the alias block reaches the IT8888 (as it8888ctl bridge-open) */
+static void bridge_plan(const IT8_PCI_DEV *d, isa8888_bridge_plan *pl) {
+  isa8888_pci_node n;
+  memset(&n, 0, sizeof(n));
+  n.bus = d->bus; n.dev = d->dev; n.fn = d->fn;
+  n.vendor = d->vendor; n.device = d->device;
+  n.progif = (u8)rd(d, 0x09, 1);
+  isa8888_path_bridge_plan(&n, rd(d, 0x04, 4), rd(d, 0x1C, 4), rd(d, 0x30, 4), rd(d, 0x3C, 4), (u8)rd(d, 0x40, 1),
+                           GUS_IOWIN_BASE, GUS_IOWIN_LIMIT, pl);
+}
+
+/* 1 = forwards the alias block with I/O and bus master on, ISA Enable off */
 static int bridge_ok(const IT8_PCI_DEV *d, int print, const char *name) {
-  u32 base, limit;
-  u16 cmd = (u16)rd(d, 0x04, 2);
-  int ok;
-  bridge_window(d, &base, &limit);
-  ok = base <= GUS_IOWIN_BASE && limit >= GUS_IOWIN_LIMIT && (cmd & 0x0005u) == 0x0005u;
+  isa8888_bridge_plan pl;
+  bridge_plan(d, &pl);
   if (print)
-    printf("%-6s %02X:%02X.%u %04X:%04X cmd=%04X I/O window %05lX-%05lX%s\n", name,
-           d->bus, d->dev, d->fn, d->vendor, d->device, cmd, base, limit,
-           ok ? "" : "   <- needs the alias block (it8dos -a), I/O and bus master on");
-  return ok;
+    printf("%-6s %02X:%02X.%u %04X:%04X cmd=%04X I/O window %05lX-%05lX%s%s\n", name,
+           d->bus, d->dev, d->fn, d->vendor, d->device, pl.old_command, (u32)pl.win_base, (u32)pl.win_limit,
+           pl.subtractive ? " (subtractive)" : "",
+           pl.flags ? "   <- needs the alias block window, I/O and bus master on, ISA Enable off (it8dos gussetup)" : "");
+  return pl.flags == 0;
 }
 
 /* 1 = set up as gussetup leaves it */
@@ -148,9 +146,10 @@ static int path_ok(const dos_path *p, int print) {
       printf("  IT8888 default init not done (cfg40 should be %08lX, cmd bits 7)\n", IT8_CFG40_INIT);
     ok = 0;
   }
-  if (c5c != GUS_CFG5C || c60 != GUS_CFG60) {
+  if (c5c != path_cfg(p, 0x5C, GUS_CFG5C) || c60 != path_cfg(p, 0x60, GUS_CFG60)) {
     if (print)
-      printf("  GUS decode windows not set (want cfg5C=%08lX cfg60=%08lX)\n", GUS_CFG5C, GUS_CFG60);
+      printf("  GUS decode windows not set (want cfg5C=%08lX cfg60=%08lX)\n", path_cfg(p, 0x5C, GUS_CFG5C),
+             path_cfg(p, 0x60, GUS_CFG60));
     ok = 0;
   }
   return ok;
@@ -165,16 +164,25 @@ int it8_cmd_path(void) {
   return 0;
 }
 
-static void enable_bus_master(const IT8_PCI_DEV *d) {
-  u16 cmd = (u16)rd(d, 0x04, 2);
-  if (cmd != 0xFFFFu && (cmd & 0x0004u) == 0)
-    it8_pci_write(d->bus, d->dev, d->fn, 0x04, 2, (u32)(cmd | 0x0004u));
+/* the writes bridge_plan asks for: window, command (I/O + bus master), bridge control */
+static int bridge_apply(const IT8_PCI_DEV *d) {
+  isa8888_bridge_plan pl;
+  bridge_plan(d, &pl);
+  if ((pl.flags & ISA8888_PLAN_OPEN_WINDOW) &&
+      it8_bridge_set_iowin(d->bus, d->dev, d->fn, GUS_IOWIN_BASE, GUS_IOWIN_LIMIT) != IT8_OK)
+    return 0;
+  if (pl.flags & ISA8888_PLAN_OPEN_WINDOW)
+    bridge_plan(d, &pl);   /* the window write turned I/O on: read the command again */
+  if (pl.flags & ISA8888_PLAN_COMMAND)
+    it8_pci_write(d->bus, d->dev, d->fn, 0x04, 2, (u32)pl.command);
+  if (pl.flags & ISA8888_PLAN_BRIDGE_CONTROL)
+    it8_pci_write(d->bus, d->dev, d->fn, 0x3E, 2, (u32)pl.bridge_control);
+  return 1;
 }
 
 int it8_cmd_gussetup(void) {
   dos_path p;
   IT8_CONTEXT ctx;
-  u32 base, limit;
   if (!find_path(&p))
     return 2;
   if (!p.have_it8893 || !p.have_root) {
@@ -182,11 +190,9 @@ int it8_cmd_gussetup(void) {
     return 2;
   }
   /* Once per boot: a second init with a bridge window froze the PC on
-     Windows (2026-12-11).  The bridge window already in place means this
-     boot was set up. */
-  bridge_window(&p.it8893, &base, &limit);
-  if (rd(&p.it8888, 0x40, 4) == IT8_CFG40_INIT && base <= GUS_IOWIN_BASE &&
-      limit >= GUS_IOWIN_LIMIT) {
+     Windows (2026-12-11).  The IT8888 at its init values and both bridges
+     already passing the alias block mean this boot was set up. */
+  if (rd(&p.it8888, 0x40, 4) == IT8_CFG40_INIT && bridge_ok(&p.root, 0, "root") && bridge_ok(&p.it8893, 0, "bridge")) {
     path_ok(&p, 1);
     puts("This boot is set up already: nothing written.  (Never set up twice in one boot.)");
     return 0;
@@ -197,15 +203,14 @@ int it8_cmd_gussetup(void) {
     puts("IT8888 does not answer (command register reads FFFF): nothing more written");
     return 2;
   }
-  if (it8_bridge_set_iowin(p.root.bus, p.root.dev, p.root.fn, GUS_IOWIN_BASE, GUS_IOWIN_LIMIT) != IT8_OK ||
-      it8_bridge_set_iowin(p.it8893.bus, p.it8893.dev, p.it8893.fn, GUS_IOWIN_BASE, GUS_IOWIN_LIMIT) != IT8_OK) {
+  if (!bridge_apply(&p.root) || !bridge_apply(&p.it8893)) {
     puts("bridge window failed");
     return 2;
   }
-  enable_bus_master(&p.root);
-  enable_bus_master(&p.it8893);
-  it8_pci_write(p.it8888.bus, p.it8888.dev, p.it8888.fn, 0x5C, 4, GUS_CFG5C);
-  it8_pci_write(p.it8888.bus, p.it8888.dev, p.it8888.fn, 0x60, 4, GUS_CFG60);
+  if (p.asm108x)
+    puts("ASM1083/1085 above the IT8888: GUS decode windows written as slow decode");
+  it8_pci_write(p.it8888.bus, p.it8888.dev, p.it8888.fn, 0x5C, 4, path_cfg(&p, 0x5C, GUS_CFG5C));
+  it8_pci_write(p.it8888.bus, p.it8888.dev, p.it8888.fn, 0x60, 4, path_cfg(&p, 0x60, GUS_CFG60));
   if (!path_ok(&p, 1)) {
     puts("set up written, but the path does not read back as expected");
     return 2;
@@ -355,16 +360,18 @@ int it8_cmd_clock(void) {
 static isa8888_svc S;
 static isa8888_backend B;
 
-static int gw(uint16_t off, uint8_t v) { return B.port_write(B.ctx, (uint16_t)(GUS_BASE + off), v); }
-static int gr(uint16_t off, uint8_t *v) { return B.port_read(B.ctx, (uint16_t)(GUS_BASE + off), v); }
+/* GF1 access and the upload sequence: core cards/isa8888_gf1.c */
+static int dram_w(u32 a, u8 v) { return isa8888_gf1_poke(&B, GUS_BASE, a, v); }
+static int dram_r(u32 a, u8 *v) { return isa8888_gf1_peek(&B, GUS_BASE, a, v); }
 
-/* reg 43h = addr[15:0], reg 44h high byte = addr[23:16] (gus_dram_set_addr) */
-static int dram_addr(u32 a) {
-  return gw(GUS_REGSEL, 0x43) || gw(GUS_DATALO, (u8)a) || gw(GUS_DATAHI, (u8)(a >> 8)) ||
-         gw(GUS_REGSEL, 0x44) || gw(GUS_DATALO, 0) || gw(GUS_DATAHI, (u8)(a >> 16));
+/* between 41h reads: run the watchdog; 1/2 = it finished the channel */
+static int up_poll(void *unused) {
+  (void)unused;
+  isa8888_svc_poll(&S);
+  if (S.armed)
+    return 0;
+  return S.fin_cmdstat == ISA8888_CFG_NO_ANSWER ? 2 : 1;
 }
-static int dram_w(u32 a, u8 v) { return dram_addr(a) || gw(GUS_DRAMIO, v); }
-static int dram_r(u32 a, u8 *v) { return dram_addr(a) || gr(GUS_DRAMIO, v); }
 
 static u8 pattern(u32 i) { return (u8)((i * 7u + (i >> 8) * 13u + 0x35u) & 0xFFu); }
 
@@ -375,9 +382,9 @@ int it8_cmd_gusup(int argc, char **argv) {
   isa8888_svc_opts o;
   u32 bytes = (argc > 2) ? strtoul(argv[2], NULL, 0) : 8192ul;
   u32 dram = (argc > 3) ? strtoul(argv[3], NULL, 0) : 0x100ul;
-  u32 i, bad = 0, expect_ms, first_ms, polls = 0;
-  uint64_t t_kick = 0, t_tc = 0, t_fin = 0, now;
-  int rc, tc = 0, slow = 0, gone = 0;
+  u32 i, bad = 0;
+  isa8888_gf1_upload up;
+  int rc;
   u8 v, v2;
   uint32_t retries = 0, cfg54 = 0, cmdstat = 0;
   static u8 chunk[512];
@@ -439,65 +446,32 @@ int it8_cmd_gusup(int argc, char **argv) {
     }
 
   /* arm + start, kick (42h = dram >> 4, 41h = 01h), stay off the bus for
-     the expected time, poll 41h bit 6, finish at once (gus_run_transfer) */
-  expect_ms = (bytes * 1000ul) / DDMA_RATE;
-  first_ms = expect_ms ? expect_ms : 1;
-  now = B.now_us(B.ctx);
-  if (B.ddma_arm_start(B.ctx, GUS_DMA_CH, bytes,
-                       now + ((uint64_t)expect_ms + 1u + TC_TIMEOUT_MS + 1000u) * 1000u)) {
+   the expected time, poll 41h bit 6, finish at once (gus_run_transfer) */
+  rc = isa8888_gf1_ddma_upload(&B, GUS_BASE, GUS_DMA_CH, dram, bytes, 0x01, DDMA_RATE,
+                               TC_TIMEOUT_MS, up_poll, NULL, &up);
+  if (rc == 1) {
     puts("DDMA arm failed: nothing kicked");
     rc = 5;
     goto out;
   }
-  if (gw(GUS_REGSEL, 0x42) || gw(GUS_DATALO, (u8)(dram >> 4)) ||
-      gw(GUS_DATAHI, (u8)(dram >> 12)) || gw(GUS_REGSEL, 0x41) || gw(GUS_DATAHI, 0x01)) {
-    B.ddma_finish(B.ctx, &gone);
+  if (rc == 2) {
     puts("GF1 kick failed; finished the channel");
     rc = 5;
     goto out;
   }
-  t_kick = B.now_us(B.ctx);
-  B.sleep_ms(B.ctx, first_ms);
-  for (;;) {
-    uint64_t t_rd = B.now_us(B.ctx);
-    u8 c = 0;
-    int e = gr(GUS_DATAHI, &c);
-    polls++;
-    if (e || B.now_us(B.ctx) - t_rd >= 20000u) {
-      slow = 1;
-      break;
-    }
-    if (c & 0x40) {
-      tc = 1;
-      t_tc = B.now_us(B.ctx);
-      break;
-    }
-    if (B.now_us(B.ctx) - t_kick >= (uint64_t)TC_TIMEOUT_MS * 1000u)
-      break;
-    isa8888_svc_poll(&S);
-    if (!S.armed)
-      break; /* the watchdog finished it */
-    B.sleep_ms(B.ctx, 1);
-  }
-  if (S.armed)
-    B.ddma_finish(B.ctx, &gone);
-  else
-    gone = S.fin_cmdstat == ISA8888_CFG_NO_ANSWER;
-  t_fin = B.now_us(B.ctx);
   B.finish_info(B.ctx, &retries, &cfg54, &cmdstat);
   printf("%s %lu us after the kick (%lu polls, first at %lu ms), finished %lu us later\n",
-         tc ? "TC" : "no TC", (u32)((tc ? t_tc : t_fin) - t_kick), polls, first_ms,
-         tc ? (u32)(t_fin - t_tc) : 0ul);
+         up.tc ? "TC" : "no TC", (u32)((up.tc ? up.tc_us : up.finish_us) - up.kick_us),
+         (u32)up.polls, (u32)up.first_ms, up.tc ? (u32)(up.finish_us - up.tc_us) : 0ul);
   printf("finish: cfg04=%08lX retries=%lu cfg54=%08lX%s\n", (u32)cmdstat, (u32)retries,
-         (u32)cfg54, gone ? "  IT8888 NOT ANSWERING" : "");
-  if (gone) {
+         (u32)cfg54, up.gone ? "  IT8888 NOT ANSWERING" : "");
+  if (up.gone) {
     puts("The IT8888 does not answer after the finish: no more card access. Power off before the next run.");
     rc = 6;
     goto out;
   }
-  if (!tc) {
-    gw(GUS_DATAHI, 0x00); /* 41h still selected: stop the GF1 DMA, drop DREQ */
-    printf("no terminal count%s: the upload did not finish\n", slow ? " (a 41h poll was slow)" : "");
+  if (!up.tc) {
+    printf("no terminal count%s: the upload did not finish\n", up.slow ? " (a 41h poll was slow)" : "");
     rc = 7;
     goto out;
   }

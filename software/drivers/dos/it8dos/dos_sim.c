@@ -12,7 +12,9 @@
  *
  * Modes (-sim:<mode>): ok (default), notc (the GF1 never reports TC),
  * nocard (nothing at the GUS ports), gone (the IT8888 stops answering config
- * reads after a transfer), slow (every 41h read takes 25 ms).
+ * reads after a transfer), slow (every 41h read takes 25 ms), asm (the bridge
+ * is an ASMedia ASM1083: positive decode, ISA Enable on, and the GUS decode
+ * windows must be slow decode or the GF1 does not answer).
  */
 #include "dos_it8888.h"
 #include <stdio.h>
@@ -25,6 +27,7 @@ static int mode;      /* SIM_* */
 #define SIM_NOCARD 2
 #define SIM_GONE 3
 #define SIM_SLOW 4
+#define SIM_ASM 5
 
 u32 it8_clock_us(void); /* dos_svc.c */
 
@@ -55,8 +58,9 @@ int it8_sim_start(const char *arg) {
     else if (!strcmp(m, "nocard")) mode = SIM_NOCARD;
     else if (!strcmp(m, "gone")) mode = SIM_GONE;
     else if (!strcmp(m, "slow")) mode = SIM_SLOW;
+    else if (!strcmp(m, "asm")) mode = SIM_ASM;
     else if (strcmp(m, "ok")) {
-      printf("unknown -sim mode '%s' (ok, notc, nocard, gone, slow)\n", m);
+      printf("unknown -sim mode '%s' (ok, notc, nocard, gone, slow, asm)\n", m);
       return 0;
     }
   }
@@ -70,6 +74,10 @@ int it8_sim_start(const char *arg) {
   devs[2].bus = 3; devs[2].dev = 0; devs[2].fn = 0;
   devs[2].c[0] = 0x88931283ul; devs[2].c[1] = 0x00100000ul; devs[2].c[3] = 0x00010000ul;
   devs[2].c[6] = 0x00040403ul;
+  if (mode == SIM_ASM) {
+    devs[2].c[0] = 0x10801B21ul;          /* ASM1083/1085, prog-if 00: positive decode */
+    devs[2].c[0x3C / 4] = 0x00040000ul;   /* bridge control: ISA Enable on */
+  }
   devs[3].bus = 4; devs[3].dev = 8; devs[3].fn = 0;
   devs[3].c[0] = 0x88881283ul; devs[3].c[1] = 0x02000000ul; devs[3].c[2] = 0x06010003ul;
   devs[3].c[0x54 / 4] = 0x8C003F3Ful;
@@ -82,7 +90,7 @@ int it8_sim_start(const char *arg) {
   it8_sim = 1;
   printf("-sim: simulated machine, mode %s (no real port is touched)\n",
          mode == SIM_NOTC ? "notc" : mode == SIM_NOCARD ? "nocard" :
-         mode == SIM_GONE ? "gone" : mode == SIM_SLOW ? "slow" : "ok");
+         mode == SIM_GONE ? "gone" : mode == SIM_SLOW ? "slow" : mode == SIM_ASM ? "asm" : "ok");
   return 1;
 }
 
@@ -104,8 +112,12 @@ static sdev *it88(void) { return &devs[3]; }
 static u16 unalias(u16 p) { return p >= 0x1000u ? (u16)((p & 0x0FFFu) | 0x8000u) : p; }
 
 static int gus_on(void) {
-  return mode != SIM_NOCARD && (it88()->c[0x5C / 4] & 0xFFFF0FFFul) == 0xE3000340ul &&
-         (it88()->c[0x60 / 4] & 0xFFFF0FFFul) == 0xE4000240ul;
+  /* behind the ASM1083 the windows must be slow decode (A3/A4), else fast (E3/E4) */
+  u32 sp = mode == SIM_ASM ? 0xA0000000ul : 0xE0000000ul;
+  if (mode == SIM_ASM && (devs[2].c[0x3C / 4] & 0x00040000ul))
+    return 0;   /* ISA Enable on: A[9:8] != 0 never passes the bridge */
+  return mode != SIM_NOCARD && (it88()->c[0x5C / 4] & 0xFFFF0FFFul) == (sp | 0x03000340ul) &&
+         (it88()->c[0x60 / 4] & 0xFFFF0FFFul) == (sp | 0x04000240ul);
 }
 
 static int window_on(void) { return ((it88()->c[0x40 / 4] >> 16) & 0x0FFFu) == 0x391u; }

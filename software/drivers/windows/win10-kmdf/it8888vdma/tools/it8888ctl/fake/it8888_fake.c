@@ -233,7 +233,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       st->Features = 0x0Fu | 0x7F0u | 0x1800u;
       st->Flags = IT8888_STATE_OWNED | IT8888_STATE_CALLER_IS_OWNER;
       st->OwnerProcessId = (uint32_t)GetCurrentProcessId();
-      st->ChannelAllowMask = 0x0Au;
+      st->ChannelAllowMask = 0x0Eu;   /* 1, 2 (the simulated FDC, it8888ctl_core.c) and 3 */
       /* test hooks: another owner, or an abandoned arm (dry runs only) */
       if (getenv("ISA8888_FAKE_OTHER_OWNER")) {
         st->Flags = IT8888_STATE_OWNED;

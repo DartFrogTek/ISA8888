@@ -26,6 +26,7 @@
  *     proven exception: the card waits a few ms, then is served.
  */
 #include "isa8888_bridge.h"
+#include "isa8888_gf1.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -831,15 +832,16 @@ static void stream_read(isa8888_bridge *br, const stream_map *m, uint32_t s,
 #define GUS_MIX 0x000
 #define GUS_IRQSTAT 0x006
 #define GUS_IRQDMA 0x00B /* IRQ latch if mixctl bit 6, else DMA latch */
-#define GUS_REGSEL 0x103
-#define GUS_DATALO 0x104
-#define GUS_DATAHI 0x105
-#define GUS_DRAM 0x107
-#define GUS_REG_DMAADDR 0x42
-#define GUS_REG_DRAMLO 0x43
-#define GUS_REG_DRAMHI 0x44
-#define GUS_REG_DMACTRL 0x41
-#define GUS_REG_RESET 0x4C
+/* the GF1 layout shared with it8888ctl and it8dos: isa8888_gf1.h */
+#define GUS_REGSEL ISA8888_GF1_REGSEL
+#define GUS_DATALO ISA8888_GF1_DATALO
+#define GUS_DATAHI ISA8888_GF1_DATAHI
+#define GUS_DRAM ISA8888_GF1_DRAMIO
+#define GUS_REG_DMAADDR ISA8888_GF1_REG_DMA_ADDR
+#define GUS_REG_DRAMLO ISA8888_GF1_REG_DRAM_LO
+#define GUS_REG_DRAMHI ISA8888_GF1_REG_DRAM_HI
+#define GUS_REG_DMACTRL ISA8888_GF1_REG_DMA_CTRL
+#define GUS_REG_RESET ISA8888_GF1_REG_RESET
 
 static void gus_update_irq(isa8888_bridge *br, uint8_t status) {
   uint8_t level = (br->gus_mixctl & 0x08) ? status : 0;
@@ -1562,11 +1564,8 @@ static uint8_t gus_read(isa8888_bridge *br, uint16_t port) {
   return v;
 }
 
-/* GF1 voice address registers: high word bits 12-0 = address 19-7, low
-   word bits 15-9 = address 6-0. */
-static uint32_t gf1_addr(uint16_t hi, uint16_t lo) {
-  return ((uint32_t)(hi & 0x1FFFu) << 7) | ((uint32_t)(lo >> 9) & 0x7Fu);
-}
+/* GF1 voice address registers (isa8888_gf1.h) */
+#define gf1_addr(hi, lo) ISA8888_GF1_VOICE_ADDR(hi, lo)
 
 static uint16_t gus_read16(isa8888_bridge *br, uint8_t reg) {
   uint8_t lo, hi;

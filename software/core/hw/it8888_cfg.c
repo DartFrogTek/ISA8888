@@ -72,6 +72,12 @@ uint32_t isa8888_cfg_pos_decode(uint16_t base, uint8_t size_log2, uint8_t speed,
          (uint32_t)base;
 }
 
+int isa8888_cfg_pos_matches(uint32_t value, uint16_t base, uint8_t size_log2)
+{
+  return (value & ISA8888_POS_IO_SPEED_MASK) != 0 &&
+         (value & ~ISA8888_POS_IO_SPEED_MASK) == isa8888_cfg_pos_decode(base, size_log2, 0, 0);
+}
+
 int isa8888_cfg_iowin_valid(uint32_t base, uint32_t limit)
 {
   return (base & 0xFFFul) == 0 && (limit & 0xFFFul) == 0xFFFul &&
