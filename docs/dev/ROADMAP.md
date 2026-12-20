@@ -38,3 +38,24 @@ For now everything stays stock: no mixer writes, and the games keep their shippe
 - it8888ctl `sb-step-test 2 mixdump=1 [mixset=RR:VV,...]` reads or sets the mixer with the card idle.
 - dev_sb.ps1 `-MixerFm`/`-MixerVoice`.
 - tools\audiocap (record and levels.ps1) to measure with line-in.
+
+## Runtime DMA channel allow mask (to investigate)
+
+Added 2026-12-20.
+
+**Why:** today the driver reads `ChannelAllowMask` once at start, so every mask change needs `tests\set_channel_mask.ps1` and then a full power-off. The stored value is also lost silently:
+- A reinstall can reset it, and so can moving the ISA8888 to another slot or adapter (a new device instance).
+- On 2026-12-20 the mask was back at 0A after a drive swap. DOSBox-X then logged "DDMA arm (ISA->RAM) refused", and `it8888ctl state` showed "channel allow mask 0A; refused: channel 1".
+
+**Idea, not decided:**
+- A driver call (`IOCTL_IT8888_SET_CHANNEL_MASK`, it8888ctl `chmask 0x0E [persist=1]`) that changes the mask with no restart.
+  - Refused while a channel is armed or abandoned.
+  - Channel 4 (cascade) always dropped.
+  - `persist=1` also writes the registry value.
+- `dev_floppy.ps1`, and DOSBox-X with `card = fdc`, enable channel 2 themselves at start, and maybe drop back afterwards.
+- A default `ChannelAllowMask` in the INF (HKR AddReg), so a reinstall keeps a known value.
+
+**To check first:**
+- Whether changing the mask at runtime is safe in every state. The mask touches no card register; the rule 3 hazard (unmasking a channel whose DREQ floats) happens at DDMA_ARM. Confirm that nothing else reads the mask at an awkward moment (GET_STATE, the auto-finish path).
+- Who may change it: any opener, or only when nobody else has the driver open.
+- How this fits the card control app's mask page above. It may be the same feature, with the app as its front end.

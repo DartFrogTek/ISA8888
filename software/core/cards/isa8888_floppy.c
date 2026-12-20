@@ -27,6 +27,7 @@ struct isa8888_floppy {
   uint16_t base;
   unsigned ch, retries, motor_off_ms;
   int stopped;
+  uint32_t poll_gap_ms; /* while a DMA transfer runs: ms between MSR reads (0 = back to back) */
   int up;                    /* reset, SPECIFY and recalibrate done */
   int motor;                 /* motor on (DOR 1C) */
   int rate_pending;          /* write CCR before the next transfer (geometry changed) */
@@ -112,6 +113,8 @@ static int wait_msr(isa8888_floppy *f, uint8_t mask, uint8_t want, uint32_t ms, 
       if (last) *last = m;
       return 0;
     }
+    if (f->poll_gap_ms)
+      sleep_ms(f, f->poll_gap_ms); /* a few MSR reads during the transfer, not a tight loop */
   } while (now_us(f) - t0 < (uint64_t)ms * 1000u);
   if (last) *last = m;
   return 2;
@@ -147,6 +150,24 @@ static int fdc_result(isa8888_floppy *f, uint8_t *res, int max, uint32_t first_m
     ++n;
     wait = 200;
   }
+  return n;
+}
+
+/* Result phase of a DMA command (READ DATA, WRITE DATA, FORMAT).  2026-12-20:
+   behind an ASM1083 bridge, MSR reads polled back to back while the DMA
+   channel moved data twice took 39-43 ms (a safety stop).  Stay off the bus
+   for the shortest time the transfer can take (250 kbps MFM: at most about
+   31 bytes per ms), then read MSR every 3 ms.  Fixed it in it8888ctl: a full
+   360K read (about 700 transfers) and a full write with no slow access. */
+static int fdc_result_dma(isa8888_floppy *f, uint8_t *res, unsigned bytes)
+{
+  uint32_t quiet = (uint32_t)(bytes / 32u);
+  int n;
+  if (quiet > 10u)
+    sleep_ms(f, quiet - 5u);
+  f->poll_gap_ms = 3;
+  n = fdc_result(f, res, 7, 2500);
+  f->poll_gap_ms = 0;
   return n;
 }
 
@@ -307,7 +328,7 @@ static int fdc_xfer(isa8888_floppy *f, unsigned cyl, unsigned head, unsigned sec
   }
   isa8888_fdc_cmd_read_data(cmd, 0, cyl, head, sec, eot, f->g->gap);
   if (fdc_send(f, cmd, 9, "READ DATA") == 0) {
-    n = fdc_result(f, res, 7, 2500);
+    n = fdc_result_dma(f, res, cnt);
     if (n == 7)
       goto finish; /* the last card access was a result read */
   }
