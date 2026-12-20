@@ -74,9 +74,113 @@ The items below all serve this goal. Each one says what exists today and what to
 - **DMA:** LPC DMA uses LDRQ#. Forum reports say recent Intel chipsets dropped it, and some boards no longer expose LPC at all (SPI TPM). These reports are unverified.
 - **Backend:** what a backend for an LPC bridge needs, in place of the IT8888's DDMA and config space. The card modules above `isa8888_backend` should not need to change.
 
+## ISA Plug and Play cards
+
+Added 2026-12-20. Part of the plug and play goal.
+
+**Why:** SB16 PnP, AWE32/64 and many later network cards stay silent until software runs the ISA PnP isolation protocol. The protocol uses the ADDRESS port 279h, WRITE_DATA A79h and a READ_DATA port that software picks. Without it they never answer at all, and they are probably the most common card a user will plug in.
+
+**To do:** isolation, reading each card's resource data, and assigning ports, IRQ and DMA, in core as a module on `isa8888_backend`. Driver, it8dos and DOSBox-X then use it.
+
+**To find out first:** whether 279h and A79h reach the bus through the IT8888's windows. They sit outside the alias block, and A79h is an alias of 279h on 10-bit decode. Also which READ_DATA port fits inside a window.
+
+## Recovery without a power-off
+
+Added 2026-12-20.
+
+**Why:** today a wedge or a slow access ends in "power off before the next run". On the ASM1083, a hot reset from the root port (0:28.1 3Eh bit 6) brought the bridge back with default registers. After it, writing 18h and running `bridge-open` restored it (asm1083.md).
+
+**To do:** the driver, when it detects a wedge, resets the path, puts the bridges and the IT8888 back, and runs setup again without a reboot.
+
+**To check first:**
+- Whether the IT8888 and the ISA card come back cleanly after a secondary reset.
+- Whether the default init then counts as the second init in one boot that froze the PC.
+- What Windows does when a device under a bridge disappears and comes back.
+
+## 16-bit cards and ISA bus masters
+
+Added 2026-12-20.
+
+**Why:** the SCSI and VGA modules need more than 8-bit I/O and 8-bit DMA:
+- 16-bit DMA channels 5-7;
+- 16-bit I/O (IOCS16#) and memory (MEMCS16#) cycles;
+- ISA bus mastering, as on AHA-1542-style SCSI cards.
+
+**To find out first:** what the IT8888 supports for each, from the data sheet and then on the card, before promising those modules.
+
+## Card BIOS ROMs
+
+Added 2026-12-20.
+
+**Why:** SCSI, VGA and some network cards carry an option ROM. Behind a PCI bridge it never runs at POST.
+
+**Ideas:**
+- DOSBox-X maps the card's ROM into the guest and runs it at guest boot.
+- On real DOS, a loader copies the ROM into upper memory and calls its init.
+
+Both need ISA memory cycles (see 16-bit cards above).
+
+## Linux driver
+
+Added 2026-12-20.
+
+**Why:** `hw/service_hw.c` was built so that DOS and later Linux need no IPC: a platform fills in `isa8888_platform` (port I/O, config space, clock, DMA buffer) and gets the same bus cycles as Windows.
+
+**To do:**
+- A Linux kernel module, or a user-space tool with `ioperm`/`iopl` and a DMA buffer, on that contract.
+- The card modules and the DOSBox-X bridge on Linux, on the same core.
+
+## Hardware regression runs
+
+Added 2026-12-20.
+
+**Why:** each core change tonight was checked on the card by hand: floppy READ ID, a write test, a full image, and a `bridge-path` diff against the old log.
+
+**To do:** one testkit script on the card machine that runs a fixed set and compares against known-good results:
+- floppy READ ID, write test and image hash;
+- GUS DDMA upload and verify;
+- NE2000 PROM read;
+- `bridge-path` and `state` diffs.
+
+It reports pass or fail, and every core change gets a run. Cards that aren't fitted are skipped, not failed.
+
+## Other emulators
+
+Added 2026-12-20.
+
+**Why:** the DOSBox-X glue is thin over the core bridge (`cards/isa8888_bridge.c`).
+
+**To do:** a second front end, for 86Box or PCem, on the same bridge and backends. It also tests that the core has no DOSBox-X assumptions left in it.
+
+## Sleep, hibernate and Fast Startup
+
+Added 2026-12-20.
+
+**Why:** a Fast Startup resume already trips the "reinstalled after this power-on" preflight. After a resume, the IT8888 and the bridges may have lost their setup, or kept it, and neither the driver nor the tools know which.
+
+**To do:**
+- The driver detects a resume.
+- It checks the IT8888 and the path read-only.
+- It then either sets up again (if one init per boot still holds) or refuses card access with a clear message.
+- Document the recommended setting: Fast Startup off.
+
+## Release for end users
+
+Added 2026-12-20.
+
+**Why:** today installing means test-signing mode and a self-made certificate (`install_rebuild_it8888vdma_signed.ps1`).
+
+**To do:**
+- A properly signed driver package (attestation signing).
+- An installer that sets the DMA channel allow mask default.
+- The card control app (below).
+- A short user guide for each supported card.
+
 ## Card control app: taskbar icon and volume control
 
 Added 2026-12-14.
+
+Grown into a full design on 2026-12-20: [CONTROL_PANEL.md](CONTROL_PANEL.md) (skinned, portable, the same core-and-thin-layers architecture as the driver).
 
 **Why:** a small program for users of the it8888vdma driver: a taskbar (tray) icon that manages the card. When the card behind the IT8888 is a sound card, it also gives volume sliders or boxes for the card itself.
 
