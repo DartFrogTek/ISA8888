@@ -11,5 +11,7 @@ Once the hard parts were proven, I brought in AI to speed up development: driver
 ---
 
 The first ISA8888 prototype, designed and wired by hand. Taken mid-build after ISA side was completed.
-Top: the wiring side. Bottom: the IT8888F on a QFP adapter, with a Raspberry Pi Pico.
 ![Hand wired prototype mid-build](hardware/old.png)
+
+The first ISA8888 PCB prototype, designed and soldered by hand.
+![Prototype PCB](hardware/proto_pcb.png)
