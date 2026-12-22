@@ -1,6 +1,44 @@
 # ISA8888 software (IT8888 driver and DOSBox-X bridge): roadmap
 
-Items for later, in no fixed order.
+Items for later. The order to do them in comes first, then the details of each.
+
+## Order: first to last
+
+Agreed 2026-12-22, by what unblocks what. The sections below are in the same order.
+
+Plug and play comes before native DOS on purpose. It goes in core, so DOS gets it too.
+
+**Do first: small jobs that make everything after them safer**
+
+1. [Hardware regression runs](#hardware-regression-runs): catches breakage from every item below.
+2. [TLA714 captures from the dev PC](#tla714-captures-from-the-dev-pc): shows the real bus cycles around a failure, so every item below is easier to debug.
+3. [Hardware interrupts after the circuit change](#hardware-interrupts-after-the-circuit-change): the result decides what goes on the new PCBs, so it comes before ordering them.
+4. [Runtime DMA channel allow mask (to investigate)](#runtime-dma-channel-allow-mask-to-investigate): small, and ends the power-off after each mask change.
+5. [Sleep, hibernate and Fast Startup](#sleep-hibernate-and-fast-startup): start with the resume check that refuses card access; setting up again can wait.
+
+**Next: the plug and play goal**
+
+6. [Recovery without a power-off](#recovery-without-a-power-off): what it shows about resets and repeat setup feeds autoconfiguration.
+7. [Full autoconfiguration without a reboot](#full-autoconfiguration-without-a-reboot): needs the runtime mask, and is safer with recovery.
+8. [Core modules: one module per function](#core-modules-one-module-per-function): autoconfiguration and new card types plug into these. New functions come one at a time.
+9. [ISA Plug and Play cards](#isa-plug-and-play-cards): probably the most common cards users will try.
+10. [Card control app: taskbar icon and volume control](#card-control-app-taskbar-icon-and-volume-control): shows and sets what the items above provide.
+11. [Release for end users](#release-for-end-users): once setup needs no scripts. Start the driver signing paperwork earlier.
+
+**Then: real DOS and more platforms**
+
+12. [Native DOS support and testing, higher in the stack](#native-dos-support-and-testing-higher-in-the-stack): the resident DOS driver is the base for the throttler.
+13. [CPU throttler for real DOS (DOSBox-X style cycles)](#cpu-throttler-for-real-dos-dosbox-x-style-cycles): the no-card prototype can start any time; the full version needs the DOS driver.
+14. [Other emulators](#other-emulators): 86Box also covers Windows 3.1, 95 and 98 guests.
+15. [Linux driver](#linux-driver): reuses the core once it has settled.
+
+**Last: bigger or narrower jobs**
+
+16. [16-bit cards and ISA bus masters](#16-bit-cards-and-isa-bus-masters): SCSI and VGA depend on it.
+17. [Card BIOS ROMs](#card-bios-roms): needs the ISA memory cycles from the 16-bit item.
+18. [Several ISA8888 cards, and motherboards with an IT8888 on board](#several-isa8888-cards-and-motherboards-with-an-it8888-on-board): few users will have more than one.
+19. [ISA over LPC](#isa-over-lpc): a different bus backend, with open questions about DMA on new boards.
+20. [Direct DMA and IRQs on ICH5 boards](#direct-dma-and-irqs-on-ich5-boards-low-priority-to-investigate): helps only a few old boards.
 
 ## The goal: a plug and play ISA bus
 
@@ -12,7 +50,115 @@ The software side should behave like a plug and play ISA bus. The driver finds e
 - the per-card setup scripts (`dev_sb_setup`, `dev_fdc_readid`, `dev_ne2k_prom`) and their fixed window values;
 - the reboot after each change of configuration.
 
-The items below all serve this goal. Each one says what exists today and what to find out first.
+Most of the items below serve this goal. Each one says what exists today and what to find out first.
+
+## Hardware regression runs
+
+Added 2026-12-20.
+
+**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Tested against a simulated tool only; the first run on the card is still to do.
+
+**Why:** each core change on 2026-12-20 was checked on the card by hand: floppy READ ID, a write test, a full image, and a `bridge-path` diff against the old log.
+
+**To do:** one testkit script on the card machine that runs a fixed set and compares against known-good results:
+- floppy READ ID, write test and image hash;
+- GUS DDMA upload and verify;
+- NE2000 PROM read;
+- `bridge-path` and `state` diffs.
+
+It reports pass or fail, and every core change gets a run. Cards that aren't fitted are skipped, not failed.
+
+## TLA714 captures from the dev PC
+
+Added 2026-12-22.
+
+**Why:** when a test freezes the PC, the Windows log stops and we guess at the last bus cycle. The TLA714 logic analyzer sees the real PCI and ISA cycles. If the dev PC controls it, each test run can save the Windows log and the bus capture together.
+
+**How: over the network, not GPIB.** Tektronix's remote control for the TLA600/TLA700 is the [TLA Programmatic Interface](https://download.tek.com/manual/077039700RevA.pdf) (TPI). It is a COM interface, used on the TLA itself or from another PC over TCP/IP (DCOM). The parts of the manual read so far don't mention GPIB. Calls we need:
+
+- `LoadSystem` and `LoadTrigger`: load a saved setup or trigger.
+- `Run`, `Stop` and `GetRunStatus`: control a capture.
+- `ExportData` and `GetData`: get the samples out. File paths without a machine name are on the TLA's own drives.
+
+**How it connects:** a small helper script on the TLA calls TPI locally, asks the dev PC for work over HTTP and sends the data back. Windows 2000 can run it as it is, with no install and no DCOM setup. Direct DCOM from Windows 10 stays the fallback: it needs `dcomcnfg` changes on both sides, and is untested between such different Windows versions.
+
+**Status, 2026-12-22:** the first test passed on the TLA, `software/testbed/tla` ([README](../../software/testbed/tla/README.md)). The dev PC started a capture and read 1000 samples back from LA 1. The probe cards are not here yet, so no bus signal has been captured.
+
+**The TLA714:** Windows 2000 Pro, TLA software 4.4.075, on the dev PC's network. Modules: TLA7M4 and TLA7N4, the 7M4 being the older of the two. The [TLA7N4](https://www.tek.com/en/datasheet/tla7n4-logic-analyzer-module) has 136 channels. Before the first test, LA 1 (slots 1-2) held 32,768 samples and LA 2 (slots 3-4) held 524,306, with the settings the TLA had then. Which of the two is the 7N4 is not recorded yet.
+
+**Steps:**
+
+1. Done 2026-12-22: the dev PC starts a capture and gets the data back. LA 1 filled its memory by itself, so `stop` during a capture is not tested yet.
+2. Save one TLA setup each for PCI and ISA, with named signals, once the probe cards are here. Decided 2026-12-22: the TLA7N4 takes PCI and the TLA7M4 takes ISA. Find out if both can run in the same capture, on one time base.
+3. Triggers for our failures, such as a bus that stops in the middle of a cycle. The TLA keeps the cycles from before the trigger.
+4. `regress.ps1` gets an option to arm the TLA before a run and put the capture in the run's folder.
+
+**It has to survive a freeze.** The TLA must trigger and keep the capture with no command from the PC under test. If that PC is also the one controlling the TLA, it collects the capture after its reboot.
+
+**To find out first:**
+
+- How to line up the two logs in time. A marker cycle on the bus would do it, but it must follow the wedge rules.
+- The memory depth of the fitted modules, and how long a full export takes. At one sample per 33 MHz PCI clock, 32K samples is about 1 ms and 512K about 16 ms.
+
+**Network safety:** the TLA runs an old Windows. Keep it on a direct cable or a local network with no internet access, and let the helper accept only the dev PC.
+
+## Hardware interrupts after the circuit change
+
+**Why:** the NE2000 runs polled today, with no IRQ line. Before new PCBs are ordered, the current card gets a bodge: open-drain inverting logic on the interrupt lines.
+
+**To test, after the bodge:**
+
+- Hardware interrupts end to end, from ISA IRQ to IT8888 to PCI INTx to the driver (`irq-status`, `wait-irq`). Watch the interrupt count on the ASM1083, whose early revisions are known to lose INTx deassert messages (see `bridge-path`'s note).
+- Software interrupts (the bridge's IRQ synthesis for the guest) next to the hardware ones: which cards need which, and how the two mix.
+- Then drive the NE2000 and the sound cards by interrupt instead of polling.
+
+## Runtime DMA channel allow mask (to investigate)
+
+Part of the autoconfiguration goal above.
+
+Added 2026-12-20.
+
+**Why:** today the driver reads `ChannelAllowMask` once at start, so every mask change needs `tests\set_channel_mask.ps1` and then a full power-off. The stored value is also lost silently:
+- A reinstall can reset it, and so can moving the ISA8888 to another slot or adapter (a new device instance).
+- On 2026-12-20 the mask was back at 0A after a drive swap. DOSBox-X then logged "DDMA arm (ISA->RAM) refused", and `it8888ctl state` showed "channel allow mask 0A; refused: channel 1".
+
+**Idea, not decided:**
+- A driver call (`IOCTL_IT8888_SET_CHANNEL_MASK`, it8888ctl `chmask 0x0E [persist=1]`) that changes the mask with no restart.
+  - Refused while a channel is armed or abandoned.
+  - Channel 4 (cascade) always dropped.
+  - `persist=1` also writes the registry value.
+- `dev_floppy.ps1`, and DOSBox-X with `card = fdc`, enable channel 2 themselves at start, and maybe drop back afterwards.
+- A default `ChannelAllowMask` in the INF (HKR AddReg), so a reinstall keeps a known value.
+
+**To check first:**
+- Whether changing the mask at runtime is safe in every state. The mask touches no card register; the rule 3 hazard (unmasking a channel whose DREQ floats) happens at DDMA_ARM. Confirm that nothing else reads the mask at an awkward moment (GET_STATE, the auto-finish path).
+- Who may change it: any opener, or only when nobody else has the driver open.
+- How this fits the card control app's mask page below. It may be the same feature, with the app as its front end.
+
+## Sleep, hibernate and Fast Startup
+
+Added 2026-12-20.
+
+**Why:** a Fast Startup resume already trips the "reinstalled after this power-on" preflight. After a resume, the IT8888 and the bridges may have lost their setup, or kept it, and neither the driver nor the tools know which.
+
+**To do:**
+- The driver detects a resume.
+- It checks the IT8888 and the path read-only.
+- It then either sets up again (if one init per boot still holds) or refuses card access with a clear message.
+- Document the recommended setting: Fast Startup off.
+
+## Recovery without a power-off
+
+Added 2026-12-20.
+
+**Why:** today a wedge or a slow access ends in "power off before the next run". On the ASM1083, a hot reset from the root port (0:28.1 3Eh bit 6) brought the bridge back with default registers. After it, writing 18h and running `bridge-open` restored it (asm1083.md).
+
+**To do:** the driver, when it detects a wedge, resets the path, puts the bridges and the IT8888 back, and runs setup again without a reboot.
+
+**To check first:**
+- Whether the IT8888 and the ISA card come back cleanly after a secondary reset.
+- Whether the default init then counts as the second init in one boot that froze the PC.
+- What Windows does when a device under a bridge disappears and comes back.
 
 ## Full autoconfiguration without a reboot
 
@@ -20,25 +166,83 @@ The items below all serve this goal. Each one says what exists today and what to
 
 **Ideas:**
 
-- Dynamic masks. The DMA channel allow mask is read once at driver start (see the runtime mask item below). Find out whether the bridges can be set up once, wide enough, so that only the IT8888's windows and the driver's masks change at run time. For example, the 8000h-8FFFh alias window stays open on every bridge, and the IT8888 windows move inside it.
+- Dynamic masks. The DMA channel allow mask is read once at driver start (see the runtime mask item above). Find out whether the bridges can be set up once, wide enough, so that only the IT8888's windows and the driver's masks change at run time. For example, the 8000h-8FFFh alias window stays open on every bridge, and the IT8888 windows move inside it.
 - Card detection with no writes to unknown ports: read-only probes first (as `pgus-check` and the floppy MSR check do today), and a card profile chosen from what answers.
 - A safe way to change the IT8888's windows while the driver runs, keeping the wedge rules (read after every card write, no config access during a transfer, power off after a slow access).
 - Resource arbitration inside the driver: no two cards or modules on the same ports, DMA channel or IRQ.
 
 **To find out first:** which IT8888 settings can change with the card in use, and which only at start. The default init is the known one-per-boot step.
 
-## Several ISA8888 cards, and motherboards with an IT8888 on board
+## Core modules: one module per function
 
-**Why:** one PC with more than one ISA8888, or an old board whose chipset has an IT8888 soldered on, should just work.
+**Why:** a card can combine functions, for example NE2000 networking plus a game port. Today the logic for each card type sits in its own place (`cards/isa8888_floppy`, `cards/isa8888_gf1`, the NE2000 code in the bridge).
 
-**What exists:** the path code already copes with servers that have several root buses (DL380 Gen10, one per socket). It finds the IT8888's root bus from Plug and Play, reads that root bus's I/O ranges and picks the alias block that root bus owns (it8888ctl `bridge-path`, `alias`; core `hw/pci_path.c` `isa8888_path_pick_alias`). Multiple cards extend that work.
+**Idea:** core modules that are independent of one another and all use the core services (`isa8888_backend`, `hw/`). One module per function: FDC, GF1, SB DSP, NE2000, game port, parallel port, VGA, SCSI, keyboard and mouse. A card profile lists the modules its card needs, and the driver or DOSBox-X loads those.
+
+**New functions to support:** parallel port, VGA, SCSI, keyboard/mouse, game port.
+- Each one needs its own investigation first: ports, DMA, IRQ and memory windows.
+- VGA and some SCSI cards need ISA memory cycles, not only I/O. Check what the IT8888 forwards for memory and how the bridges route it.
+
+## ISA Plug and Play cards
+
+Added 2026-12-20. Part of the plug and play goal.
+
+**Why:** SB16 PnP, AWE32/64 and many later network cards stay silent until software runs the ISA PnP isolation protocol. The protocol uses the ADDRESS port 279h, WRITE_DATA A79h and a READ_DATA port that software picks. Without it they never answer at all, and they are probably the most common card a user will plug in.
+
+**To do:** isolation, reading each card's resource data, and assigning ports, IRQ and DMA, in core as a module on `isa8888_backend`. Driver, it8dos and DOSBox-X then use it.
+
+**To find out first:** whether 279h and A79h reach the bus through the IT8888's windows. They sit outside the alias block, and A79h is an alias of 279h on 10-bit decode. Also which READ_DATA port fits inside a window.
+
+## Card control app: taskbar icon and volume control
+
+Added 2026-12-14.
+
+Grown into a full design on 2026-12-20: [CONTROL_PANEL.md](CONTROL_PANEL.md) (skinned, portable, the same core-and-thin-layers architecture as the driver).
+
+**Why:** a small program for users of the it8888vdma driver: a taskbar (tray) icon that manages the card. When the card behind the IT8888 is a sound card, it also gives volume sliders or boxes for the card itself.
+
+For now everything stays stock: no mixer writes, and the games keep their shipped volumes. Line-in recordings measured the card's FM music 3 to 14 dB under its digital effects (SB_STEP_TEST_REVIEW.md (research repo) 42f-42g). But the speakers in use are poor, so it isn't clear how much of what was heard is the card and how much the speakers. Instead of fixed per-game or per-card values, users get a control.
+
+**Scope, first cut:**
+
+- **Status in the tray:**
+  - the card found (IT8888 link, windows, which card profile);
+  - the driver loaded or not;
+  - whether DOSBox-X or a tool has the driver open.
+- **DMA channel allow mask** (added 2026-12-17): show the driver's `ChannelAllowMask`, set it, and warn when it does not fit the card.
+  - Today it is `tests\set_channel_mask.ps1`: 0A (channels 1 and 3, PicoGUS) by default, 0E with the floppy controller (DMA 2). It is read once at driver start, so a change needs a full power-off.
+  - Warn when the mask allows a channel the fitted card profile does not drive: an allowed channel whose DREQ floats froze the bus (rule 3). The usual case is 0E left set after the floppy controller is swapped for the PicoGUS.
+  - Warn the other way too: the card profile needs a channel the mask refuses (the floppy controller with 0A gives "DDMA arm refused" in DOSBox-X).
+  - The value is stored per device instance (`Enum\<instance>\Device Parameters`), so it goes back to the default when the ISA8888 moves to another slot or adapter. Seen on 2026-12-17 on the move from the IT8893 slot to the ASM1083 adapter. The app should say so when it finds a new instance.
+- **For Sound Blaster cards** (sb20-picogus): sliders for FM (mixer 26h), voice (04h) and master (22h, if the card build honours it). Each control steps 3 dB per nibble, from the PicoGUS v4.1.1 table, with a "card default" button that puts back the power-on values (04h EEh, 26h EEh, 22h FFh).
+- **Where the values live:** saved to the card profile's `Levels` (testkit\cards\<card>.psd1), or the app's own settings. The bridge writes them once at start with the card idle, the path proven 2026-12-13. An empty `Levels` means nothing written, which is today's default.
+- **Later:** a GUS (gus-picogus) page with the matching controls.
+
+**Safety rules to settle before building:**
+
+- Only one opener of the driver at a time. While DOSBox-X has it, the app must not open the card. A live change would go through the bridge itself, queued between guest accesses:
+  - save and restore the game's 224h index (the bridge tracks it as `sb_mix_idx`);
+  - a read after each write (no back-to-back card writes).
+- Until a tool stage proves a mixer write in the middle of a transfer on the card, "live" means: applied at the next start, or with the card idle.
+- Games that write the mixer themselves (SB Pro and later; none in the current SB 2.0 set) are logged by the bridge as "SB mixer write by the game". The app's levels would apply on top of these as a scale, decided once such a game is tested.
+
+**Tools already there for it:**
+
+- it8888ctl `sb-step-test 2 mixdump=1 [mixset=RR:VV,...]` reads or sets the mixer with the card idle.
+- dev_sb.ps1 `-MixerFm`/`-MixerVoice`.
+- tools\audiocap (record and levels.ps1) to measure with line-in.
+
+## Release for end users
+
+Added 2026-12-20.
+
+**Why:** today installing means test-signing mode and a self-made certificate (`install_rebuild_it8888vdma_signed.ps1`).
 
 **To do:**
-
-- The driver and the tools handle N devices: one alias block per card, no overlaps, each card on its own root bus range where needed.
-- `it8888ctl` and DOSBox-X choose a card (by location or serial), with one as the default.
-- On-board IT8888s: no PCIe-to-PCI bridge above it, so the path may be just the host bridge. The IT8888 may also be the board's subtractive decoder, or sit next to an onboard ISA bridge. Find a board to test on first.
-- Up to 8 ISA slots per card: what the bus can drive electrically, and how the driver lists what is in each slot.
+- A properly signed driver package (attestation signing).
+- An installer that sets the DMA channel allow mask default.
+- The card control app (above).
+- A short user guide for each supported card.
 
 ## Native DOS support and testing, higher in the stack
 
@@ -84,56 +288,23 @@ Added 2026-12-22.
 
 **Fallback:** if the counter interrupt doesn't work out, a fast timer interrupt that holds the game for a set share of each slice. Coarser, and tuned per CPU.
 
-## Hardware interrupts after the circuit change
-
-**Why:** the NE2000 runs polled today, with no IRQ line. Before new PCBs are ordered, the current card gets a bodge: open-drain inverting logic on the interrupt lines.
-
-**To test, after the bodge:**
-
-- Hardware interrupts end to end, from ISA IRQ to IT8888 to PCI INTx to the driver (`irq-status`, `wait-irq`). Watch the interrupt count on the ASM1083, whose early revisions are known to lose INTx deassert messages (see `bridge-path`'s note).
-- Software interrupts (the bridge's IRQ synthesis for the guest) next to the hardware ones: which cards need which, and how the two mix.
-- Then drive the NE2000 and the sound cards by interrupt instead of polling.
-
-## Core modules: one module per function
-
-**Why:** a card can combine functions, for example NE2000 networking plus a game port. Today the logic for each card type sits in its own place (`cards/isa8888_floppy`, `cards/isa8888_gf1`, the NE2000 code in the bridge).
-
-**Idea:** core modules that are independent of one another and all use the core services (`isa8888_backend`, `hw/`). One module per function: FDC, GF1, SB DSP, NE2000, game port, parallel port, VGA, SCSI, keyboard and mouse. A card profile lists the modules its card needs, and the driver or DOSBox-X loads those.
-
-**New functions to support:** parallel port, VGA, SCSI, keyboard/mouse, game port.
-- Each one needs its own investigation first: ports, DMA, IRQ and memory windows.
-- VGA and some SCSI cards need ISA memory cycles, not only I/O. Check what the IT8888 forwards for memory and how the bridges route it.
-
-## ISA over LPC
-
-**Why:** LPC-to-ISA adapters (the community "dISAppointment" board on the TPM header) give ISA slots on boards with no PCI slot. Our software stack could serve them too: the card modules, DOSBox-X bridge and DOS tools, on a different bus backend.
-
-**To find out first:**
-- **DMA:** LPC DMA uses LDRQ#. Forum reports say recent Intel chipsets dropped it, and some boards no longer expose LPC at all (SPI TPM). These reports are unverified.
-- **Backend:** what a backend for an LPC bridge needs, in place of the IT8888's DDMA and config space. The card modules above `isa8888_backend` should not need to change.
-
-## ISA Plug and Play cards
-
-Added 2026-12-20. Part of the plug and play goal.
-
-**Why:** SB16 PnP, AWE32/64 and many later network cards stay silent until software runs the ISA PnP isolation protocol. The protocol uses the ADDRESS port 279h, WRITE_DATA A79h and a READ_DATA port that software picks. Without it they never answer at all, and they are probably the most common card a user will plug in.
-
-**To do:** isolation, reading each card's resource data, and assigning ports, IRQ and DMA, in core as a module on `isa8888_backend`. Driver, it8dos and DOSBox-X then use it.
-
-**To find out first:** whether 279h and A79h reach the bus through the IT8888's windows. They sit outside the alias block, and A79h is an alias of 279h on 10-bit decode. Also which READ_DATA port fits inside a window.
-
-## Recovery without a power-off
+## Other emulators
 
 Added 2026-12-20.
 
-**Why:** today a wedge or a slow access ends in "power off before the next run". On the ASM1083, a hot reset from the root port (0:28.1 3Eh bit 6) brought the bridge back with default registers. After it, writing 18h and running `bridge-open` restored it (asm1083.md).
+**Why:** the DOSBox-X glue is thin over the core bridge (`cards/isa8888_bridge.c`).
 
-**To do:** the driver, when it detects a wedge, resets the path, puts the bridges and the IT8888 back, and runs setup again without a reboot.
+**To do:** a second front end, for 86Box or PCem, on the same bridge and backends. It also tests that the core has no DOSBox-X assumptions left in it.
 
-**To check first:**
-- Whether the IT8888 and the ISA card come back cleanly after a secondary reset.
-- Whether the default init then counts as the second init in one boot that froze the PC.
-- What Windows does when a device under a bridge disappears and comes back.
+## Linux driver
+
+Added 2026-12-20.
+
+**Why:** `hw/service_hw.c` was built so that DOS and later Linux need no IPC: a platform fills in `isa8888_platform` (port I/O, config space, clock, DMA buffer) and gets the same bus cycles as Windows.
+
+**To do:**
+- A Linux kernel module, or a user-space tool with `ioperm`/`iopl` and a DMA buffer, on that contract.
+- The card modules and the DOSBox-X bridge on Linux, on the same core.
 
 ## 16-bit cards and ISA bus masters
 
@@ -158,120 +329,44 @@ Added 2026-12-20.
 
 Both need ISA memory cycles (see 16-bit cards above).
 
-## Linux driver
+## Several ISA8888 cards, and motherboards with an IT8888 on board
 
-Added 2026-12-20.
+**Why:** one PC with more than one ISA8888, or an old board whose chipset has an IT8888 soldered on, should just work.
 
-**Why:** `hw/service_hw.c` was built so that DOS and later Linux need no IPC: a platform fills in `isa8888_platform` (port I/O, config space, clock, DMA buffer) and gets the same bus cycles as Windows.
-
-**To do:**
-- A Linux kernel module, or a user-space tool with `ioperm`/`iopl` and a DMA buffer, on that contract.
-- The card modules and the DOSBox-X bridge on Linux, on the same core.
-
-## Hardware regression runs
-
-Added 2026-12-20.
-
-**Why:** each core change tonight was checked on the card by hand: floppy READ ID, a write test, a full image, and a `bridge-path` diff against the old log.
-
-**To do:** one testkit script on the card machine that runs a fixed set and compares against known-good results:
-- floppy READ ID, write test and image hash;
-- GUS DDMA upload and verify;
-- NE2000 PROM read;
-- `bridge-path` and `state` diffs.
-
-It reports pass or fail, and every core change gets a run. Cards that aren't fitted are skipped, not failed.
-
-## Other emulators
-
-Added 2026-12-20.
-
-**Why:** the DOSBox-X glue is thin over the core bridge (`cards/isa8888_bridge.c`).
-
-**To do:** a second front end, for 86Box or PCem, on the same bridge and backends. It also tests that the core has no DOSBox-X assumptions left in it.
-
-## Sleep, hibernate and Fast Startup
-
-Added 2026-12-20.
-
-**Why:** a Fast Startup resume already trips the "reinstalled after this power-on" preflight. After a resume, the IT8888 and the bridges may have lost their setup, or kept it, and neither the driver nor the tools know which.
+**What exists:** the path code already copes with servers that have several root buses (DL380 Gen10, one per socket). It finds the IT8888's root bus from Plug and Play, reads that root bus's I/O ranges and picks the alias block that root bus owns (it8888ctl `bridge-path`, `alias`; core `hw/pci_path.c` `isa8888_path_pick_alias`). Multiple cards extend that work.
 
 **To do:**
-- The driver detects a resume.
-- It checks the IT8888 and the path read-only.
-- It then either sets up again (if one init per boot still holds) or refuses card access with a clear message.
-- Document the recommended setting: Fast Startup off.
 
-## Release for end users
+- The driver and the tools handle N devices: one alias block per card, no overlaps, each card on its own root bus range where needed.
+- `it8888ctl` and DOSBox-X choose a card (by location or serial), with one as the default.
+- On-board IT8888s: no PCIe-to-PCI bridge above it, so the path may be just the host bridge. The IT8888 may also be the board's subtractive decoder, or sit next to an onboard ISA bridge. Find a board to test on first.
+- Up to 8 ISA slots per card: what the bus can drive electrically, and how the driver lists what is in each slot.
 
-Added 2026-12-20.
+## ISA over LPC
 
-**Why:** today installing means test-signing mode and a self-made certificate (`install_rebuild_it8888vdma_signed.ps1`).
+**Why:** LPC-to-ISA adapters (the community "dISAppointment" board on the TPM header) give ISA slots on boards with no PCI slot. Our software stack could serve them too: the card modules, DOSBox-X bridge and DOS tools, on a different bus backend.
 
-**To do:**
-- A properly signed driver package (attestation signing).
-- An installer that sets the DMA channel allow mask default.
-- The card control app (below).
-- A short user guide for each supported card.
+**To find out first:**
+- **DMA:** LPC DMA uses LDRQ#. Forum reports say recent Intel chipsets dropped it, and some boards no longer expose LPC at all (SPI TPM). These reports are unverified.
+- **Backend:** what a backend for an LPC bridge needs, in place of the IT8888's DDMA and config space. The card modules above `isa8888_backend` should not need to change.
 
-## Card control app: taskbar icon and volume control
+## Direct DMA and IRQs on ICH5 boards (low priority, to investigate)
 
-Added 2026-12-14.
+Added 2026-12-22.
 
-Grown into a full design on 2026-12-20: [CONTROL_PANEL.md](CONTROL_PANEL.md) (skinned, portable, the same core-and-thin-layers architecture as the driver).
+**Why:** on some older chipsets the card's DMA and interrupts might reach the PC directly, with no DDMA translation and no polling. DOS games could then program the chipset's own DMA controller as they do on a real ISA PC.
 
-**Why:** a small program for users of the it8888vdma driver: a taskbar (tray) icon that manages the card. When the card behind the IT8888 is a sound card, it also gives volume sliders or boxes for the card itself.
+**What exists:**
 
-For now everything stays stock: no mixer writes, and the games keep their shipped volumes. Line-in recordings measured the card's FM music 3 to 14 dB under its digital effects (SB_STEP_TEST_REVIEW.md (research repo) 42f-42g). But the speakers in use are poor, so it isn't clear how much of what was heard is the card and how much the speakers. Instead of fixed per-game or per-card values, users get a control.
+- The DOS test machine: a PCI-only Nixsys board with an ICH5 (82801EB) and a Celeron. The board model is unknown.
+- The [ICH5 datasheet](https://www.recomb-omsk.ru/published/SC/html/scripts/doc/82801eb-82801er-io-controller-hub-5.pdf) lists PC/PCI DMA with two request/grant pairs, and serial interrupts.
+- The IT8888 has the matching pins. On the rev 0 card, PPDGNT# is on J6 and PPDREQ# on J7. SERIRQ goes only to its pull-up, R17.
+- PC/PCI DMA is off in the IT8888 setup today (cfg48).
 
-**Scope, first cut:**
+**To find out first:**
 
-- **Status in the tray:**
-  - the card found (IT8888 link, windows, which card profile);
-  - the driver loaded or not;
-  - whether DOSBox-X or a tool has the driver open.
-- **DMA channel allow mask** (added 2026-12-17): show the driver's `ChannelAllowMask`, set it, and warn when it does not fit the card.
-  - Today it is `tests\set_channel_mask.ps1`: 0A (channels 1 and 3, PicoGUS) by default, 0E with the floppy controller (DMA 2). It is read once at driver start, so a change needs a full power-off.
-  - Warn when the mask allows a channel the fitted card profile does not drive: an allowed channel whose DREQ floats froze the bus (rule 3). The usual case is 0E left set after the floppy controller is swapped for the PicoGUS.
-  - Warn the other way too: the card profile needs a channel the mask refuses (the floppy controller with 0A gives "DDMA arm refused" in DOSBox-X).
-  - The value is stored per device instance (`Enum\<instance>\Device Parameters`), so it goes back to the default when the ISA8888 moves to another slot or adapter. Seen on 2026-12-17 on the move from the IT8893 slot to the ASM1083 adapter. The app should say so when it finds a new instance.
-- **For Sound Blaster cards** (sb20-picogus): sliders for FM (mixer 26h), voice (04h) and master (22h, if the card build honours it). Each control steps 3 dB per nibble, from the PicoGUS v4.1.1 table, with a "card default" button that puts back the power-on values (04h EEh, 26h EEh, 22h FFh).
-- **Where the values live:** saved to the card profile's `Levels` (testkit\cards\<card>.psd1), or the app's own settings. The bridge writes them once at start with the card idle, the path proven 2026-12-13. An empty `Levels` means nothing written, which is today's default.
-- **Later:** a GUS (gus-picogus) page with the matching controls.
-
-**Safety rules to settle before building:**
-
-- Only one opener of the driver at a time. While DOSBox-X has it, the app must not open the card. A live change would go through the bridge itself, queued between guest accesses:
-  - save and restore the game's 224h index (the bridge tracks it as `sb_mix_idx`);
-  - a read after each write (no back-to-back card writes).
-- Until a tool stage proves a mixer write in the middle of a transfer on the card, "live" means: applied at the next start, or with the card idle.
-- Games that write the mixer themselves (SB Pro and later; none in the current SB 2.0 set) are logged by the bridge as "SB mixer write by the game". The app's levels would apply on top of these as a scale, decided once such a game is tested.
-
-**Tools already there for it:**
-
-- it8888ctl `sb-step-test 2 mixdump=1 [mixset=RR:VV,...]` reads or sets the mixer with the card idle.
-- dev_sb.ps1 `-MixerFm`/`-MixerVoice`.
-- tools\audiocap (record and levels.ps1) to measure with line-in.
-
-## Runtime DMA channel allow mask (to investigate)
-
-Part of the autoconfiguration goal above.
-
-Added 2026-12-20.
-
-**Why:** today the driver reads `ChannelAllowMask` once at start, so every mask change needs `tests\set_channel_mask.ps1` and then a full power-off. The stored value is also lost silently:
-- A reinstall can reset it, and so can moving the ISA8888 to another slot or adapter (a new device instance).
-- On 2026-12-20 the mask was back at 0A after a drive swap. DOSBox-X then logged "DDMA arm (ISA->RAM) refused", and `it8888ctl state` showed "channel allow mask 0A; refused: channel 1".
-
-**Idea, not decided:**
-- A driver call (`IOCTL_IT8888_SET_CHANNEL_MASK`, it8888ctl `chmask 0x0E [persist=1]`) that changes the mask with no restart.
-  - Refused while a channel is armed or abandoned.
-  - Channel 4 (cascade) always dropped.
-  - `persist=1` also writes the registry value.
-- `dev_floppy.ps1`, and DOSBox-X with `card = fdc`, enable channel 2 themselves at start, and maybe drop back afterwards.
-- A default `ChannelAllowMask` in the INF (HKR AddReg), so a reinstall keeps a known value.
-
-**To check first:**
-- Whether changing the mask at runtime is safe in every state. The mask touches no card register; the rule 3 hazard (unmasking a channel whose DREQ floats) happens at DDMA_ARM. Confirm that nothing else reads the mask at an awkward moment (GET_STATE, the auto-finish path).
-- Who may change it: any opener, or only when nobody else has the driver open.
-- How this fits the card control app's mask page above. It may be the same feature, with the app as its front end.
+- Whether the board brings these signals out: an SB-LINK or PC/PCI header for DMA, a TPM or LPC header for SERIRQ. The second PC/PCI pair shares its pins with REQ5#/GNT5#, so the board may use it for a PCI slot.
+- Pinout and signal voltages, before any wire goes on.
+- Whether the BIOS sets up PC/PCI DMA and serial interrupts, or it8dos has to.
+- Whether SERIRQ timing works from a PCI slot, since it follows the PCI clock.
+- Whether game ports such as 220h reach the PCI slot under DOS.

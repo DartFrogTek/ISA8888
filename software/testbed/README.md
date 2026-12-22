@@ -11,4 +11,6 @@ Test programs, disk images, and card and program profiles, the same for every em
 | `mkdisk.ps1` | raw FAT16 hard disk image from a disk profile, no emulator needed |
 | `cards/`, `programs/` | card and program profiles |
 | `testkit.ps1`, `sb_games.ps1` | profile loading and per-game sound setup, used by the runners |
+| `regress.ps1` | one regression run on the real card, compared with known-good results (`regress/`, not in git) |
+| `tla/` | TLA714 logic analyzer captures from the dev PC ([README](tla/README.md)) |
 | `cache/`, `byo/`, `out/` | downloads, your own files, built images (not in git) |

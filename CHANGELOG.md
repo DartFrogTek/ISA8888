@@ -5,6 +5,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions: [Semantic Ver
 ## [Unreleased]
 
 ### Added
+- `software/testbed/tla/` (2026-12-22): start and stop captures on the TLA714 logic analyzer from the dev PC and get the data back, over the network ([README](software/testbed/tla/README.md)). First run on the TLA passed on 2026-12-22.
+- `software/testbed/regress.ps1` (2026-12-22): one regression run on the real card (floppy, GUS or NE2000), compared with this PC's known-good results ([testbed](docs/isa8888/testbed.md)). `dev_gus_doom.ps1 -SetupOnly` does only the card setup, for it. Tested with a simulated it8888ctl; not yet run on the card.
 - Repository created from the research repository (DartFrogTek/PCIe-PCI-ISA): Windows 10 KMDF driver (it8888vdma) and it8888ctl, floppy driver (dftfdc), DOS tool (it8dos), portable bridge core with win32 and simulator backends, DOSBox-X bridge, testbed with card and program profiles.
 - `software/emulators/dosbox-x/build.ps1`: pinned DOSBox-X submodule, hook patch, bridge copy and build in one step.
 - `software/testbed/fetch.ps1` and `catalog.psd1`: downloads redistributable test programs, checks SHA-256, and takes "bring your own" files for the rest.
@@ -48,6 +50,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions: [Semantic Ver
 - it8888ctl `aspm` and `ddma-precheck` use the root port above the IT8888 when no `rp=` is given (was 0:28.3); the precheck decodes an ASM1083 in place of the IT8893.
 
 ### Fixed
+- it8888ctl `ddma-step-test` refused to run behind an ASM1083: its preflight compared the I/O windows with the fast-decode values, and the driver stores them as slow there. It now accepts any decode speed.
 - it8dos `build.ps1` left Open Watcom on PATH in the PowerShell window, so a later `run_tests.ps1` there compiled with Watcom's `cl.exe` and failed. It now puts the environment back, and `run_tests.ps1` ignores Watcom's `cl`.
 - `service_hw` took a clock read lower than the one before as a 32-bit wrap and moved its time 71 minutes ahead; it now keeps the earlier time unless the step back is more than half the range. The it8dos PIT clock no longer steps back one tick (55 ms) when the counter reloads before the timer interrupt shows (seen in DOSBox with `-sim`).
 - it8dos wrote byte and word config registers as a read-modify-write of the whole dword, which wrote the status half of 04h back and cleared its error bits. It writes the byte or word lane only now, as the Windows driver does.

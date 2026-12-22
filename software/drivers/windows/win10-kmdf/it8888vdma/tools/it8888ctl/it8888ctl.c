@@ -4380,8 +4380,10 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
       if (inf.Cfg40 != 0x83918381u || inf.Cfg44 != 0x83B183A1u || inf.Cfg48 != 0x83D30000u ||
           inf.Cfg4C != 0x83F383E3u || inf.Cfg50 != 0x01FFF023u || inf.Cfg54 != 0x8C003F3Fu) {
         ddst_say("preflight: FAIL - cfg40-54 differ from what init writes (83918381 83B183A1 83D30000 83F383E3 01FFF023 8C003F3F)"); ok = 0; }
-      if ((uint32_t)c5c.Value != 0xE3008340u || ((uint32_t)c60.Value != 0xE4008240u && (uint32_t)c60.Value != 0xE2008240u)) {
-        ddst_say("preflight: FAIL - the I/O windows differ from the card setup (5C=E3008340, 60=E4008240 or E2008240)"); ok = 0; }
+      /* any decode speed: behind an ASM1083 the driver stores fast windows as slow (A...) */
+      if (!isa8888_cfg_pos_matches((uint32_t)c5c.Value, 0x8340, 3) ||
+          (!isa8888_cfg_pos_matches((uint32_t)c60.Value, 0x8240, 4) && !isa8888_cfg_pos_matches((uint32_t)c60.Value, 0x8240, 2))) {
+        ddst_say("preflight: FAIL - the I/O windows differ from the card setup (5C=E3008340, 60=E4008240 or E2008240; A... behind an ASM1083)"); ok = 0; }
       if (inf.DdmaBase[ch] != (ch == 1 ? 0x8390 : 0x83B0)) { ddst_say("preflight: FAIL - unexpected DDMA base for ch%u", ch); ok = 0; }
       if (!inf.Started) { ddst_say("preflight: FAIL - driver not started"); ok = 0; }
     }

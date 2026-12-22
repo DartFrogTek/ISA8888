@@ -20,6 +20,7 @@
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
+#   .\dev_gus_doom.ps1 -SetupOnly        # only the card setup (once per boot) and ASPM off; no DOSBox-X (regress.ps1)
 #   .\dev_gus_doom.ps1 -Silence          # only quiet the card (stop voices, GF1 reset)
 #   .\dev_gus_doom.ps1 -KeepAspm         # leave the root port's link power management (ASPM) as it is
 #   .\dev_gus_doom.ps1 -DryRun           # print what would run, touch nothing
@@ -52,6 +53,7 @@ param(
     [switch]$Verify,        # gus pio verify=true: read 3 bytes of each small upload back
     [switch]$ReadAfterWrite, # gus read after write=true: read base+6 after a card write before each DDMA arm and at exit (driver rule 6)
     [switch]$SkipSetup,
+    [switch]$SetupOnly,     # stop after the card setup and ASPM off
     [switch]$Silence,
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
     [switch]$NoPioWord,     # gus pio word=false: two byte writes per DRAM address
@@ -74,7 +76,7 @@ $t      = Join-Path $here "..\..\..\testbed\hdd"
 $conf   = Join-Path $here "..\conf\gus-doom.conf"
 $trace  = Join-Path $t "trace.txt"
 $log    = Join-Path $t "isa8888.log"
-$report = Join-Path $t $(if ($ReportOnly) { "report-only.txt" } else { "last-report.txt" })  # -ReportOnly never replaces the last run's report
+$report = Join-Path $t $(if ($ReportOnly -or $SetupOnly) { "report-only.txt" } else { "last-report.txt" })  # -ReportOnly and -SetupOnly never replace the last run's report
 $mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $doomDir = Join-Path $t "doom"            # mounted as C: in the guest
 $ultra  = Join-Path $doomDir "ULTRASND"    # C:\ULTRASND in the guest
@@ -84,9 +86,9 @@ function Say([string]$s) { Write-Host $s; $out.Add($s) }
 function Finish {
     if ($DryRun) { Write-Host "`n(dry run: nothing was run, no report written)"; exit }
     $out | Set-Content -Encoding UTF8 $report
-    if (-not $ReportOnly) { try { ($out -join "`r`n") | Set-Clipboard } catch {} }
+    if (-not $ReportOnly -and -not $SetupOnly) { try { ($out -join "`r`n") | Set-Clipboard } catch {} }
     Write-Host ""
-    Write-Host $(if ($ReportOnly) { "Report saved as $report" } else { "Report copied to clipboard, paste it to Claude.  (Also saved as $report)" })
+    Write-Host $(if ($ReportOnly -or $SetupOnly) { "Report saved as $report" } else { "Report copied to clipboard, paste it to Claude.  (Also saved as $report)" })
     exit
 }
 function Stamp([string]$path) { (Get-Item $path).LastWriteTime.ToString("yyyyMMdd-HHmmss") }
@@ -311,6 +313,8 @@ if (-not $Emulated -and -not $KeepAspm) {
         }
     }
 }
+
+if ($SetupOnly) { Say ""; Say "Card setup done (-SetupOnly)."; Finish }
 
 # -Silence: the same writes the bridge makes when DOSBox-X closes, and nothing
 # else: for each of the 32 voices, voice select (base+102h), reg 00h = 03h

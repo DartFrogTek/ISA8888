@@ -52,6 +52,8 @@ software/emulators/dosbox-x/sim/fakectl/
 software/testbed/cache/
 software/testbed/byo/
 software/testbed/out/
+software/testbed/regress/
+software/testbed/tla/runs/
 
 # Captures
 *.wav
