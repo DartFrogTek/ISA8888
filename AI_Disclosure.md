@@ -1,3 +1,4 @@
+# AI Disclosure
 Yes, I have used and will continue to use AI on this project. That said, it really only started writing code with me late in the process.
 
 I spent almost two years on this first: reading and posting on VOGONS, studying MindShare PCIe/PCI/ISA books and chip/motherboard datasheets, researching how ISA, PCI and DMA really work, designing and building the boards, and writing the first drivers and test code to get port I/O and DMA working on real cards. AI never wire wrapped the first prototype card I designed for me.
