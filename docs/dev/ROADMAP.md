@@ -56,7 +56,7 @@ Most of the items below serve this goal. Each one says what exists today and wha
 
 Added 2026-12-20.
 
-**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Tested against a simulated tool only; the first run on the card is still to do.
+**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Floppy passed on the card: 360K disk, two full reads with the same SHA-256, 0 retries. Still to run on hardware: GUS (rebuild it8888ctl first), NE2000, `-WriteTest`, and the bridge path compare on a second boot.
 
 **Why:** each core change on 2026-12-20 was checked on the card by hand: floppy READ ID, a write test, a full image, and a `bridge-path` diff against the old log.
 

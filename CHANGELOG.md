@@ -6,7 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions: [Semantic Ver
 
 ### Added
 - `software/testbed/tla/` (2026-12-22): start and stop captures on the TLA714 logic analyzer from the dev PC and get the data back, over the network ([README](software/testbed/tla/README.md)). First run on the TLA passed on 2026-12-22.
-- `software/testbed/regress.ps1` (2026-12-22): one regression run on the real card (floppy, GUS or NE2000), compared with this PC's known-good results ([testbed](docs/isa8888/testbed.md)). `dev_gus_doom.ps1 -SetupOnly` does only the card setup, for it. Tested with a simulated it8888ctl; not yet run on the card.
+- `software/testbed/regress.ps1` (2026-12-22): one regression run on the real card (floppy, GUS or NE2000), compared with this PC's known-good results ([testbed](docs/isa8888/testbed.md)). `dev_gus_doom.ps1 -SetupOnly` does only the card setup, for it. The floppy run passed on the card (2026-12-22); GUS and NE2000 are tested with a simulated it8888ctl only.
 - Repository created from the research repository (DartFrogTek/PCIe-PCI-ISA): Windows 10 KMDF driver (it8888vdma) and it8888ctl, floppy driver (dftfdc), DOS tool (it8dos), portable bridge core with win32 and simulator backends, DOSBox-X bridge, testbed with card and program profiles.
 - `software/emulators/dosbox-x/build.ps1`: pinned DOSBox-X submodule, hook patch, bridge copy and build in one step.
 - `software/testbed/fetch.ps1` and `catalog.psd1`: downloads redistributable test programs, checks SHA-256, and takes "bring your own" files for the rest.
