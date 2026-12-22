@@ -11,7 +11,7 @@ Once the hard parts were proven, I brought in AI to speed up development: driver
 ---
 
 The first ISA8888 prototype, designed and wired by hand. Taken mid-build after ISA side was completed.
-![Hand wired prototype mid-build](hardware/old.png)
+![Hand wired prototype mid-build](hardware/old.jpg)
 
 The first ISA8888 PCB prototype, designed and soldered by hand.
-![Prototype PCB](hardware/proto_pcb.png)
+![Prototype PCB](hardware/proto_pcb.jpg)
