@@ -7,3 +7,8 @@ Early on, AI did help me find things online, fact check things and write documen
 There's very little out there about putting ISA cards behind a modern PCIe slot, and AI can't solder a board, probe a bus or tell you why a machine just locked up. That took a lot of dead ends, bench time and human stubbornness.
 
 Once the hard parts were proven, I brought in AI to speed up development: driver and DOSBox-X code, test scripts, docs, board analysis and cleanup, and some layout revisions. I decide what gets built, and I test it on real hardware. If you want to call that AI slop, so be it, but it ignores the almost two years of human work underneath it.
+
+---
+
+The first ISA8888 prototype, designed and wired by hand. Top: the wiring side. Bottom: the IT8888F on a QFP adapter, with a Raspberry Pi Pico.
+![Hand wired prototype mid-build](hardware/old.png)
