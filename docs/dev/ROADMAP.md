@@ -46,6 +46,44 @@ The items below all serve this goal. Each one says what exists today and what to
 
 **To do:** grow it8dos from bring-up commands (`path`, `gussetup`, `gusup`) into the setup tool a DOS user runs once at boot. It should use the same core code as Windows: path, windows, DMA, card modules. Add a DOS test pass to every change that touches core, on the card and in DOSBox-X (`-sim`, `-sim:asm`).
 
+## CPU throttler for real DOS (DOSBox-X style cycles)
+
+Added 2026-12-22.
+
+**Why:** on real DOS on a modern PC, old games run far too fast. DOSBox-X already solves this with `cycles`, so the bridge needs nothing new there. This item is for games that run natively, with the card behind it8dos.
+
+**Goal:** `cycles=30000` on real DOS means the same as in DOSBox-X: about 30,000 guest instructions per millisecond. The cycles values in our program profiles then carry over as starting points.
+
+**What exists (read about, not tested here):**
+
+- [CPUSPD](https://www.vogons.org/viewtopic.php?p=863187): DOS tool, public domain source. Cache off, CPU multiplier, and chipset or CPU clock throttling. It has 8 or 16 throttle steps, not a cycles number. The listed Intel support ends at Core i Gen 4.
+- [SLOWDOWN](https://people.fjfi.cvut.cz/prochiva/12zmd/GPAD/SLOWDOWN.TXT) (Bret Johnson): a TSR that burns time in the timer interrupt. Free.
+- No existing tool found that takes an instruction budget.
+
+**Idea, not proven:** give the game an instruction budget per time slice.
+
+- A small ring 0 monitor sets a CPU performance counter to count the game's instructions only (ring 3), and to interrupt when the budget is used up.
+- The monitor then holds the game until the next slice, and tops up the budget.
+- During the hold it services the card (DMA ring, IRQ synthesis). The CPU, PCI bus and card stay at full speed. Clock throttling and cache-off slow our own code too.
+- It shares its base with the DOS port trapping for the card: a JEMM386 loadable module for real-mode games, and a DPMI host such as HDPMI for protected-mode games.
+
+**Steps:**
+
+1. Try CPUSPD on the card machine with one speed-sensitive game. This gives a baseline, and may be enough for some games.
+2. Prototype the counter with no card: a fixed loop in V86 mode, checked against the PIT for 3000, 10000 and 30000 cycles.
+3. Real-mode games, then protected-mode games.
+4. Run it with the card: GUS or SB playback with the throttle on, compared with DOSBox-X at the same cycles.
+
+**To find out first:**
+
+- **Burstiness:** a modern CPU runs a 1 ms budget in a few microseconds, then waits. Delay loops and port polling inside a slice still see a fast CPU. Find how short a slice can be before interrupt overhead and counter overshoot spoil it.
+- **Protected-mode games:** an extender that switches through VCPI leaves V86 mode, and the monitor loses control. JEMM's `NOVCPI` plus a DPMI host may avoid it. A thin VT-x/AMD-V hypervisor would cover every game, but is a much larger job.
+- **Interrupts off:** a game that runs with interrupts disabled delays the counter interrupt. Delivering it as an NMI gets through, but is harder to handle safely.
+- **Counting differences:** DOSBox-X charges a cycle for each step of a REP string instruction and extra cycles for port I/O. The CPU counter probably counts a whole REP as one instruction. Expect a correction factor per game.
+- **CPU support:** which counters Intel and AMD CPUs offer, and whether the BIOS leaves the local APIC usable in DOS.
+
+**Fallback:** if the counter interrupt doesn't work out, a fast timer interrupt that holds the game for a set share of each slice. Coarser, and tuned per CPU.
+
 ## Hardware interrupts after the circuit change
 
 **Why:** the NE2000 runs polled today, with no IRQ line. Before new PCBs are ordered, the current card gets a bodge: open-drain inverting logic on the interrupt lines.

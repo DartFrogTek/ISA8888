@@ -43,3 +43,7 @@ What works with which board revision: [compatibility](docs/isa8888/compatibility
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Card reports ("card X works / fails on board Y") are welcome as issues.
+
+## AI Disclosure
+
+See [AI_Disclosure.md](AI_Disclosure.md).
