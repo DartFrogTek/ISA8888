@@ -216,7 +216,9 @@ static void test_motor_and_swap(void)
   isa8888_floppy_stats fs;
   printf("motor off after idle, disk swap\n");
   if (rig_open(&r, "360k", 720, NULL, "360k", 0)) { fails++; return; }
+  CHECK(!isa8888_floppy_cached(r.f, 5) && isa8888_floppy_cached(r.f, 720)); /* 720: past the end, no read */
   CHECK(isa8888_floppy_read(r.f, 5, s) == ISA8888_FLOPPY_OK);
+  CHECK(isa8888_floppy_cached(r.f, 5) && isa8888_floppy_cached(r.f, 8) && !isa8888_floppy_cached(r.f, 9));
   isa8888_floppy_poll(r.f);
   isa8888_floppy_get_stats(r.f, &fs);
   CHECK(fs.motor_offs == 0);
@@ -224,6 +226,7 @@ static void test_motor_and_swap(void)
   isa8888_floppy_poll(r.f);
   isa8888_floppy_get_stats(r.f, &fs);
   CHECK(fs.motor_offs == 1);
+  CHECK(!isa8888_floppy_cached(r.f, 5));
   other = make_image(720, 99);
   CHECK(isa8888_fdc_sim_change_disk(&r.be, NULL, other, 720u * 512u, "360k") == 0);
   CHECK(isa8888_floppy_read(r.f, 5, s) == ISA8888_FLOPPY_OK && !memcmp(s, other + 5u * 512u, 512));

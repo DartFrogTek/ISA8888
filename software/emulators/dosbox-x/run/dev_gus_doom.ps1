@@ -4,6 +4,7 @@
 #   .\dev_gus_doom.ps1                   # Doom, GUS sound and music, uploads by DDMA (PIO fallback), no limit
 #   .\dev_gus_doom.ps1 -Upload pio       # uploads by PIO, never arms DMA
 #   .\dev_gus_doom.ps1 -MaxUploads 20    # stop uploading after 20
+#   .\dev_gus_doom.ps1 -UploadWait      # DOSBox-X waits for each DDMA upload (before 2026-12-23), to compare
 #   .\dev_gus_doom.ps1 -NoMusic          # sound effects only (music needs a Gravis
 #                                        # patch set, see below; without one the run
 #                                        # falls back to sound effects only)
@@ -17,6 +18,7 @@
 #   .\dev_gus_doom.ps1 -App secondreality # Future Crew's Second Reality demo
 #   .\dev_gus_doom.ps1 -App duke3d       # Duke Nukem 3D shareware 1.3D (GUS sound by DMA, music)
 #   .\dev_gus_doom.ps1 -App rott         # Rise of the Triad shareware 1.3 (GUS sound by DMA, music)
+#   .\dev_gus_doom.ps1 -Slot it8893 -FloppySlot asm1083   # and the real floppy as A:, on a second ISA8888
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
@@ -47,6 +49,7 @@ param(
     [int]$RegGap = -1,      # gus reg write gap us (default 50)
     [int]$IrqPoll = 0,      # gus irq poll us (0 = off: only the 2 ms status poll)
     [int]$VoiceWatch = 0,   # gus voice watch ms (0 = off): log streaming voices that run past their end
+    [switch]$UploadWait,    # gus upload background=false: all of DOSBox-X waits for each DDMA upload
     [switch]$NoPioDword,    # gus pio dword=off: 16-bit address + data write per byte (old path)
     [switch]$NoBatch,       # gus batch=off: one driver call per port write (old path)
     [switch]$NoSkip,        # gus pio skip=false: write every upload byte
@@ -58,6 +61,7 @@ param(
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
     [switch]$NoPioWord,     # gus pio word=false: two byte writes per DRAM address
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
+    [string]$FloppySlot = "",  # also the real floppy as A:, on this other ISA8888 (e.g. asm1083)
     [switch]$KeepAspm,      # do not turn the root port's ASPM off
     [switch]$KeepGameConfig, # -App duke3d/rott: leave the game's sound config as it is (default: set it to UltraSound)
     [switch]$ReportOnly,    # only write the report from the existing isa8888.log and trace.txt (runs nothing)
@@ -171,6 +175,8 @@ if (-not $isa.Ok) { Say $isa.Why; Finish }
 if ($isa.Text) { Say $isa.Text }
 $no = Protect-IsaCard $ctl $isa
 if ($no) { Say $no; Finish }
+
+if ($FloppySlot -and $Emulated) { Say "-FloppySlot needs the bridge: leave out -Emulated (dev_floppy.ps1 runs the floppy alone)."; Finish }
 
 # Card setup, once per boot.
 # Power-on identity (2026-12-12): the newest Kernel-Boot event 27, written at
@@ -383,6 +389,16 @@ foreach ($f in @($trace, $log)) {
     }
 }
 
+# The floppy on the other ISA8888 (its own once-per-boot setup: dev_fdc_readid.ps1).
+$floppyArgs = @()
+if ($FloppySlot -and -not $DryRun) {
+    $fl = Select-IsaFloppy $ctl $FloppySlot $isa $boot
+    if (-not $fl.Ok) { Say $fl.Why; Finish }
+    Say $fl.Text
+    Say "A program waits for the floppy (about 4 s for the first read, 0.3 s per track); its sound goes on."
+    $floppyArgs = $fl.Args
+}
+
 # DOSBox-X.
 $dbArgs = @("-conf", $conf,
             "-set", "log logfile=$log",
@@ -395,6 +411,7 @@ if ($Emulated) {
                  "-set", "gus gusirq=5", "-set", "gus gusdma=1", "-set", "gus ultradir=C:\ULTRASND")
 }
 if ($RegGap -ge 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus reg write gap us=$RegGap"); Say "Voice register write gap: $RegGap us (-RegGap)" }
+if ($UploadWait -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus upload background=false"); Say "DOSBox-X waits for each DDMA upload (-UploadWait)" }
 if ($NoPioDword -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio dword=false"); Say "32-bit upload writes OFF (-NoPioDword)" }
 if ($NoBatch -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus batch=off"); Say "Batched uploads OFF (-NoBatch)" }
 if ($NoSkip -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio skip=false"); Say "Skip of unchanged bytes OFF (-NoSkip)" }
@@ -406,6 +423,7 @@ if ($IrqTrace -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq trace
 if ($Emulated) {} elseif ($NoPioWord) { $dbArgs += @("-set", "isa8888 gus pio word=false"); Say "16-bit address writes OFF (-NoPioWord)" }
 else { $dbArgs += @("-set", "isa8888 gus pio word=true"); Say "16-bit address writes on (default)" }
 if ($MaxUploads -gt 0) { $dbArgs += @("-set", "isa8888 gus dma max uploads=$MaxUploads") }
+$dbArgs += $floppyArgs
 if ($Music) { $dbArgs += @("-c", "SET ULTRADIR=C:\ULTRASND") }
 if ($App) {
     # The program's folder is D: (C: stays the Doom folder from gus-doom.conf).

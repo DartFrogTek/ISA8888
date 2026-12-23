@@ -318,9 +318,18 @@ static void r6_police(sim *s);
 static uint32_t g_rwlog[1u << 16];   /* every card access in order: bit 31 = read */
 static unsigned g_rwlog_n;
 static int g_rwlog_on;
+/* gus_async: the host's job thread.  The job runs when somebody waits for it
+   or when the test says so (job_run); a card access of the rest of the bridge
+   while it is due is counted. */
+static void (*g_job_fn)(void *);
+static void *g_job_arg;
+static int g_job_in;
+static unsigned g_job_starts, g_job_cross;
 static int b_port_read(void *c, uint16_t port, uint8_t *val) {
   sim *s = (sim *)c;
   uint16_t p = (uint16_t)(port - ALIAS);
+  if (g_job_fn && !g_job_in)
+    g_job_cross++;
   if (g_rwlog_on && g_rwlog_n < (1u << 16))
     g_rwlog[g_rwlog_n++] = 0x80000000u | ((uint32_t)port << 8);
   police_io(s, port);
@@ -433,6 +442,8 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
   if (g_rwlog_on && g_rwlog_n < (1u << 16))
     g_rwlog[g_rwlog_n++] = ((uint32_t)port << 8) | val;
   uint16_t p = (uint16_t)(port - ALIAS);
+  if (g_job_fn && !g_job_in)
+    g_job_cross++;
   police_io(s, port);
   if (s->card == ISA8888_CARD_SB && s->s_playing && !g_exiting) {
     if (g_gio) {
@@ -698,8 +709,34 @@ static int make_ring;             /* sb ring = true, backend has ddma_arm_ring *
 static int make_gus_r6;           /* gus read after write */
 static int make_mixrestore;       /* sb mixer restore */
 static int make_0e;               /* sb mixer 0e restore */
+static int make_async;            /* gus upload background, with a host that has a job thread */
 static int make_steer = -1;       /* sb clock steer: 0/1, -1: g_steer_all */
 static int g_steer_all;           /* `test_bridge steer`: every test with sb clock steer on */
+
+static int h_job_start(void *c, void (*fn)(void *), void *arg) {
+  (void)c;
+  if (g_job_fn)
+    g_job_cross++; /* one at a time */
+  g_job_fn = fn;
+  g_job_arg = arg;
+  g_job_starts++;
+  return 0;
+}
+static void job_run(void) {
+  void (*fn)(void *) = g_job_fn;
+  if (!fn)
+    return;
+  g_job_in = 1;
+  fn(g_job_arg);
+  g_job_in = 0;
+  g_job_fn = NULL;
+}
+static int h_job_done(void *c, int wait) {
+  (void)c;
+  if (wait)
+    job_run();
+  return g_job_fn == NULL;
+}
 
 static isa8888_bridge *make(sim *s, int card, const char *ports) {
   isa8888_config cfg;
@@ -761,6 +798,13 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   host.dma_set = h_dma_set;
   host.mem_read = h_mem_read;
   host.log = h_log;
+  if (make_async) {
+    cfg.gus_async = 1;
+    host.job_start = h_job_start;
+    host.job_done = h_job_done;
+    g_job_fn = NULL;
+    g_job_starts = g_job_cross = 0;
+  }
   return isa8888_create(&cfg, &be, &host);
 }
 
@@ -1130,6 +1174,154 @@ static void test_gus_kick_order(void) {
   isa8888_destroy(br);
   free(s);
 }
+/* gus upload background: the guest runs on between the kick and the finish */
+static isa8888_bridge *async_make(sim *s) {
+  isa8888_bridge *br;
+  unsigned i;
+  make_async = 1;
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  make_async = 0;
+  if (!br)
+    return NULL;
+  for (i = 0; i < 32; ++i) { /* the first 32 uploads always block */
+    program_8237(s, 0x20000, 256, 0);
+    gus_kick(br, 0x01);
+  }
+  CHECK(g_job_starts == 0 && s->finishes == 32, "the first 32 uploads block (%u jobs)", g_job_starts);
+  CHECK(guest_sees_tc(br), "TC after the first 32");
+  s->dram_n = 0;
+  return br;
+}
+
+static void test_gus_async(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br = async_make(s);
+  isa8888_stats st;
+  uint32_t i, phys = 0x3C000, raised;
+  uint64_t t0;
+  printf("GUS uploads in the background\n");
+  CHECK(br != NULL, "create");
+  for (i = 0; i < 0x4000; ++i)
+    s->ram[phys + i] = (uint8_t)(i * 13 + 5);
+
+  /* IRQ-driven, as Doom's: kick, go on, IRQ */
+  program_8237(s, phys, 512, 0);
+  raised = s->irq_raised;
+  isa8888_io_write(br, 0x343, 0x41);
+  t0 = s->now;
+  isa8888_io_write(br, 0x345, 0xA9);
+  CHECK(g_job_starts == 1 && s->armed && s->now - t0 < 3000u, "the kick returns at once (%u us)", (unsigned)(s->now - t0));
+  CHECK(!s->dma.tc && !s->dma.masked && s->irq_raised == raised, "no TC, no IRQ yet");
+  isa8888_tick(br);
+  isa8888_poll_irq(br);
+  memset(s->ram + phys, 0xEE, 512); /* the buffer was taken at the kick */
+  /* a volume change and a selection held back meanwhile */
+  isa8888_io_write(br, 0x342, 5);
+  isa8888_io_write(br, 0x343, 0x00);
+  isa8888_io_write(br, 0x345, 0x03);
+  isa8888_io_write(br, 0x343, 0x44);
+  CHECK(g_job_cross == 0 && s->armed && s->g_stops == 0, "nothing reaches the card during the upload (%u)", g_job_cross);
+  job_run();
+  CHECK(!s->armed && s->irq_raised == raised, "finished by the job, the guest's side comes with the tick");
+  isa8888_tick(br);
+  CHECK(s->irq_raised == raised + 1 && s->dma.tc && s->dma.masked, "TC and IRQ at the tick");
+  CHECK(s->g_vsel == 5 && s->g_vctrl[5] == 0x03 && s->g_reg == 0x44, "held writes sent in order, selection as the guest left it (%02X)", s->g_reg);
+  CHECK(s->dram_n == 512 && s->dram[0] == 5 && s->dram[511] == (uint8_t)(511 * 13 + 5), "DRAM as at the kick");
+  CHECK(isa8888_io_read(br, 0x246) & 0x80, "status shows DMA TC");
+  CHECK(guest_sees_tc(br), "41h shows TC");
+  CHECK(s->max_tc_gap <= 1000u, "finish within one poll of TC (%u us)", (unsigned)s->max_tc_gap);
+
+  /* a guest read waits for the end */
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x01);
+  isa8888_io_write(br, 0x343, 0x44);
+  isa8888_io_write(br, 0x343, 0x41);
+  CHECK(isa8888_io_read(br, 0x345) & 0x40, "a 41h read right after the kick waits and shows TC");
+  CHECK(g_job_fn == NULL && g_job_cross == 0, "the read came after the finish");
+
+  /* a kick during an upload: the first ends first, 2 ms gap kept */
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x01);
+  i = s->finishes;
+  isa8888_io_write(br, 0x343, 0x41);
+  CHECK(s->finishes == i, "a selection of 41h alone does not wait");
+  s->dma.masked = 1;
+  isa8888_dma_mask_event(br, 1, 1);
+  CHECK(s->finishes == i + 1, "masking the channel waits for the end");
+  program_8237(s, phys + 0x1000, 512, 0);
+  gus_kick(br, 0x01);
+  CHECK(g_job_fn != NULL && s->armed, "the second upload runs");
+  gus_kick(br, 0x00);
+  CHECK(!s->armed && g_job_fn == NULL && s->g_ctrl == 0x00, "a 41h write waits for the end, then goes out");
+  CHECK(guest_sees_tc(br), "TC");
+  CHECK(s->min_finish_to_arm >= 2000u, "2 ms from a finish to the next arm (%u us)", (unsigned)s->min_finish_to_arm);
+
+  /* the 8237 set up anew without a mask: left as the guest wrote it */
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x01);
+  program_8237(s, phys + 0x1000, 300, 0);
+  job_run();
+  isa8888_tick(br);
+  CHECK(!s->dma.masked && s->dma.cur_count == 299 && !s->dma.tc, "a new 8237 setup is not advanced");
+  gus_kick(br, 0x01);
+  CHECK(guest_sees_tc(br) && s->dma.masked, "and is what the next upload sends");
+
+  /* more writes than the queue holds: they all arrive */
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x01);
+  isa8888_io_write(br, 0x343, 0x43);
+  isa8888_io_write(br, 0x344, 0x00);
+  isa8888_io_write(br, 0x345, 0x10);
+  isa8888_io_write(br, 0x343, 0x44);
+  isa8888_io_write(br, 0x345, 0x02);
+  isa8888_io_write(br, 0x343, 0x43);
+  for (i = 0; i < 300; ++i) {
+    isa8888_io_write(br, 0x344, (uint8_t)i);
+    isa8888_io_write(br, 0x347, (uint8_t)(i ^ 0x3C));
+  }
+  CHECK(g_job_fn == NULL, "a full queue waits for the end");
+  for (i = 0; i < 256; ++i)
+    if (s->gdram[0x21000u + i] != (uint8_t)((i < 44 ? i + 256 : i) ^ 0x3C))
+      break;
+  CHECK(i == 256, "all pokes arrived in order (%u)", (unsigned)i);
+
+  /* GF1 reset during an upload */
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x21);
+  isa8888_io_write(br, 0x343, 0x4C);
+  CHECK(s->armed, "still running");
+  isa8888_io_write(br, 0x345, 0x00);
+  CHECK(!s->armed && s->g_reg == 0x4C, "a GF1 reset waits for the end");
+  isa8888_tick(br);
+  CHECK(!s->irq_line, "and clears the upload's IRQ");
+
+  /* no TC: the timeout runs in the job, then PIO */
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x01);
+  s->g_dma_active = 0; /* the card stops asking */
+  job_run();
+  isa8888_tick(br);
+  CHECK(!s->armed && guest_sees_tc(br), "no TC: finished, guest gets TC");
+  i = s->arms;
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x01);
+  CHECK(s->arms == i && g_job_fn == NULL, "then PIO");
+  isa8888_get_stats(br, &st);
+  CHECK(st.ddma_timeouts == 1 && st.gus_async_uploads == g_job_starts && st.gus_async_joins >= 5,
+        "stats: %u background, %u waited for", (unsigned)st.gus_async_uploads, (unsigned)st.gus_async_joins);
+  CHECK(g_job_cross == 0 && violations(s) == 0, "no card access crossed an upload (%u), rule violations", g_job_cross);
+  isa8888_destroy(br);
+
+  /* closed during an upload */
+  br = async_make(s);
+  program_8237(s, phys, 512, 0);
+  gus_kick(br, 0x21);
+  CHECK(s->armed, "running");
+  isa8888_destroy(br);
+  CHECK(!s->armed && g_job_fn == NULL && g_job_cross == 0 && violations(s) == 0, "destroy waits for the end");
+  free(s);
+}
+
 /* gus upload = pio: same DRAM as a DDMA upload, and nothing DMA-ish on the
    hardware. */
 static void guest_w16(isa8888_bridge *br, uint8_t reg, uint16_t v) {
@@ -4005,6 +4197,7 @@ int main(int argc, char **argv) {
   test_port_syntax();
   test_gus();
   test_gus_kick_order();
+  test_gus_async();
   test_gus_pio();
   test_gus_pio_fast();
   test_gus_pio_sizes();

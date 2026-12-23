@@ -1,6 +1,6 @@
 # DOSBox-X bridge
 
-Passes one ISA card's port I/O, 8237 DMA and IRQ from a game running in DOSBox-X to the real card behind the ISA8888, through the Windows driver. With `card = fdc` it instead makes the floppy drive on the card's FDC a read-only A: that DOSBox-X reads from the real disk as it runs (`run/dev_floppy.ps1`). Build and run: [docs/isa8888/dosbox-x.md](../../../docs/isa8888/dosbox-x.md).
+Passes one ISA card's port I/O, 8237 DMA and IRQ from a game running in DOSBox-X to the real card behind the ISA8888, through the Windows driver. With `card = fdc` it instead makes the floppy drive on the card's FDC a read-only A: that DOSBox-X reads from the real disk as it runs (`run/dev_floppy.ps1`). With `floppy = true` it does both, each on its own ISA8888. Build and run: [docs/isa8888/dosbox-x.md](../../../docs/isa8888/dosbox-x.md).
 
 | Path | What | License |
 | --- | --- | --- |

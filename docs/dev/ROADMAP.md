@@ -13,7 +13,7 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 1. [Hardware regression runs](#hardware-regression-runs): catches breakage from every item below.
 2. [TLA714 captures from the dev PC](#tla714-captures-from-the-dev-pc): shows the real bus cycles around a failure, so every item below is easier to debug.
 3. [Hardware interrupts after the circuit change](#hardware-interrupts-after-the-circuit-change): the result decides what goes on the new PCBs, so it comes before ordering them.
-4. [Several ISA8888 cards](#several-isa8888-cards): moved up on 2026-12-23, while the interrupt parts are late. First run with two cards passed the same day. Left: both cards in one DOSBox-X.
+4. [Several ISA8888 cards](#several-isa8888-cards): moved up on 2026-12-23, while the interrupt parts are late. First run with two cards passed the same day. Both cards in one DOSBox-X passed the same day.
 5. [Runtime DMA channel allow mask](#runtime-dma-channel-allow-mask): ends the power-off after each mask change. Written with the item above. The two-card run used a separate mask for each card (04 and 0A); changing it at runtime still needs its own check.
 6. [Sleep, hibernate and Fast Startup](#sleep-hibernate-and-fast-startup): start with the resume check that refuses card access; setting up again can wait.
 
@@ -115,13 +115,14 @@ Added 2026-12-22.
 
 ## Several ISA8888 cards
 
-**Status (2026-12-23):** works on the M93p with a PicoGUS behind the IT8893 and a floppy controller behind the ASM1083. Each passed its own `regress.ps1` run, then both ran at once: a whole 360K disk with 0 retries during 40 verified PicoGUS uploads, no slow access (`two_cards.ps1`, [how to](../isa8888/testbed.md#two-isa8888-cards-in-one-pc)). One run so far. Next: both cards in one DOSBox-X.
+**Status (2026-12-23):** works on the M93p with a PicoGUS behind the IT8893 and a floppy controller behind the ASM1083. Each passed its own `regress.ps1` run, then both ran at once: a whole 360K disk with 0 retries during 40 verified PicoGUS uploads, no slow access (`two_cards.ps1`, [how to](../isa8888/testbed.md#two-isa8888-cards-in-one-pc)). One run so far. Then both in one DOSBox-X: Doom on the PicoGUS (5657 DMA uploads, no fallback) with the real floppy as A: (108 sectors, no error), no slow access ([how to](../isa8888/dosbox-x.md#a-sound-card-and-the-real-floppy-together)).
 
 **What it does:** the driver keeps separate state, a separate name and a separate 4 KB port block for each card. it8888ctl, the scripts and the DOSBox-X backend pick a card by number, root port or adapter.
 
 **Still to do:**
 
-- Both cards in one DOSBox-X, for example the sound card and the floppy controller. DOSBox-X opens one card today.
+- Doom sound effects on the PicoGUS came slightly late at times, because DOSBox-X waited about 4 ms for each DMA upload, about 83 times a second. Since 2026-12-23 the game runs on during an upload (`gus upload background`): DOSBox-X is typically 6 ms behind in Doom instead of 20 ms, and at worst 90 ms instead of 110 ms ([numbers](../isa8888/dosbox-x.md#picogus-uploads-while-the-game-runs)). Left: what causes the remaining delays, for example the card reads that still wait for an upload's end.
+- Two cards with guest ports in one DOSBox-X, for example a sound card and the NE2000. The bridge runs one today; the floppy is the exception, because its card needs no guest ports.
 - Two cards behind one bridge or root port: that bridge needs one I/O window that covers both port blocks.
 - Two cards behind one root port with automatic ASPM: each would switch the same port.
 - `driver_safety_check.ps1` for a card other than the first.
@@ -261,6 +262,13 @@ Added 2026-12-20.
 **Why:** real DOS is first-class. Fixes go in the right layer, and the core already builds as 16-bit DOS code (it8dos).
 
 **To do:** grow it8dos from bring-up commands (`path`, `gussetup`, `gusup`) into the setup tool a DOS user runs once at boot. It should use the same core code as Windows: path, windows, DMA, card modules. Add a DOS test pass to every change that touches core, on the card and in DOSBox-X (`-sim`, `-sim:asm`).
+
+**The floppy as A: on real DOS** (added 2026-12-23, asked for after DOSBox-X kept its music going during floppy reads):
+
+- A resident driver answers the BIOS disk calls (INT 13h) for A: with the floppy core (`cards/isa8888_floppy.c`) on `service_hw`. It waits with interrupts on, as a BIOS does, so music played from interrupts goes on. No multitasking is needed.
+- It does not need the port trapping that sound cards need, so it can come first.
+- To check: the floppy core's size and speed as 16-bit code, a DMA buffer that does not cross a 64 KB boundary, and disk change detection.
+- Sound cards on real DOS are the larger part: games use ports such as 240h and the PC's own DMA controller, so both have to be trapped and passed to the card (see the throttler item).
 
 ## CPU throttler for real DOS (DOSBox-X style cycles)
 

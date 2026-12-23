@@ -688,10 +688,10 @@ int isa8888_win32_open_card(const char *sel, void **handle, isa8888_card_id *id,
       snprintf(err, errlen, "cannot open %s (error %lu). Is it8888vdma installed, and is it8888ctl closed?",
                IT8888_DEVICE_DOS_NAME, (unsigned long)e);
     else if (!sel || !sel[0])
-      snprintf(err, errlen, "there are %u ISA8888 cards: %s. Say which one: set IT8888_CARD to a number, a slot such as "
-               "28.3, asm1083 or it8893 (`it8888ctl cards` lists them)", cards, list);
+      snprintf(err, errlen, "there are %u ISA8888 cards: %s. Say which one with a number, a slot such as 28.3, asm1083 or it8893: "
+               "IT8888_CARD, it8888ctl card=, or slot in DOSBox-X's [isa8888] (`it8888ctl cards` lists them)", cards, list);
     else
-      snprintf(err, errlen, "IT8888_CARD=%.40s names %s of the ISA8888 cards here: %s (`it8888ctl cards` lists them)", sel,
+      snprintf(err, errlen, "'%.40s' names %s of the ISA8888 cards here: %s (`it8888ctl cards` lists them)", sel,
                hits ? "more than one" : "none", list);
   }
   if (cards == 0)
@@ -699,10 +699,32 @@ int isa8888_win32_open_card(const char *sel, void **handle, isa8888_card_id *id,
   return cards == 0 ? -1 : 1;
 }
 
-static int open_impl(isa8888_backend *be, char *err, size_t errlen, int no_config);
+/* the caller's selector, else IT8888_CARD, else "" */
+static const char *card_selector(const char *sel, char *buf, DWORD size) {
+  DWORD len;
+  if (sel && sel[0])
+    return sel;
+  len = GetEnvironmentVariableA("IT8888_CARD", buf, size);
+  if (len == 0 || len >= size)
+    buf[0] = 0;
+  return buf;
+}
+
+int isa8888_win32_find_card(const char *selector, isa8888_card_id *id, char *err, size_t errlen) {
+  char buf[64];
+  void *h = NULL;
+  int rc = isa8888_win32_open_card(card_selector(selector, buf, sizeof(buf)), &h, id, err, errlen);
+  if (rc == 0)
+    CloseHandle((HANDLE)h);
+  return rc;
+}
+
+void isa8888_win32_thread_high(void) {
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+}
 
 int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
-  return open_impl(be, err, errlen, 0);
+  return isa8888_win32_open_named(be, NULL, 0, err, errlen);
 }
 
 /* NE2000 (2026-12-14): two whole-PC freezes, each at the first IT8888 config
@@ -711,10 +733,10 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
    clean.  This open does no config cycle (no GET_INFO, no DDMA, cfg reads
    refused); the boot's setup is checked by the launcher's marker instead. */
 int isa8888_win32_open_no_config(isa8888_backend *be, char *err, size_t errlen) {
-  return open_impl(be, err, errlen, 1);
+  return isa8888_win32_open_named(be, NULL, 1, err, errlen);
 }
 
-static int open_impl(isa8888_backend *be, char *err, size_t errlen, int no_config) {
+int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_config, char *err, size_t errlen) {
   win32_ctx *c;
   IT8888_INFO info;
 
@@ -726,10 +748,7 @@ static int open_impl(isa8888_backend *be, char *err, size_t errlen, int no_confi
   {
     void *dev = NULL;
     char sel[64];
-    DWORD len = GetEnvironmentVariableA("IT8888_CARD", sel, sizeof(sel));
-    if (len == 0 || len >= sizeof(sel))
-      sel[0] = 0;
-    if (!c->wr || isa8888_win32_open_card(sel, &dev, &c->card, err, errlen) != 0)
+    if (!c->wr || isa8888_win32_open_card(card_selector(selector, sel, sizeof(sel)), &dev, &c->card, err, errlen) != 0)
       dev = INVALID_HANDLE_VALUE;
     c->dev = (HANDLE)dev;
   }
@@ -1033,6 +1052,16 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
 }
 int isa8888_win32_open_no_config(isa8888_backend *be, char *err, size_t errlen) {
   return isa8888_win32_open(be, err, errlen);
+}
+int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_config, char *err, size_t errlen) {
+  (void)selector; (void)no_config;
+  return isa8888_win32_open(be, err, errlen);
+}
+void isa8888_win32_thread_high(void) {}
+int isa8888_win32_find_card(const char *selector, isa8888_card_id *id, char *err, size_t errlen) {
+  (void)selector; (void)id;
+  if (err && errlen) err[0] = 0;
+  return -1;
 }
 void isa8888_win32_close(isa8888_backend *be) { (void)be; }
 uint32_t isa8888_win32_watchdog_count(const isa8888_backend *be) {

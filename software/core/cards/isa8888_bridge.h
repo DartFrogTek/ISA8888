@@ -84,6 +84,13 @@ typedef struct isa8888_config {
   uint32_t dma_min_gap_ms;   /* least host time from a finish to the next arm (0 = 2) */
   uint32_t dma_max_uploads;  /* GUS: stop arming after this many uploads (0 = no limit) */
   uint32_t dma_timeout_ms;   /* give up waiting for TC (0 = 3000) */
+  /* GUS DDMA uploads: 1 = the guest runs on during an upload, when the host has
+     job_start (2026-12-23: 83 uploads of 4 ms a second in Doom, a third of the
+     time).  The card sees the same cycles in the same order: from the kick to
+     the finish only the upload's own TC polls.  The guest's port writes wait in
+     a queue, its reads (and a full queue) wait for the end.  0 = the guest
+     stands still, as before. */
+  int gus_async;
 
   /* GUS: read the IRQ status port once every this many ticks (1 tick = 1 ms
      of emulated time).  Every read is a driver round trip, so polling every
@@ -348,6 +355,11 @@ typedef struct isa8888_host {
   void (*dma_set)(void *ctx, unsigned ch, const isa8888_dma_state *st);
   void (*mem_read)(void *ctx, uint32_t phys, uint8_t *dst, uint32_t n);
   void (*log)(void *ctx, int level, const char *msg);
+  /* Optional (gus_async): run fn(arg) once on another thread, one at a time.
+     0 = started.  fn calls the backend and may call log.  job_done: 1 once fn
+     has returned; with wait, returns only then. */
+  int (*job_start)(void *ctx, void (*fn)(void *arg), void *arg);
+  int (*job_done)(void *ctx, int wait);
 } isa8888_host;
 
 typedef struct isa8888_stats {
@@ -372,6 +384,10 @@ typedef struct isa8888_stats {
   uint32_t batches;       /* port batches sent */
   uint64_t batch_ops;     /* port writes in them */
   uint64_t batch_us;      /* time in the batch calls */
+  uint32_t gus_async_uploads; /* gus_async: uploads the guest ran on during */
+  uint32_t gus_async_joins;   /* ... of them the guest waited for in the end */
+  uint64_t gus_async_join_us; /* ... and how long */
+  uint32_t gus_async_queued;  /* guest port writes held back until an upload's end */
   uint32_t gap_waits;     /* gus reg write gap: waits */
   uint64_t gap_us;        /* and microseconds waited */
   uint64_t io_us_total;  /* wall time spent in backend port reads/writes */
@@ -506,6 +522,9 @@ int isa8888_sb_ring_tap_slot(const isa8888_bridge *br, uint64_t k, uint32_t slot
 uint32_t isa8888_sb_ring_xfer_id(const isa8888_bridge *br);
 /* sb ring debugging: the session state as text. */
 void isa8888_sb_ring_debug(isa8888_bridge *br, char *buf, unsigned n);
+/* Waits for a GUS upload that still runs (gus_async); call it before reading
+   the stats of a bridge that is about to go. */
+void isa8888_finish_upload(isa8888_bridge *br);
 void isa8888_get_stats(const isa8888_bridge *br, isa8888_stats *out);
 /* 1 while GUS uploads go by DDMA (0 after a refusal at start or a fallback). */
 int isa8888_gus_uploads_ddma(const isa8888_bridge *br);

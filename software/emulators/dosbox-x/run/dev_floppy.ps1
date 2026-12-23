@@ -3,7 +3,7 @@
 # Default (live): DOSBox-X reads the disk in the ISA8888's floppy drive
 # while it runs.  [isa8888] card = fdc: every sector DOS asks for comes from
 # the disk at that moment, over the proven DDMA channel 2 path, one track at
-# a time.  A: is read only.  DOSBox-X waits while the card reads: about 4 s
+# a time.  A: is read only.  The program waits while the card reads: about 4 s
 # for the first read (motor spin-up, recalibrate), then about 0.3 s per new
 # track.  Swap disks, then type ISAFLOP to read the new one.  ISAFLOP /S
 # shows the read counters.

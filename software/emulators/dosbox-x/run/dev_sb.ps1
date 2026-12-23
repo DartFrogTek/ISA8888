@@ -77,6 +77,7 @@ param(
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated SB 2.0 on (no card access)
     [switch]$NoDoom,
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
+    [string]$FloppySlot = "",  # also the real floppy as A:, on this other ISA8888 (e.g. asm1083)
     [switch]$KeepAspm,
     [switch]$ReportOnly,
     [switch]$DryRun
@@ -305,6 +306,19 @@ foreach ($f in @($trace, $log)) {
     }
 }
 
+# The floppy on the other ISA8888 (its own once-per-boot setup: dev_fdc_readid.ps1).
+$floppyArgs = @()
+if ($FloppySlot) {
+    if ($Emulated) { Say "-FloppySlot needs the bridge: leave out -Emulated (dev_floppy.ps1 runs the floppy alone)."; Finish }
+    if (-not $DryRun) {
+        $fl = Select-IsaFloppy $ctl $FloppySlot $isa $boot
+        if (-not $fl.Ok) { Say $fl.Why; Finish }
+        Say $fl.Text
+        Say "A program waits for the floppy (about 4 s for the first read, 0.3 s per track); its sound goes on."
+        $floppyArgs = $fl.Args
+    }
+}
+
 # DOSBox-X.  Without -CardOpl the port list is 220-22F only, and -Music turns
 # on DOSBox-X's own OPL with sbbase moved to 2A0h, so its mirrors at sbbase
 # and sbbase+8 stay off 220h.  -CardOpl adds 388-38b:8220 (the PicoGUS SB
@@ -349,6 +363,7 @@ if ($Emulated) {
     foreach ($k in $dbx.Keys) { $dbArgs += @("-set", "$k=$($dbx[$k])") }
     foreach ($k in $brg.Keys) { $dbArgs += @("-set", "isa8888 $k=$($brg[$k])") }
 }
+$dbArgs += $floppyArgs
 # the program's own DOSBox-X settings (e.g. dos ems=true for ST3 and Second Reality)
 if ($tk) { foreach ($k in @($tk.Dosbox.Keys)) { $dbArgs += @("-set", "$k=$($tk.Dosbox[$k])") } }
 if ($DoomArgs -notmatch '^[A-Za-z0-9 _.-]*$') { Write-Host "-DoomArgs: letters, digits, spaces, - _ . only" -ForegroundColor Red; exit 2 }

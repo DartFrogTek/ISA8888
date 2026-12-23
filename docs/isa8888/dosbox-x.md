@@ -39,11 +39,44 @@ The `[isa8888]` settings are documented in [`glue/isa8888.conf.example`](../../s
 
 ## The real floppy as A:
 
-`[isa8888] card = fdc` turns the floppy drive on the card's FDC (87F0h) into a read-only A: in DOSBox-X. There is no image file: each sector DOS asks for is read from the disk at that moment, a track at a time, over DDMA channel 2 (`software/core/cards/isa8888_floppy.c`, it8888ctl fdc-image's proven sequence). DOSBox-X waits while the card reads: about 4 s for the first read, then about 0.3 s per new track. A sector that keeps its CRC error after the retries reaches DOS with the bytes as read, and the DOSBox-X log names it.
+`[isa8888] card = fdc` turns the floppy drive on the card's FDC (87F0h) into a read-only A: in DOSBox-X. There is no image file: each sector DOS asks for is read from the disk at that moment, a track at a time, over DDMA channel 2 (`software/core/cards/isa8888_floppy.c`, it8888ctl fdc-image's proven sequence). A program that reads waits for it as on a real PC, about 4 s for the first read, then about 0.3 s per new track, and sound, timer and keyboard interrupts go on meanwhile (`fdc background = false`: all of DOSBox-X waits). A sector that keeps its CRC error after the retries reaches DOS with the bytes as read, and the DOSBox-X log names it.
 
 Once per boot, set the FDC's window: `it8888vdma\tests\dev_fdc_readid.ps1` (channel 2 must be in the driver's allow mask: `set_channel_mask.ps1 -Mask 0x0E`, then a power-off). Then `run\dev_floppy.ps1` starts DOSBox-X with `conf\fdc-live.conf`, mounts A: and lists it. In DOSBox-X, `ISAFLOP` reads a swapped disk, `ISAFLOP /U` unmounts and `ISAFLOP /S` shows the read counters.
 
 `.\dev_floppy.ps1 -Sim <file.img>` runs the same path on a simulated FDC that holds an image, with no card and no driver.
+
+## A sound card and the real floppy together
+
+With two ISA8888s in the PC ([testbed](testbed.md#two-isa8888-cards-in-one-pc)), one DOSBox-X can use a sound or network card on one and the real floppy as A: on the other. Passed on the M93p on 2026-12-23: Doom with sound and music on a PicoGUS in GUS mode, with a 360K disk as A:. Sound Blaster mode with the floppy has run on simulated cards only, the NE2000 with it not at all.
+
+Set up each card once per boot, then name both:
+
+```powershell
+# in software\drivers\windows\win10-kmdf\it8888vdma\tests
+.\dev_fdc_readid.ps1 -Slot asm1083
+# in software\emulators\dosbox-x\run
+.\dev_gus_doom.ps1 -Slot it8893 -FloppySlot asm1083
+```
+
+`dev_sb.ps1` and `dev_ne2k.ps1` take `-FloppySlot` too. In a conf file the same is `card = gus`, `slot = it8893`, `floppy = true` and `fdc slot = asm1083`.
+
+- The two must be different ISA8888s. If the floppy can't start, the DOSBox-X log and `ISAFLOP` say why, and the other card runs without it.
+- Music goes on while a program waits for the floppy, as on a real PC. Passed on the M93p on 2026-12-23: Scream Tracker kept playing through 6 reads of A:. The exceptions: DOSBox-X's own shell commands (`dir a:`) and the first mount make all of DOSBox-X wait, a program that plays its sound from its main loop instead of from interrupts falls silent during the wait, and in V86 or protected mode (Windows 3.x) all of DOSBox-X still waits. `ISAFLOP /S` shows how many waits were of each kind.
+- One card with guest ports at a time: a sound card and the NE2000 together are not supported.
+
+## PicoGUS uploads while the game runs
+
+A 512-byte GUS upload takes the card about 4 ms, and Doom sends about 83 a second. With `gus upload background = true` (the default) the game runs on during each one, as with a real UltraSound, and gets its interrupt at the end. The card itself sees the same accesses in the same order: between the start and the end of an upload only the bridge's own check for the end reaches it. The game's card writes in that time are held and sent at the end, and a card read waits for the end.
+
+- The first 32 uploads of a run always make DOSBox-X wait, so that each step is on disk in the trace file before the next.
+- The DOSBox-X log ends with a line that counts the background uploads, how many the game had to wait for and for how long.
+- `.\dev_gus_doom.ps1 -UploadWait` runs the old way, for a comparison.
+- Passed on the M93p on 2026-12-23: 7755 uploads in one Doom run, none without terminal count, no slow access. The effects sounded better than before. How far DOSBox-X ran behind real time in play, one run of about 90 s each:
+
+| | typical | 1 in 10 worse than | worst |
+|---|---|---|---|
+| Game waits (`-UploadWait`) | 20 ms | 45 ms | 110 ms |
+| Game runs on | 6 ms | 21 ms | 90 ms |
 
 ## Without the card
 

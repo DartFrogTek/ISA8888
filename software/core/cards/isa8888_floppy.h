@@ -74,6 +74,9 @@ isa8888_floppy *isa8888_floppy_create(const isa8888_backend *be, const isa8888_f
 /* One 512-byte sector by LBA (0-based, in the current geometry).  The first
    read brings the FDC up (about 3 s: reset, motor, two recalibrates). */
 int isa8888_floppy_read(isa8888_floppy *f, uint32_t lba, uint8_t *out512);
+/* 1 if isa8888_floppy_read of this sector needs no card access now (it is in
+   the track cache, or not on the disk). */
+int isa8888_floppy_cached(const isa8888_floppy *f, uint32_t lba);
 /* Call now and then (DOSBox-X: every 100 ms): motor off and cache drop
    after motor_off_ms with no read.  No card access otherwise. */
 void isa8888_floppy_poll(isa8888_floppy *f);

@@ -59,7 +59,7 @@ The `gus` run leaves ASPM off on the root port, as `dev_gus_doom.ps1` does. A re
 
 ## Two ISA8888 cards in one PC
 
-Passed on the M93p on 2026-12-23, with a floppy controller behind the ASM1083 and a PicoGUS in GUS mode behind the IT8893. `two_cards.ps1` read a 360K disk with 0 retries while the PicoGUS did DMA uploads: 50 verified, 40 of them during the read, slowest access 21 us. Only this pair, one run, no DOSBox-X yet.
+Passed on the M93p on 2026-12-23, with a floppy controller behind the ASM1083 and a PicoGUS in GUS mode behind the IT8893. `two_cards.ps1` read a 360K disk with 0 retries while the PicoGUS did DMA uploads: 50 verified, 40 of them during the read, slowest access 21 us. Only this pair, one run. For both in one DOSBox-X, see [A sound card and the real floppy together](dosbox-x.md#a-sound-card-and-the-real-floppy-together).
 
 Each ISA8888 gets its own driver state, its own device name and its own 4 KB port block: 8000-8FFF for the first card Windows finds, 9000-9FFF for the second. Each card has its own card setup, once per boot, and its own DMA channel mask.
 

@@ -26,6 +26,7 @@ param(
     [int]$PollUs = 0,
     [switch]$Trace,            # bridge trace file in hdd: every card access, IRQ, guest CS:IP each 100 ms
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
+    [string]$FloppySlot = "",  # also the real floppy as A:, on this other ISA8888 (e.g. asm1083)
     [switch]$NoDriver,
     [switch]$NoIdle,           # DOSBox-X "dos idle api=false": INT 2Fh AX=1680h no longer halts the CPU
     [switch]$MtcpLog,          # mTCP's own debug log: SET DEBUGGING=255, LOGFILE=C:\MTCP.LOG (hdd\net\MTCP.LOG)         # do not load NE2000.COM: you type it at the DOS prompt
@@ -75,6 +76,12 @@ Say ("drive C: = $net  (NE2000.COM {0}, DHCP.EXE {1}, PING.EXE {2})" -f $(if ($h
 
 $dlog = Join-Path $t ("ne2k-dosbox-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 $dbArgs = @("-conf", $conf, "-set", "log logfile=$dlog")
+if ($FloppySlot -and -not $DryRun) {     # the real floppy as A: on the other ISA8888
+    $fl = Select-IsaFloppy $ctl $FloppySlot $isa $boot
+    if (-not $fl.Ok) { Say $fl.Why; exit 1 }
+    Say $fl.Text
+    $dbArgs += $fl.Args
+}
 if ($NoIdle) { $dbArgs += @("-set", "dos dos idle api=false"); Say "-NoIdle: INT 2Fh AX=1680h (release time slice) does not halt the CPU" }
 if ($PollUs -gt 0) { $dbArgs += @("-set", "isa8888 ne2k irq poll us=$PollUs") }
 $tracef = Join-Path $t ("trace-ne2k-{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmmss"))

@@ -59,6 +59,17 @@ int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen);
    DDMA, isa8888_win32_cfg_read refused): card = ne2k, where a config cycle
    after NE2000 port I/O froze the PC twice (2026-12-14). */
 int isa8888_win32_open_no_config(isa8888_backend *be, char *err, size_t errlen);
+/* The same two with the card named by the caller (2026-12-23: two cards in one
+   DOSBox-X, so one environment variable is not enough).  selector NULL or
+   empty: IT8888_CARD, as above. */
+int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_config, char *err, size_t errlen);
+/* Which card a selector (NULL or empty: IT8888_CARD) means, without keeping it
+   open and with no bus cycle.  Returns as isa8888_win32_open_card. */
+/* For a thread that times its card accesses while another one keeps a CPU busy:
+   raise the calling thread's priority, so a preempted access is not taken for a
+   slow card. */
+void isa8888_win32_thread_high(void);
+int isa8888_win32_find_card(const char *selector, isa8888_card_id *id, char *err, size_t errlen);
 void isa8888_win32_close(isa8888_backend *be);
 /* Times the watchdog had to finish a transfer the emulator left armed. */
 uint32_t isa8888_win32_watchdog_count(const isa8888_backend *be);

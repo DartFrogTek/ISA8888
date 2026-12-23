@@ -89,6 +89,30 @@ function Set-IsaMark($Card, [string]$Boot, [string]$What) {
     if ($Card.Count -le 1) { $line | Set-Content (Join-Path $env:TEMP "isa8888-setup-boot.txt") }
 }
 
+# The real floppy as A: next to another card in one DOSBox-X (-FloppySlot of the
+# dev_ scripts): the ISA8888 with the floppy controller, checked, and what
+# DOSBox-X needs to be told.  $Main is the card from Select-IsaCard; it stays
+# the one in $env:IT8888_CARD.  .Args are DOSBox-X arguments.
+function Select-IsaFloppy([string]$Ctl, [string]$FloppySlot, $Main, [string]$Boot) {
+    $r = [pscustomobject]@{ Ok = $false; Why = ""; Text = ""; Card = $null; Args = @() }
+    $keep = $env:IT8888_CARD, $env:ISA8888_PICKED_IN
+    $f = Select-IsaCard $Ctl $FloppySlot
+    $env:IT8888_CARD, $env:ISA8888_PICKED_IN = $keep
+    if (-not $f.Ok) { $r.Why = "-FloppySlot: $($f.Why)"; return $r }
+    if ($f.Number -eq $Main.Number) { $r.Why = "-FloppySlot $FloppySlot is the ISA8888 this script already uses for its own card: the floppy controller needs the other one."; return $r }
+    $no = Protect-IsaCard $Ctl $f
+    if ($no) { $r.Why = $no; return $r }
+    $fs = $(if ($f.Slot) { $f.Slot } else { "$($f.Number)" })
+    if ((Get-IsaMark $f $Boot) -ne "fdc") {
+        $r.Why = "The floppy's ISA8888 is not set up this boot. Run this first (once per boot):`r`n  $PSScriptRoot\dev_fdc_readid.ps1 -Slot $fs"
+        return $r
+    }
+    $r.Ok = $true; $r.Card = $f; $r.Text = "floppy A: $($f.Text)"
+    $r.Args = @("-set", "isa8888 slot=$(if ($Main.Slot) { $Main.Slot } else { $Main.Number })",
+                "-set", "isa8888 floppy=true", "-set", "isa8888 fdc slot=$fs", "-set", "isa8888 fdc automount=true")
+    return $r
+}
+
 # The card's Windows device (the first IT8888 if the driver could not say where the card is).
 function Get-IsaPnpDevice($Card) {
     $all = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_1283&DEV_8888' })

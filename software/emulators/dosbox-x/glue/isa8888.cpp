@@ -8,7 +8,9 @@
  * All of the logic is in isa8888_bridge.c; this file only adapts it to
  * DOSBox-X (config section, I/O handlers, DmaChannel, PIC, 1 ms tick).
  *
- * card = fdc (a real floppy drive as A:) is in isa8888_fdc.cpp.
+ * card = fdc (a real floppy drive as A:) is in isa8888_fdc.cpp.  With
+ * floppy = true it runs next to the card here, on a second ISA8888: each has
+ * its own backend (driver handle, port block, DMA channel), nothing is shared.
  *
  * Files: isa8888.cpp isa8888_bridge.[ch] isa8888_backend_win32.[ch]
  *        isa8888_backend_sim.[ch] (backend=sim: a simulated card, no driver)
@@ -22,6 +24,11 @@
 #include <io.h> /* _commit */
 #endif
 #include <chrono> /* steady_clock = QueryPerformanceCounter on Windows */
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "dosbox.h"
 #include "inout.h"
@@ -44,7 +51,8 @@
 void Null_Init(Section *sec);
 
 /* isa8888_fdc.cpp: card = fdc, a real floppy drive as A: */
-void ISA8888_FDC_Start(Section_prop *section);
+void ISA8888_FDC_Start(Section_prop *section, const char *slot);
+void ISA8888_FDC_Refuse(const char *why);
 void ISA8888_FDC_Stop(void);
 void ISA8888_FDC_ShellReady(Section *);
 void ISA8888_FDC_AddConfig(Section_prop *secprop);
@@ -278,7 +286,92 @@ static void trace_line(const char *msg, bool commit = true) {
 #endif
 }
 
+/* ---- the upload thread (gus upload background) ----
+   One job at a time: the bridge's wait for a GUS upload.  While `fn` is set,
+   the job alone uses the bridge's card access. */
+struct isa_worker {
+    std::mutex m;
+    std::condition_variable cv;     /* any change of fn or quit */
+    void (*fn)(void *) = NULL;
+    void *arg = NULL;
+    bool quit = false;
+    std::vector<std::pair<int, std::string> > log; /* DOSBox-X's log and the trace are for the emulator's thread only */
+    std::thread t;
+};
+/* On the heap: a thread that still runs at exit() must not lose its mutex. */
+static isa_worker *upl = NULL;
+
+static void host_log(void *, int level, const char *msg);
+
+static void upl_main(isa_worker *w) {
+    if (!isa.sim) isa8888_win32_thread_high(); /* the finish must follow the card's TC at once */
+    std::unique_lock<std::mutex> l(w->m);
+    for (;;) {
+        w->cv.wait(l, [w] { return w->fn != NULL || w->quit; });
+        if (w->fn == NULL) return;
+        void (*fn)(void *) = w->fn;
+        void *arg = w->arg;
+        l.unlock();
+        fn(arg);
+        l.lock();
+        w->fn = NULL;
+        w->cv.notify_all();
+    }
+}
+
+static int host_job_start(void *, void (*fn)(void *), void *arg) {
+    if (upl == NULL) return -1;
+    {
+        std::lock_guard<std::mutex> l(upl->m);
+        upl->arg = arg;
+        upl->fn = fn;
+    }
+    upl->cv.notify_all();
+    return 0;
+}
+
+static int host_job_done(void *, int wait) {
+    std::vector<std::pair<int, std::string> > lines;
+    {
+        std::unique_lock<std::mutex> l(upl->m);
+        if (wait) upl->cv.wait(l, [] { return upl->fn == NULL; });
+        if (upl->fn != NULL) return 0;
+        lines.swap(upl->log);
+    }
+    for (const std::pair<int, std::string> &s : lines) host_log(NULL, s.first, s.second.c_str());
+    return 1;
+}
+
+static void upl_start(void) {
+    upl = new isa_worker;
+    try {
+        std::lock_guard<std::mutex> l(upl->m); /* upl->t is set before a job can log */
+        upl->t = std::thread(upl_main, upl);
+    } catch (...) {
+        delete upl;
+        upl = NULL;
+        LOG_MSG("ISA8888: no thread for GUS uploads: DOSBox-X waits for each one");
+    }
+}
+
+static void upl_stop(void) {
+    if (upl == NULL) return;
+    {
+        std::lock_guard<std::mutex> l(upl->m);
+        upl->quit = true;
+    }
+    upl->cv.notify_all();
+    upl->t.join();
+    delete upl;
+    upl = NULL;
+}
+
 static void host_log(void *, int level, const char *msg) {
+    if (upl && std::this_thread::get_id() == upl->t.get_id()) {
+        std::lock_guard<std::mutex> l(upl->m);
+        upl->log.push_back(std::make_pair(level, std::string(msg)));
+        return;
+    }
     /* Per-upload numbers come thousands of times a run and carry no hardware
        risk: into the trace, but without the ~6 ms disk commit. */
     trace_line(msg, level != ISA8888_LOG_STATS);
@@ -443,6 +536,7 @@ static void isa8888_stop(void) {
 static void isa8888_close_bridge(void) {
     if (isa.br) {
         isa8888_stats st;
+        isa8888_finish_upload(isa.br);
         isa8888_get_stats(isa.br, &st);
         LOG_MSG("ISA8888: %llu port reads, %llu port writes, %u DDMA transfers (%llu bytes, %u without TC, %u fallbacks to PIO), %u GUS DMA requests skipped, %u IRQs raised to the guest, %u watchdog finishes",
                 (unsigned long long)st.port_reads, (unsigned long long)st.port_writes,
@@ -550,6 +644,10 @@ static void isa8888_close_bridge(void) {
             LOG_MSG("ISA8888: GUS DRAM pokes %u, peeks %u (%u of bytes the guest had written), %u peeks gave a different value",
                     (unsigned)st.dram_pokes, (unsigned)st.dram_reads,
                     (unsigned)st.dram_reads_known, (unsigned)st.dram_read_mismatches);
+        if (st.gus_async_uploads)
+            LOG_MSG("ISA8888: GUS uploads in the background: %u, the game waited for the end of %u (%llu us in all), %u of its port writes held until the end",
+                    (unsigned)st.gus_async_uploads, (unsigned)st.gus_async_joins,
+                    (unsigned long long)st.gus_async_join_us, (unsigned)st.gus_async_queued);
         if (st.pio_uploads)
             LOG_MSG("ISA8888: %u GUS uploads by PIO (%llu bytes, %llu changed and written)",
                     (unsigned)st.pio_uploads, (unsigned long long)st.pio_bytes,
@@ -570,6 +668,7 @@ static void isa8888_close_bridge(void) {
         }
         isa8888_destroy(isa.br); /* finishes any armed channel first */
         isa.br = NULL;
+        upl_stop();
     }
     if (isa.backend_open && isa.sim) {
         isa8888_sim_stats ss;
@@ -640,16 +739,49 @@ static void isa8888_atexit(void) {
     isa8888_close_bridge();
 }
 
+/* floppy = true: the floppy drive behind another ISA8888, next to the card.
+   The two must be different ISA8888s: one driver handle owns a card at a time,
+   and the floppy's DMA channel 2 is allowed only where a floppy controller is
+   fitted.  Checked here before anything is opened for use (no bus cycle).  A
+   floppy that cannot start never keeps the card from starting. */
+static void isa8888_start_floppy_too(Section_prop *section, const std::string &slot, const std::string &fdc_slot) {
+#ifndef ISA8888_NO_DRIVER
+    if (std::string(section->Get_string("backend")) != "sim") {
+        isa8888_card_id main_id, fdc_id;
+        char err[400] = "";
+        if (fdc_slot.empty()) {
+            ISA8888_FDC_Refuse("floppy = true needs fdc slot: which ISA8888 has the floppy controller (28.1, asm1083, ...)");
+            return;
+        }
+        if (isa8888_win32_find_card(fdc_slot.c_str(), &fdc_id, err, sizeof(err)) != 0) {
+            ISA8888_FDC_Refuse(err);
+            return;
+        }
+        /* a bad slot for the card itself is reported when the card is opened */
+        if (isa8888_win32_find_card(slot.c_str(), &main_id, NULL, 0) == 0 && main_id.number == fdc_id.number) {
+            ISA8888_FDC_Refuse("slot and fdc slot name the same ISA8888: the floppy needs its own");
+            return;
+        }
+    }
+#endif
+    (void)slot;
+    ISA8888_FDC_Start(section, fdc_slot.c_str());
+}
+
 static void isa8888_start(Section *sec) {
     Section_prop *section = static_cast<Section_prop *>(sec);
     if (!section->Get_bool("enabled")) return;
 
     std::string card = section->Get_string("card");
+    /* which ISA8888 each part uses (empty: IT8888_CARD, or the only one) */
+    const std::string slot = section->Get_string("slot"), fdc_slot = section->Get_string("fdc slot");
     if (card == "fdc") {
         /* a floppy drive, not a passthrough card: no bridge, no guest ports */
-        ISA8888_FDC_Start(section);
+        ISA8888_FDC_Start(section, fdc_slot.empty() ? slot.c_str() : fdc_slot.c_str());
         return;
     }
+    if (section->Get_bool("floppy"))
+        isa8888_start_floppy_too(section, slot, fdc_slot);
     int kind = ISA8888_CARD_GENERIC;
     if (card == "gus") kind = ISA8888_CARD_GUS;
     else if (card == "sb") kind = ISA8888_CARD_SB;
@@ -705,6 +837,7 @@ static void isa8888_start(Section *sec) {
         const int gm = section->Get_int("gus min dma gap ms");
         const int mu = section->Get_int("gus dma max uploads");
         isa.cfg.dma_poll_ms = pm > 0 ? (uint32_t)pm : 0;
+        isa.cfg.gus_async = section->Get_bool("gus upload background") ? 1 : 0;
         isa.cfg.dma_min_gap_ms = gm > 0 ? (uint32_t)gm : 0;
         isa.cfg.dma_max_uploads = mu > 0 ? (uint32_t)mu : 0;
     }
@@ -776,8 +909,7 @@ static void isa8888_start(Section *sec) {
     return;
 #endif
     trace_line(kind == ISA8888_CARD_NE2K ? "opening the it8888vdma driver (NE2000: no config cycles)" : "opening the it8888vdma driver");
-    if ((kind == ISA8888_CARD_NE2K ? isa8888_win32_open_no_config(&isa.be, err, sizeof(err))
-                                   : isa8888_win32_open(&isa.be, err, sizeof(err))) != 0) {
+    if (isa8888_win32_open_named(&isa.be, slot.c_str(), kind == ISA8888_CARD_NE2K, err, sizeof(err)) != 0) {
         LOG_MSG("ISA8888: %s. Bridge not started.", err);
         return;
     }
@@ -915,11 +1047,15 @@ static void isa8888_start(Section *sec) {
     host.dma_set = host_dma_set;
     host.mem_read = host_mem_read;
     host.log = host_log;
+    host.job_start = host_job_start;
+    host.job_done = host_job_done;
+    if (kind == ISA8888_CARD_GUS && isa.cfg.gus_async && isa.cfg.gus_upload_ddma && isa.cfg.dma >= 0) upl_start();
 
     trace_line("creating the bridge (allocates the DMA buffer if DMA is on)");
     isa.br = isa8888_create(&isa.cfg, &isa.be, &host);
     if (isa.br == NULL) {
         LOG_MSG("ISA8888: could not create the bridge");
+        upl_stop();
         isa8888_stop();
         return;
     }
@@ -1000,6 +1136,15 @@ void ISA8888_AddConfigSection(void) {
                       "           set [ne2000] ne2000=false, base=300, irq=3 (the packet driver's IRQ)\n"
                       "  fdc      the floppy drive on the card's FDC (87F0h) as a read-only A:, read sector\n"
                       "           by sector from the real disk (see the fdc ... settings; ISAFLOP.COM on Z:)");
+
+    Pstring = secprop->Add_string("slot", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("Which ISA8888 the card is behind, when the PC has several: its number, its PCIe root\n"
+                      "port (28.3) or its bridge (asm1083, it8893), as `it8888ctl cards` lists them.\n"
+                      "Empty = the environment variable IT8888_CARD, or the only ISA8888.");
+
+    Pbool = secprop->Add_bool("floppy", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("With a card other than fdc: also the real floppy drive as A:, from a floppy controller\n"
+                    "behind a second ISA8888 (fdc slot). The fdc ... settings apply.");
 
     Phex = secprop->Add_hex("base", Property::Changeable::OnlyAtStart, 0);
     Phex->Set_help("Base port the guest uses for the card (0 = 240 for gus, 220 for sb, 300 for ne2k).");
@@ -1128,6 +1273,11 @@ void ISA8888_AddConfigSection(void) {
 
     Pint = secprop->Add_int("gus dma poll ms", Property::Changeable::OnlyAtStart, 1);
     Pint->Set_help("GUS upload: after the expected transfer time, read reg 41h for TC every this many ms.");
+
+    Pbool = secprop->Add_bool("gus upload background", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("GUS DDMA upload: let the game run on while the card takes the data (about 4 ms for 512 bytes).\n"
+                    "The game's card writes in that time are held and sent in order at the end; a card read waits for\n"
+                    "the end. false = all of DOSBox-X waits for each upload. The first 32 uploads always do.");
 
     Pint = secprop->Add_int("gus min dma gap ms", Property::Changeable::OnlyAtStart, 2);
     Pint->Set_help("GUS upload: least real time between finishing one DDMA transfer and arming the next.");

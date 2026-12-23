@@ -827,6 +827,16 @@ int isa8888_floppy_read(isa8888_floppy *f, uint32_t lba, uint8_t *out512)
   return rc;
 }
 
+int isa8888_floppy_cached(const isa8888_floppy *f, uint32_t lba)
+{
+  uint32_t c = 0, h = 0, s = 0;
+  if (!f)
+    return 0;
+  if (isa8888_fdc_lba_to_chs(f->g, lba, &c, &h, &s) != 0)
+    return 1;
+  return f->cache_cyl == (int)c && f->cache_head == (int)h && f->cstat[s] != CS_UNKNOWN;
+}
+
 void isa8888_floppy_poll(isa8888_floppy *f)
 {
   uint8_t m = 0;

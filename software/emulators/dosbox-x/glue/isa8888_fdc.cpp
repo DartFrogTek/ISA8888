@@ -7,9 +7,15 @@
  * (isa8888core/cards/isa8888_floppy.c), one track at a time with a
  * one-track cache.
  *
- * The emulator waits while the card reads: the first read about 3-4 s
- * (FDC reset, motor spin-up, two recalibrates), then roughly 0.3 s per
- * new track.
+ * floppy = true with another card: the same, from a second ISA8888 (fdc slot),
+ * while that card's bridge runs in isa8888.cpp.
+ *
+ * The first read takes about 3-4 s (FDC reset, motor spin-up, two
+ * recalibrates), then each new track roughly 0.3 s.  A thread of its own does
+ * the reads (2026-12-23).  The program that asked waits in its DOS or BIOS
+ * call, as on a real PC, and the machine around it goes on: timer, sound and
+ * keyboard interrupts run (fdc_wait).  Where that is not safe, and with
+ * `fdc background = false`, all of DOSBox-X waits, as before.
  *
  * Z:\SYSTEM\ISAFLOP.COM mounts, re-mounts (after a disk swap), unmounts and
  * shows the read counters.  backend = sim reads an image file through a
@@ -21,8 +27,13 @@
  *        backend the other cards use (isa8888_backend_win32.c).
  */
 #include <stdio.h>
+#include <stdlib.h> /* atexit */
 #include <string.h>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "dosbox.h"
@@ -31,6 +42,9 @@
 #include "control.h"
 #include "timer.h"
 #include "mem.h"
+#include "regs.h"
+#include "cpu.h"
+#include "callback.h"
 #include "programs.h"
 #include "bios_disk.h"
 #include "dos_system.h"
@@ -62,7 +76,184 @@ static struct {
     std::string start_err;       /* why there is no reader (ISAFLOP shows it) */
 } fdc;
 
-static void fdc_log(void *, const char *msg) { LOG_MSG("ISA8888 FDC: %s", msg); }
+/* ---- the reader thread ----
+   One read at a time.  While `job` is set, the thread alone uses fdc.f and
+   fdc.be; otherwise only the emulator's thread does. */
+
+struct fdc_job {
+    uint32_t lba = 0;
+    int rc = ISA8888_FLOPPY_FAILED;
+    bool done = false;
+    uint8_t data[512];
+};
+
+struct fdc_worker {
+    std::mutex m;
+    std::condition_variable cv;     /* any change of job, done or quit */
+    std::shared_ptr<fdc_job> job;   /* shared: DOSBox-X can throw past the one who waits */
+    bool quit = false;
+    std::vector<std::string> log;   /* DOSBox-X's log is for the emulator's thread only */
+    std::thread t;
+};
+
+/* On the heap: a thread that still runs at exit() must not lose its mutex. */
+static fdc_worker *worker = NULL;
+
+static struct {
+    bool on = true;              /* fdc background */
+    uint32_t background = 0;     /* reads the guest went on during */
+    uint32_t blocking = 0;       /* reads all of DOSBox-X waited for */
+    unsigned cb = 0;             /* the guest code that waits */
+} bg;
+
+static void fdc_log(void *, const char *msg) {
+    if (worker && std::this_thread::get_id() == worker->t.get_id()) {
+        std::lock_guard<std::mutex> l(worker->m);
+        worker->log.push_back(msg);
+    } else {
+        LOG_MSG("ISA8888 FDC: %s", msg);
+    }
+}
+
+static void fdc_log_flush(void) {
+    std::vector<std::string> lines;
+    if (worker == NULL) return;
+    {
+        std::lock_guard<std::mutex> l(worker->m);
+        lines.swap(worker->log);
+    }
+    for (const std::string &s : lines) LOG_MSG("ISA8888 FDC: %s", s.c_str());
+}
+
+static void fdc_worker_main(fdc_worker *w) {
+    if (!fdc.sim) isa8888_win32_thread_high();
+    std::unique_lock<std::mutex> l(w->m);
+    for (;;) {
+        w->cv.wait(l, [w] { return w->job || w->quit; });
+        if (!w->job) return;
+        std::shared_ptr<fdc_job> j = w->job;
+        l.unlock();
+        const int rc = isa8888_floppy_read(fdc.f, j->lba, j->data);
+        l.lock();
+        j->rc = rc;
+        j->done = true;
+        w->job.reset();
+        w->cv.notify_all();
+    }
+}
+
+static bool fdc_busy(void) {
+    if (worker == NULL) return false;
+    std::lock_guard<std::mutex> l(worker->m);
+    return (bool)worker->job;
+}
+
+/* Ends the thread, after the read it is doing. */
+static void fdc_worker_stop(void) {
+    if (worker == NULL) return;
+    {
+        std::lock_guard<std::mutex> l(worker->m);
+        worker->quit = true;
+    }
+    worker->cv.notify_all();
+    worker->t.join();
+    fdc_log_flush();
+    delete worker;
+    worker = NULL;
+}
+
+/* May the guest run while this read waits?  Only when a DOS or BIOS call of a
+   real mode program is what waits: CS:IP is right behind the callback opcode
+   (FE 38 nn nn) that DOSBox-X is handling now.  Not from a timer event, the
+   menu or an I/O port handler, where the CPU can be anywhere.  Not in V86 mode
+   either: a multitasker there (Windows) could switch to another program in the
+   middle of the call. */
+static bool fdc_guest_can_run(void) {
+    extern unsigned int last_callback; /* callback.cpp: 0 = none is being handled */
+    if (!bg.on || last_callback == 0 || cpu.pmode || reg_eip < 4u || reg_eip > 0xFFFFu) return false;
+    const PhysPt p = SegPhys(cs) + reg_eip - 4u;
+    return mem_readb(p) == 0xFE && mem_readb(p + 1u) == 0x38 && mem_readw(p + 2u) == (uint16_t)last_callback;
+}
+
+/* The guest's wait: like HLT, gives up the time to the next event (a timer
+   tick, a sound IRQ), so the wait keeps real time and costs the host little.
+   CALLBACK_Idle does not: since 2024 it runs one cycle at a time. */
+static Bitu fdc_wait_cb(void) {
+    if (CPU_Cycles > 0) {
+        CPU_IODelayRemoved += CPU_Cycles;
+        CPU_Cycles = 0;
+    }
+    return CBRET_STOP;
+}
+
+/* Runs the guest's interrupts until its next event, then comes back here. */
+static void fdc_guest_step(void) {
+    if (bg.cb == 0) {
+        bg.cb = (unsigned)CALLBACK_Allocate();
+        CallBack_Handlers[bg.cb] = fdc_wait_cb;
+        CALLBACK_SetDescription(bg.cb, "ISA8888 floppy wait");
+    }
+    const PhysPt p = CALLBACK_PhysPointer((Bitu)bg.cb);
+    phys_writeb(p + 0, 0x90);
+    phys_writeb(p + 1, 0x90);
+    phys_writeb(p + 2, 0xFE);
+    phys_writeb(p + 3, 0x38);
+    phys_writew(p + 4, (uint16_t)bg.cb);
+    const RealPt at = CALLBACK_RealPointer((Bitu)bg.cb);
+    const Bitu old_if = GETFLAG(IF);
+    const uint16_t old_cs = SegValue(cs);
+    const uint32_t old_ip = reg_eip;
+    SETFLAGBIT(IF, true); /* as the BIOS does while it waits for the drive */
+    SegSet16(cs, RealSeg(at));
+    reg_eip = RealOff(at);
+    DOSBOX_RunMachine();
+    reg_eip = old_ip;
+    SegSet16(cs, old_cs);
+    SETFLAGBIT(IF, old_if);
+}
+
+/* DOS is busy: a resident program that looks at the InDOS flag stays out. */
+struct fdc_in_dos {
+    const PhysPt flag;
+    fdc_in_dos() : flag(PhysMake(DOS_SDA_SEG, DOS_SDA_OFS + 1)) { mem_writeb(flag, (uint8_t)(mem_readb(flag) + 1u)); }
+    ~fdc_in_dos() { mem_writeb(flag, (uint8_t)(mem_readb(flag) - 1u)); }
+};
+
+/* One sector, for the emulator's thread. */
+static int fdc_read(uint32_t lba, uint8_t *out) {
+    if (worker == NULL) return isa8888_floppy_read(fdc.f, lba, out);
+    /* from the track in memory: no wait */
+    if (!fdc_busy() && isa8888_floppy_cached(fdc.f, lba)) return isa8888_floppy_read(fdc.f, lba, out);
+    const bool guest = fdc_guest_can_run();
+    std::shared_ptr<fdc_job> j = std::make_shared<fdc_job>();
+    fdc_worker *const w = worker;
+    j->lba = lba;
+    {
+        /* an interrupt routine that reads the disk during another read: that one ends first */
+        std::unique_lock<std::mutex> l(w->m);
+        w->cv.wait(l, [w] { return !w->job; });
+        w->job = j;
+    }
+    w->cv.notify_all();
+    if (guest) {
+        ++bg.background;
+        fdc_in_dos in_dos;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> l(w->m);
+                if (j->done) break;
+            }
+            fdc_guest_step(); /* can throw (DOSBox-X closes, the guest restarts): j stays valid */
+        }
+    } else {
+        ++bg.blocking;
+        std::unique_lock<std::mutex> l(w->m);
+        w->cv.wait(l, [&j] { return j->done; });
+    }
+    fdc_log_flush();
+    memcpy(out, j->data, 512);
+    return j->rc;
+}
 
 /* ---- the disk DOSBox-X reads ---- */
 
@@ -92,7 +283,7 @@ public:
             memset(out, 0xF6, 512);
             return Int13Status::DriveNotReady;
         }
-        const int rc = isa8888_floppy_read(fdc.f, sectnum, out);
+        const int rc = fdc_read(sectnum, out);
         switch (rc) {
         case ISA8888_FLOPPY_OK:
             return Int13Status::NoError;
@@ -145,7 +336,7 @@ static bool fdc_mount(std::string &msg) {
     const int d = fdc.letter - 'A';
     char m[200];
     if (fdc.f == NULL) {
-        msg = "no floppy reader: set [isa8888] enabled=true, card=fdc (see the DOSBox-X log)";
+        msg = "no floppy reader: set [isa8888] enabled=true and card=fdc or floppy=true (see the DOSBox-X log)";
         return false;
     }
     if (isa8888_floppy_stopped(fdc.f)) {
@@ -159,7 +350,7 @@ static bool fdc_mount(std::string &msg) {
     }
     uint8_t boot[512];
     isa8888_floppy_flush(fdc.f); /* a swapped disk: nothing from the last one's cache */
-    const int rc = isa8888_floppy_read(fdc.f, 0, boot);
+    const int rc = fdc_read(0, boot);
     if (rc != ISA8888_FLOPPY_OK) {
         msg = rc == ISA8888_FLOPPY_NOT_FOUND ? "no readable disk in the drive (no sector headers at 300 or 500 kbps)"
             : rc == ISA8888_FLOPPY_BAD_DATA  ? "the boot sector has a CRC error on every try"
@@ -219,7 +410,7 @@ public:
         }
         if (fdc.f == NULL) {
             if (fdc.start_err.empty())
-                WriteOut("ISAFLOP: no floppy reader. Set [isa8888] enabled=true and card=fdc.\n");
+                WriteOut("ISAFLOP: no floppy reader. Set [isa8888] enabled=true and card=fdc or floppy=true.\n");
             else
                 WriteOut("ISAFLOP: no floppy reader: %s\n", fdc.start_err.c_str());
             return;
@@ -237,6 +428,8 @@ public:
             WriteOut("bring-ups %u, recalibrates %u, seeks %u, motor offs %u, slowest port access %u us%s\n",
                      (unsigned)st.bringups, (unsigned)st.recalibrates, (unsigned)st.seeks, (unsigned)st.motor_offs,
                      (unsigned)st.slowest_us, isa8888_floppy_stopped(fdc.f) ? ", CARD ACCESS STOPPED" : "");
+            WriteOut("waits with sound and interrupts going on %u, with all of DOSBox-X waiting %u\n",
+                     (unsigned)bg.background, (unsigned)bg.blocking);
             return;
         }
         const bool unmount = cmd->FindExist("/u", true) || cmd->FindExist("-u", true);
@@ -266,7 +459,7 @@ static void ISAFLOP_ProgramStart(Program **make) { *make = new ISAFLOP; }
 
 static void fdc_tick(void) {
     /* every 100 ms: motor off and cache drop after the idle time */
-    if (fdc.f && ++fdc.ticks % 100u == 0u)
+    if (fdc.f && ++fdc.ticks % 100u == 0u && !fdc_busy())
         isa8888_floppy_poll(fdc.f);
 }
 
@@ -275,6 +468,7 @@ void ISA8888_FDC_Stop(void) {
         TIMER_DelTickHandler(fdc_tick);
         fdc.tick = false;
     }
+    fdc_worker_stop();
     if (fdc.f) {
         isa8888_floppy_stats st;
         isa8888_floppy_get_stats(fdc.f, &st);
@@ -282,6 +476,8 @@ void ISA8888_FDC_Stop(void) {
                 (unsigned)st.sector_reads, (unsigned)st.track_reads, (unsigned)st.track_partial,
                 (unsigned)st.track_failed, (unsigned)st.sector_bad, (unsigned)st.sector_not_found,
                 (unsigned)st.slowest_us);
+        LOG_MSG("ISA8888 FDC: waits: %u with the guest's interrupts going on, %u with all of DOSBox-X waiting",
+                (unsigned)bg.background, (unsigned)bg.blocking);
         isa8888_floppy_destroy(fdc.f); /* motor off, if card access is still allowed */
         fdc.f = NULL;
     }
@@ -292,7 +488,20 @@ void ISA8888_FDC_Stop(void) {
     /* a mounted A: stays until DOS drops it; its reads now answer "not ready" */
 }
 
-void ISA8888_FDC_Start(Section_prop *section) {
+/* DOSBox-X can leave through exit() (E_Exit) in the middle of a read: let it
+   end, so that no DMA channel stays armed, then motor off and close. */
+static void fdc_atexit(void) {
+    if (fdc.f) ISA8888_FDC_Stop();
+}
+
+/* No floppy this session, and ISAFLOP says why. */
+void ISA8888_FDC_Refuse(const char *why) {
+    LOG_MSG("ISA8888 FDC: %s. No floppy.", why);
+    fdc.start_err = why;
+}
+
+/* slot: which ISA8888 (empty: IT8888_CARD, or the only one) */
+void ISA8888_FDC_Start(Section_prop *section, const char *slot) {
     char err[400];
     ISA8888_FDC_Stop();
     fdc.stop_reported = false;
@@ -302,8 +511,11 @@ void ISA8888_FDC_Start(Section_prop *section) {
     const std::string drive = section->Get_string("fdc drive");
     fdc.letter = (drive == "b" || drive == "B") ? 'B' : 'A';
     fdc.automount = section->Get_bool("fdc automount");
+    bg.on = section->Get_bool("fdc background");
+    bg.background = bg.blocking = 0;
     unsigned base = (unsigned)section->Get_hex("fdc base");
-    if (base == 0) base = 0x87F0u;
+    const bool base_auto = base == 0;
+    if (base_auto) base = 0x87F0u;
     fdc.sim = std::string(section->Get_string("backend")) == "sim";
     memset(&fdc.be, 0, sizeof(fdc.be));
     if (fdc.sim) {
@@ -325,7 +537,7 @@ void ISA8888_FDC_Start(Section_prop *section) {
         fdc.start_err = "this is the simulator-only build: only backend=sim works";
         return;
 #else
-        if (isa8888_win32_open(&fdc.be, err, sizeof(err)) != 0) {
+        if (isa8888_win32_open_named(&fdc.be, slot, 0, err, sizeof(err)) != 0) {
             LOG_MSG("ISA8888 FDC: %s. No floppy.", err);
             fdc.start_err = err;
             return;
@@ -335,6 +547,17 @@ void ISA8888_FDC_Start(Section_prop *section) {
             char ver[160];
             if (isa8888_win32_driver_version(&fdc.be, ver, sizeof(ver)) == 0)
                 LOG_MSG("ISA8888 FDC: %s", ver);
+        }
+        /* 3F0h in this card's own port block (8000h, or 9000h for a second card) */
+        if (base_auto) {
+            uint16_t alias = 0;
+            if (isa8888_win32_alias(&fdc.be, &alias) != 0) {
+                ISA8888_FDC_Refuse("could not ask the driver for the card's port block");
+                isa8888_win32_close(&fdc.be);
+                fdc.open = false;
+                return;
+            }
+            base = alias + 0x7F0u;
         }
         /* the FDC's window: cfg60 = E30087F0 (dev_fdc_readid.ps1 sets it once per boot) */
         uint32_t c60 = 0;
@@ -364,6 +587,22 @@ void ISA8888_FDC_Start(Section_prop *section) {
         fdc.start_err = err;
         return;
     }
+    if (bg.on) {
+        worker = new fdc_worker;
+        try {
+            std::lock_guard<std::mutex> l(worker->m); /* worker->t is set before the thread looks at it */
+            worker->t = std::thread(fdc_worker_main, worker);
+        } catch (const std::exception &) {
+            LOG_MSG("ISA8888 FDC: no thread for the floppy: DOSBox-X waits while it reads");
+            delete worker;
+            worker = NULL;
+        }
+    }
+    static bool atexit_added = false;
+    if (!atexit_added) {
+        atexit(fdc_atexit);
+        atexit_added = true;
+    }
     TIMER_AddTickHandler(fdc_tick);
     fdc.tick = true;
     LOG_MSG("ISA8888 FDC: floppy reader ready (%s FDC at %04Xh, geometry %s): %c: %s", fdc.sim ? "simulated" : "real",
@@ -392,8 +631,12 @@ void ISA8888_FDC_AddConfig(Section_prop *secprop) {
     Prop_hex *Phex;
     Prop_int *Pint;
 
+    Pstring = secprop->Add_string("fdc slot", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("card=fdc or floppy=true: which ISA8888 has the floppy controller (as for slot).\n"
+                      "Needed with floppy=true; with card=fdc, empty = slot.");
+
     Phex = secprop->Add_hex("fdc base", Property::Changeable::OnlyAtStart, 0);
-    Phex->Set_help("card=fdc: the real FDC's base port (0 = 87F0, opened by cfg60 = E30087F0; dev_fdc_readid.ps1\n"
+    Phex->Set_help("card=fdc: the real FDC's base port (0 = 7F0 in the card's port block: 87F0, opened by cfg60 = E30087F0; dev_fdc_readid.ps1\n"
                    "sets it once per boot).");
 
     const char *geoms[] = { "auto", "360k", "360k-250", "320k", "320k-250", "1200k", 0 };
@@ -416,6 +659,10 @@ void ISA8888_FDC_AddConfig(Section_prop *secprop) {
 
     Pbool = secprop->Add_bool("fdc automount", Property::Changeable::OnlyAtStart, true);
     Pbool->Set_help("card=fdc: mount the floppy when DOS starts (before AUTOEXEC.BAT). false = type ISAFLOP.");
+
+    Pbool = secprop->Add_bool("fdc background", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("Sound, timer and keyboard interrupts go on while a program waits for the floppy, as on a\n"
+                    "real PC. false = all of DOSBox-X waits.");
 
     Pstring = secprop->Add_string("fdc image", Property::Changeable::OnlyAtStart, "");
     Pstring->Set_help("card=fdc with backend=sim: the raw disk image the simulated drive holds (360K, 320K or 1.2 MB).");
