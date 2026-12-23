@@ -57,6 +57,7 @@ param(
     [switch]$Silence,
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
     [switch]$NoPioWord,     # gus pio word=false: two byte writes per DRAM address
+    [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [switch]$KeepAspm,      # do not turn the root port's ASPM off
     [switch]$KeepGameConfig, # -App duke3d/rott: leave the game's sound config as it is (default: set it to UltraSound)
     [switch]$ReportOnly,    # only write the report from the existing isa8888.log and trace.txt (runs nothing)
@@ -68,6 +69,7 @@ $ErrorActionPreference = "Stop"
 if ($App -in @("st3", "secondreality") -and -not $PSBoundParameters.ContainsKey('Cycles')) { $Cycles = "30000" }
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\tests\card_pick.ps1")
 $ctl    = Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64\it8888ctl.exe"
 # `aspm` is newer than the dist build: use dist if it has it, else the dev build.
 $ctlDev = Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64\it8888ctl.exe"   # the same tool; the old repo kept a second copy named it8888ctl_dev.exe
@@ -77,7 +79,6 @@ $conf   = Join-Path $here "..\conf\gus-doom.conf"
 $trace  = Join-Path $t "trace.txt"
 $log    = Join-Path $t "isa8888.log"
 $report = Join-Path $t $(if ($ReportOnly -or $SetupOnly) { "report-only.txt" } else { "last-report.txt" })  # -ReportOnly and -SetupOnly never replace the last run's report
-$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $doomDir = Join-Path $t "doom"            # mounted as C: in the guest
 $ultra  = Join-Path $doomDir "ULTRASND"    # C:\ULTRASND in the guest
 
@@ -165,6 +166,11 @@ if (Test-Path $trace) {
 if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl -ErrorAction SilentlyContinue)) {
     Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; Finish
 }
+$isa = $(if ($DryRun -or $Emulated) { New-IsaCard } else { Select-IsaCard $ctl $Slot })
+if (-not $isa.Ok) { Say $isa.Why; Finish }
+if ($isa.Text) { Say $isa.Text }
+$no = Protect-IsaCard $ctl $isa
+if ($no) { Say $no; Finish }
 
 # Card setup, once per boot.
 # Power-on identity (2026-12-12): the newest Kernel-Boot event 27, written at
@@ -182,9 +188,8 @@ if ($bootType -gt 0 -and -not $Emulated) { Say $fastStartMsg; Say "(-Emulated st
 # The boot marker is shared with dev_sb_setup.ps1 and pgus_set_sb_mode_safe.ps1:
 # "<boot time> <what>", what = gus, sb or pgus-mode (a marker with no word is
 # an older GUS one).  Only one setup per boot, and only the matching one.
-$markBoot = ""; $markWhat = ""
-if (Test-Path $mark) { $mw = ((Get-Content $mark -Raw).Trim() -split '\s+'); $markBoot = $mw[0]; $markWhat = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" }) }
-$done = ($markBoot -eq $boot)
+$markWhat = Get-IsaMark $isa $boot
+$done = ($markWhat -ne "")
 if ($done -and $markWhat -ne "gus" -and -not $Emulated) {
     Say "This boot was set up by $(if ($markWhat -eq 'sb') { 'dev_sb_setup.ps1 (Sound Blaster mode)' } else { 'pgus_set_sb_mode_safe.ps1 (card mode switch)' }), not for GUS."
     Say "No real-card GUS run this boot: shut down, power off fully, and boot again (-Emulated still works)."
@@ -196,7 +201,7 @@ if ($done -and $markWhat -ne "gus" -and -not $Emulated) {
 # reinstall (2026-12-11), but a DDMA arm in that state ended in a WHEA blue
 # screen the same day: no DDMA until a reboot.
 if (-not $Emulated) {
-    $dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_1283&DEV_8888' } | Select-Object -First 1
+    $dev = Get-IsaPnpDevice $isa
     if ($dev) {
         $inst = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_InstallDate -ErrorAction SilentlyContinue).Data
         $bootT = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
@@ -287,7 +292,7 @@ if ($Emulated) {
         if ([Convert]::ToInt32($Matches[1], 16) -eq 0xFF) {
             Say "GUS status port reads 0xFF: the card is not answering. Stopping."; Finish
         }
-        "$boot gus" | Set-Content $mark
+        Set-IsaMark $isa $boot "gus"
     }
 }
 

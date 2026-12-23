@@ -76,6 +76,7 @@ param(
     [switch]$Lag,           # isa8888 sb lag us=11520 (one 128-byte block at 11111 Hz)
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated SB 2.0 on (no card access)
     [switch]$NoDoom,
+    [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [switch]$KeepAspm,
     [switch]$ReportOnly,
     [switch]$DryRun
@@ -111,6 +112,7 @@ if ($Program -ne "doom") {
 }
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\tests\card_pick.ps1")
 $ctl    = Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64\it8888ctl.exe"
 $ctlDev = Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64\it8888ctl.exe"   # the same tool; the old repo kept a second copy named it8888ctl_dev.exe
 $cardMark = Join-Path (Split-Path -Parent $ctlDev) "sb-card-dirty.txt"  # as it8888ctl and dev_sb_setup.ps1
@@ -120,7 +122,6 @@ $conf   = Join-Path $here "..\conf\sb-doom.conf"
 $trace  = Join-Path $t "trace.txt"
 $log    = Join-Path $t "isa8888.log"
 $report = Join-Path $t $(if ($ReportOnly) { "report-only.txt" } else { "last-report.txt" })
-$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $doomDir = Join-Path $t "doom"
 $gameName = $progP.Title
 $tk = $null
@@ -193,21 +194,25 @@ if (Test-Path $trace) {
 if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl -ErrorAction SilentlyContinue)) {
     Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; Finish
 }
+$isa = $(if ($DryRun -or $Emulated) { New-IsaCard } else { Select-IsaCard $ctl $Slot })
+if (-not $isa.Ok) { Say $isa.Why; Finish }
+if ($isa.Text) { Say $isa.Text }
+$no = Protect-IsaCard $ctl $isa
+if ($no) { Say $no; Finish }
 
 # Same boot, set up for SB (see dev_gus_doom.ps1 for the boot identity).
 $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o"); $bootType = [int]$bootEv.Properties[0].Value }
 else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o"); $bootType = -1 }
 if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
-$markBoot = ""; $markWhat = ""
-if (Test-Path $mark) { $mw = ((Get-Content $mark -Raw).Trim() -split '\s+'); $markBoot = $mw[0]; $markWhat = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" }) }
+$markWhat = Get-IsaMark $isa $boot
 Say ""
 if ($Emulated) {
     Say "EMULATED SB 2.0 (A/B reference): the bridge is off, the card is not touched."
 } else {
     if ($bootType -gt 0) { Say "This power-on was a Windows Fast Startup resume (boot type $bootType): do a full shutdown and boot. (-Emulated still works.)"; Finish }
-    if ($markBoot -ne $boot -or $markWhat -ne $cardP.SetupMarker) {
-        Say "This boot is not set up for SB (marker: '$markBoot $markWhat', this boot: $boot)."
+    if ($markWhat -ne $cardP.SetupMarker) {
+        Say "This boot is not set up for SB (this boot: $boot, set up for: $(if ($markWhat) { $markWhat } else { 'nothing yet' }))."
         Say "Run .\dev_sb_setup.ps1 once after a full power-on (card already in SB mode), then this. (-Emulated still works.)"
         Finish
     }
@@ -220,7 +225,7 @@ if ($Emulated) {
         Say "Report this to Claude; the way back is in dev_sb_setup.ps1's message (warm=1 after a restart, cardoff=1 after a power-off)."
         Finish
     }
-    $dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_1283&DEV_8888' } | Select-Object -First 1
+    $dev = Get-IsaPnpDevice $isa
     if ($dev) {
         $inst = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_InstallDate -ErrorAction SilentlyContinue).Data
         $bootT = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime

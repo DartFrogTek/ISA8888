@@ -37,21 +37,9 @@ static NTSTATUS WidthToSize(UCHAR width, ULONG *size)
  * with STATUS_INVALID_DEVICE_STATE (ERROR_BAD_COMMAND, 22).  The lock lasts until the driver
  * restarts, and the hardware state until the bus is reset (power-off).
  *
- * One device instance, and the B:D.F paths have no context: file-level state.
+ * Every card has its own state (ctx->CfgLock).  The B:D.F paths look up the
+ * card they address (cards.c).
  */
-static struct
-{
-  ULONG Mode;                /* IT8888_CFGLOCK_MODE_* */
-  BOOLEAN BdfValid;
-  UCHAR Bus, Dev, Fn;
-  BOOLEAN Asm108x;           /* the bridge above is 1B21:1080 */
-  BOOLEAN ParentValid;       /* the bridge above: where the bus reset is written */
-  UCHAR PBus, PDev, PFn;
-  volatile BOOLEAN Locked;
-  BOOLEAN ShadowValid;
-  ULONG Shadow[64];
-  ULONG Served, Refused, Skipped;
-} g_CfgLock = { IT8888_CFGLOCK_MODE_AUTO };
 
 /* Root cause, found later the same day: the freeze follows a cycle through an
    IT8888 I/O window (58h-6Ch) set to fast DEVSEL decode, with or without a
@@ -60,26 +48,25 @@ static struct
    ASM1083/1085 the driver writes every enabled fast window as slow
    (CfgSlowDecode), and "auto" no longer closes the lock: it is kept for
    cfglock=on. */
-static BOOLEAN CfgLockWanted(VOID)
+static BOOLEAN CfgLockWanted(PDEVICE_CONTEXT ctx)
 {
-  return g_CfgLock.Mode == IT8888_CFGLOCK_MODE_ON;
+  return ctx->CfgLock.Mode == IT8888_CFGLOCK_MODE_ON;
 }
 
 /* I/O window registers 58h-6Ch: bit 31 enable, bits 30:29 DEVSEL speed
    (0 subtractive, 1 slow, 2 medium, 3 fast).  Returns the value to write. */
-static ULONG g_SlowDecodeCount;
-static ULONG CfgSlowDecode(ULONG offset, UCHAR width, ULONG value)
+static ULONG CfgSlowDecode(PDEVICE_CONTEXT ctx, ULONG offset, UCHAR width, ULONG value)
 {
   int changed = 0;
-  if (!g_CfgLock.Asm108x)
+  if (!ctx->CfgLock.Asm108x)
     return value;
   value = isa8888_path_slow_decode(offset, width, value, &changed);
   if (changed)
-    g_SlowDecodeCount++;
+    ctx->CfgLock.SlowDecodeCount++;
   return value;
 }
 
-BOOLEAN It8888CfgLocked(VOID) { return g_CfgLock.Locked; }
+BOOLEAN It8888CfgLocked(PDEVICE_CONTEXT ctx) { return ctx->CfgLock.Locked; }
 
 static ULONG CfgHalRead32(UCHAR bus, UCHAR dev, UCHAR fn, UCHAR off)
 {
@@ -110,40 +97,48 @@ VOID It8888CfgLockDetect(PDEVICE_CONTEXT ctx)
 {
   PDEVICE_OBJECT pdo = WdfDeviceWdmGetPhysicalDevice(ctx->Device);
   ULONG bus = 0, addr = 0, len = 0;
+  BOOLEAN found;
   isa8888_pci_node parent;
 
-  g_CfgLock.Locked = FALSE;
-  g_CfgLock.ShadowValid = FALSE;
-  g_CfgLock.BdfValid = FALSE;
-  g_CfgLock.Asm108x = FALSE;
-  g_CfgLock.ParentValid = FALSE;
-  g_CfgLock.Served = g_CfgLock.Refused = g_CfgLock.Skipped = 0;
+  found = NT_SUCCESS(IoGetDeviceProperty(pdo, DevicePropertyBusNumber, sizeof(bus), &bus, &len)) &&
+          NT_SUCCESS(IoGetDeviceProperty(pdo, DevicePropertyAddress, sizeof(addr), &addr, &len)) &&
+          bus <= 255;
 
-  if (!NT_SUCCESS(IoGetDeviceProperty(pdo, DevicePropertyBusNumber, sizeof(bus), &bus, &len)) ||
-      !NT_SUCCESS(IoGetDeviceProperty(pdo, DevicePropertyAddress, sizeof(addr), &addr, &len)) ||
-      bus > 255)
+  It8888CardsLock();
+  ctx->CfgLock.Locked = FALSE;
+  ctx->CfgLock.ShadowValid = FALSE;
+  ctx->CfgLock.BdfValid = FALSE;
+  ctx->CfgLock.Asm108x = FALSE;
+  ctx->CfgLock.ParentValid = FALSE;
+  ctx->CfgLock.Served = ctx->CfgLock.Refused = ctx->CfgLock.Skipped = 0;
+
+  if (!found)
   {
+    It8888CardsUnlock();
     It8888Trace(ctx, IT8888_TRACE_ERROR, 0xCF610000u, 0, 0);
     return;
   }
-  g_CfgLock.Bus = (UCHAR)bus;
-  g_CfgLock.Dev = (UCHAR)((addr >> 16) & 0x1F);
-  g_CfgLock.Fn = (UCHAR)(addr & 7);
-  g_CfgLock.BdfValid = TRUE;
-  ctx->BusNumber = g_CfgLock.Bus;
-  ctx->DeviceNumber = g_CfgLock.Dev;
-  ctx->FunctionNumber = g_CfgLock.Fn;
+  ctx->CfgLock.Bus = (UCHAR)bus;
+  ctx->CfgLock.Dev = (UCHAR)((addr >> 16) & 0x1F);
+  ctx->CfgLock.Fn = (UCHAR)(addr & 7);
+  ctx->CfgLock.BdfValid = TRUE;
+  ctx->BusNumber = ctx->CfgLock.Bus;
+  ctx->DeviceNumber = ctx->CfgLock.Dev;
+  ctx->FunctionNumber = ctx->CfgLock.Fn;
 
   if (bus > 0 && isa8888_path_find_parent(CfgHalRead, NULL, (uint8_t)bus, (uint8_t)(bus - 1), &parent))
   {
-    g_CfgLock.Asm108x = isa8888_path_is_asm108x(parent.vendor, parent.device) ? TRUE : FALSE;
-    g_CfgLock.PBus = parent.bus;
-    g_CfgLock.PDev = parent.dev;
-    g_CfgLock.PFn = parent.fn;
-    g_CfgLock.ParentValid = TRUE;
+    ctx->CfgLock.Asm108x = isa8888_path_is_asm108x(parent.vendor, parent.device) ? TRUE : FALSE;
+    ctx->CfgLock.PBus = parent.bus;
+    ctx->CfgLock.PDev = parent.dev;
+    ctx->CfgLock.PFn = parent.fn;
+    ctx->CfgLock.PVendor = parent.vendor;
+    ctx->CfgLock.PDevice = parent.device;
+    ctx->CfgLock.ParentValid = TRUE;
     It8888Trace(ctx, IT8888_TRACE_INFO, 0xCF610001u, ((ULONG)parent.device << 16) | parent.vendor,
                 ((ULONG)parent.bus << 16) | ((ULONG)parent.dev << 8) | parent.fn);
   }
+  It8888CardsUnlock();
 }
 
 /* Before every port access.  The first one behind an ASM1083 takes the copy
@@ -151,15 +146,15 @@ VOID It8888CfgLockDetect(PDEVICE_CONTEXT ctx)
 VOID It8888CfgLockArm(PDEVICE_CONTEXT ctx)
 {
   ULONG done;
-  if (g_CfgLock.Locked || !CfgLockWanted() || !ctx->BusInterfaceValid)
+  if (ctx->CfgLock.Locked || !CfgLockWanted(ctx) || !ctx->BusInterfaceValid)
     return;
-  RtlFillMemory(g_CfgLock.Shadow, sizeof(g_CfgLock.Shadow), 0xFF);
+  RtlFillMemory(ctx->CfgLock.Shadow, sizeof(ctx->CfgLock.Shadow), 0xFF);
   done = ctx->BusInterface.GetBusData(ctx->BusInterface.Context, PCI_WHICHSPACE_CONFIG,
-                                      g_CfgLock.Shadow, 0, sizeof(g_CfgLock.Shadow));
-  g_CfgLock.ShadowValid =
-      (done == sizeof(g_CfgLock.Shadow) && g_CfgLock.Shadow[0] == 0x88881283u);
-  g_CfgLock.Locked = TRUE;
-  It8888Trace(ctx, IT8888_TRACE_INFO, 0xCF610002u, g_CfgLock.Shadow[0], g_CfgLock.ShadowValid);
+                                      ctx->CfgLock.Shadow, 0, sizeof(ctx->CfgLock.Shadow));
+  ctx->CfgLock.ShadowValid =
+      (done == sizeof(ctx->CfgLock.Shadow) && ctx->CfgLock.Shadow[0] == 0x88881283u);
+  ctx->CfgLock.Locked = TRUE;
+  It8888Trace(ctx, IT8888_TRACE_INFO, 0xCF610002u, ctx->CfgLock.Shadow[0], ctx->CfgLock.ShadowValid);
 }
 
 /*
@@ -176,24 +171,24 @@ VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx)
   PCI_SLOT_NUMBER slot;
   USHORT bc = 0, v;
   LARGE_INTEGER d;
-  if (!g_CfgLock.Locked || !g_CfgLock.ParentValid || g_CfgLock.PBus == 0)
+  if (!ctx->CfgLock.Locked || !ctx->CfgLock.ParentValid || ctx->CfgLock.PBus == 0)
     return;
   RtlZeroMemory(&slot, sizeof(slot));
-  slot.u.bits.DeviceNumber = g_CfgLock.PDev;
-  slot.u.bits.FunctionNumber = g_CfgLock.PFn;
+  slot.u.bits.DeviceNumber = ctx->CfgLock.PDev;
+  slot.u.bits.FunctionNumber = ctx->CfgLock.PFn;
 #pragma warning(push)
 #pragma warning(disable:4996)
-  if (HalGetBusDataByOffset(PCIConfiguration, g_CfgLock.PBus, slot.u.AsULONG, &bc, 0x3E, 2) != 2)
+  if (HalGetBusDataByOffset(PCIConfiguration, ctx->CfgLock.PBus, slot.u.AsULONG, &bc, 0x3E, 2) != 2)
     bc = 0xFFFF;
   if (bc != 0xFFFF)
   {
     bc &= (USHORT)~0x0400u;            /* bit 10 is write-1-to-clear */
     v = (USHORT)(bc | 0x0040u);        /* secondary bus reset on */
-    (VOID)HalSetBusDataByOffset(PCIConfiguration, g_CfgLock.PBus, slot.u.AsULONG, &v, 0x3E, 2);
+    (VOID)HalSetBusDataByOffset(PCIConfiguration, ctx->CfgLock.PBus, slot.u.AsULONG, &v, 0x3E, 2);
     d.QuadPart = -100 * 10000ll;       /* 100 ms */
     KeDelayExecutionThread(KernelMode, FALSE, &d);
     v = (USHORT)(bc & ~0x0040u);       /* and off */
-    (VOID)HalSetBusDataByOffset(PCIConfiguration, g_CfgLock.PBus, slot.u.AsULONG, &v, 0x3E, 2);
+    (VOID)HalSetBusDataByOffset(PCIConfiguration, ctx->CfgLock.PBus, slot.u.AsULONG, &v, 0x3E, 2);
   }
 #pragma warning(pop)
   if (bc == 0xFFFF)
@@ -203,71 +198,83 @@ VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx)
   }
   d.QuadPart = -1000 * 10000ll;      /* 1 s before anything addresses the bus */
   KeDelayExecutionThread(KernelMode, FALSE, &d);
-  g_CfgLock.Locked = FALSE;
-  g_CfgLock.ShadowValid = FALSE;
+  ctx->CfgLock.Locked = FALSE;
+  ctx->CfgLock.ShadowValid = FALSE;
   It8888Trace(ctx, IT8888_TRACE_INFO, 0xCF610004u, bc, 0);
 }
 
-static NTSTATUS CfgLockRead(ULONG offset, UCHAR width, PULONG value)
+static NTSTATUS CfgLockRead(PDEVICE_CONTEXT ctx, ULONG offset, UCHAR width, PULONG value)
 {
   ULONG v;
-  if (!g_CfgLock.ShadowValid || offset + width > 256)
+  if (!ctx->CfgLock.ShadowValid || offset + width > 256)
   {
-    g_CfgLock.Refused++;
+    ctx->CfgLock.Refused++;
     return STATUS_INVALID_DEVICE_STATE;
   }
-  v = g_CfgLock.Shadow[offset >> 2] >> ((offset & 3) * 8);
+  v = ctx->CfgLock.Shadow[offset >> 2] >> ((offset & 3) * 8);
   if (width == 1) v &= 0xFF;
   else if (width == 2) v &= 0xFFFF;
   *value = v;
-  g_CfgLock.Served++;
+  ctx->CfgLock.Served++;
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS CfgLockWrite(ULONG offset, UCHAR width, ULONG value)
+static NTSTATUS CfgLockWrite(PDEVICE_CONTEXT ctx, ULONG offset, UCHAR width, ULONG value)
 {
   ULONG shift = (offset & 3) * 8;
   ULONG mask = (width == 4) ? 0xFFFFFFFFu : (((1u << (width * 8)) - 1u) << shift);
-  if (g_CfgLock.ShadowValid && offset + width <= 256 &&
-      ((g_CfgLock.Shadow[offset >> 2] ^ (value << shift)) & mask) == 0)
+  if (ctx->CfgLock.ShadowValid && offset + width <= 256 &&
+      ((ctx->CfgLock.Shadow[offset >> 2] ^ (value << shift)) & mask) == 0)
   {
-    g_CfgLock.Skipped++;
+    ctx->CfgLock.Skipped++;
     return STATUS_SUCCESS;     /* the register already holds this value */
   }
-  g_CfgLock.Refused++;
+  ctx->CfgLock.Refused++;
   return STATUS_INVALID_DEVICE_STATE;
 }
 
-/* B:D.F paths: 0 = not affected, go on; otherwise the access is on the locked
-   bus, and *own says whether it is the IT8888 itself. */
-static BOOLEAN CfgLockCovers(UCHAR bus, UCHAR dev, UCHAR fn, BOOLEAN *own)
+/* B:D.F paths, with the card lock held.  FALSE = not affected, go on; otherwise
+   the access is on the bus of *card, whose lock is closed, and *own says
+   whether it is that IT8888 itself. */
+static BOOLEAN CfgLockCovers(PDEVICE_CONTEXT ctx, UCHAR bus, UCHAR dev, UCHAR fn,
+                             PDEVICE_CONTEXT *card, BOOLEAN *own)
 {
-  if (!g_CfgLock.Locked || !g_CfgLock.BdfValid || bus != g_CfgLock.Bus)
-    return FALSE;
-  *own = (dev == g_CfgLock.Dev && fn == g_CfgLock.Fn);
-  return TRUE;
+  PDEVICE_CONTEXT c = It8888CardAt(bus, dev, fn);
+  *own = (c != NULL);
+  if (!c)
+    c = It8888CardOnBus(ctx, bus);
+  *card = c;
+  return c && c->CfgLock.Locked;
 }
 
-VOID It8888CfgLockGet(PIT8888_SAFETY out)
+/* A config cycle on another card's PCI bus would go past that card's owner and
+   its rule 6 check.  With the card lock held. */
+static BOOLEAN CfgForeignBus(PDEVICE_CONTEXT ctx, UCHAR bus)
 {
-  out->Reserved[0] = (g_CfgLock.Asm108x ? IT8888_CFGLOCK_ASM108X : 0u) |
-                     (g_CfgLock.Locked ? IT8888_CFGLOCK_LOCKED : 0u) |
-                     (g_CfgLock.ShadowValid ? IT8888_CFGLOCK_COPY_VALID : 0u) |
-                     IT8888_CFGLOCK_PRESENT | IT8888_CFGLOCK_SLOW_DECODE | (g_CfgLock.Mode << 8) |
-                     ((g_SlowDecodeCount > 0xFFFFu ? 0xFFFFu : g_SlowDecodeCount) << 16);
-  out->Reserved[1] = g_CfgLock.Served;
-  out->Reserved[2] = g_CfgLock.Refused;
-  out->Reserved[3] = g_CfgLock.Skipped;
+  PDEVICE_CONTEXT c = It8888CardOnBus(ctx, bus);
+  return c && c != ctx;
+}
+
+VOID It8888CfgLockGet(PDEVICE_CONTEXT ctx, PIT8888_SAFETY out)
+{
+  out->Reserved[0] = (ctx->CfgLock.Asm108x ? IT8888_CFGLOCK_ASM108X : 0u) |
+                     (ctx->CfgLock.Locked ? IT8888_CFGLOCK_LOCKED : 0u) |
+                     (ctx->CfgLock.ShadowValid ? IT8888_CFGLOCK_COPY_VALID : 0u) |
+                     IT8888_CFGLOCK_PRESENT | IT8888_CFGLOCK_SLOW_DECODE | (ctx->CfgLock.Mode << 8) |
+                     ((ctx->CfgLock.SlowDecodeCount > 0xFFFFu ? 0xFFFFu : ctx->CfgLock.SlowDecodeCount) << 16);
+  out->Reserved[1] = ctx->CfgLock.Served;
+  out->Reserved[2] = ctx->CfgLock.Refused;
+  out->Reserved[3] = ctx->CfgLock.Skipped;
 }
 
 /* Mode OFF also opens a lock that is closed: for experiments only. */
-NTSTATUS It8888CfgLockSetMode(ULONG mode)
+NTSTATUS It8888CfgLockSetMode(PDEVICE_CONTEXT ctx, ULONG mode)
 {
   if (mode > IT8888_CFGLOCK_MODE_ON)
     return STATUS_INVALID_PARAMETER;
-  g_CfgLock.Mode = mode;
+  ctx->CfgLock.Mode = mode;
   if (mode == IT8888_CFGLOCK_MODE_OFF)
-    g_CfgLock.Locked = FALSE;
+    ctx->CfgLock.Locked = FALSE;
   return STATUS_SUCCESS;
 }
 
@@ -292,9 +299,9 @@ NTSTATUS It8888PciReadRaw(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
     return STATUS_DEVICE_NOT_READY;
   if (It8888IsSlowLatched(ctx))
     return STATUS_IO_TIMEOUT;   /* Part E: the slow stop is latched */
-  if (g_CfgLock.Locked)
+  if (ctx->CfgLock.Locked)
   {
-    st = CfgLockRead(offset, width, value);   /* no bus cycle */
+    st = CfgLockRead(ctx, offset, width, value);   /* no bus cycle */
     ctx->LastAccessUs = 0;
     It8888Trace(ctx, IT8888_TRACE_CFG_READ, offset | ((ULONG)width << 16) | 0x80000000u,
                 NT_SUCCESS(st) ? *value : 0xFFFFFFFFu, (ULONGLONG)st);
@@ -327,10 +334,10 @@ NTSTATUS It8888PciWriteRaw(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
     return STATUS_DEVICE_NOT_READY;
   if (It8888IsSlowLatched(ctx))
     return STATUS_IO_TIMEOUT;   /* Part E: the slow stop is latched */
-  value = CfgSlowDecode(offset, width, value);   /* ASM1083: no fast I/O window */
-  if (g_CfgLock.Locked)
+  value = CfgSlowDecode(ctx, offset, width, value);   /* ASM1083: no fast I/O window */
+  if (ctx->CfgLock.Locked)
   {
-    st = CfgLockWrite(offset, width, value);  /* no bus cycle */
+    st = CfgLockWrite(ctx, offset, width, value);  /* no bus cycle */
     It8888Trace(ctx, IT8888_TRACE_CFG_WRITE, offset | ((ULONG)width << 16) | 0x80000000u,
                 value, (ULONGLONG)st);
     return st;
@@ -408,7 +415,7 @@ NTSTATUS It8888ApplyDefaultInit(PDEVICE_CONTEXT ctx)
   /* DDMA windows 40h-4Ch, then 50h and 54h (core: isa8888_cfg_default_init) */
   {
     isa8888_cfg_write w[ISA8888_CFG_DEFAULT_COUNT];
-    int i, n = isa8888_cfg_default_init_at(w, g_It8888Alias);
+    int i, n = isa8888_cfg_default_init_at(w, ctx->Alias);
     for (i = 0; i < n; ++i)
     {
       st = It8888PciWrite(ctx, w[i].offset, w[i].width, w[i].value);
@@ -419,7 +426,7 @@ NTSTATUS It8888ApplyDefaultInit(PDEVICE_CONTEXT ctx)
   /* ASM1083: a fast I/O window that is already there (power-on value, an
      older driver, another tool) becomes slow.  It8888PciWriteRaw changes the
      value; a window that is not enabled or not fast is left alone. */
-  if (g_CfgLock.Asm108x)
+  if (ctx->CfgLock.Asm108x)
   {
     USHORT off;
     for (off = 0x58; off < 0x70; off += 4)
@@ -481,7 +488,7 @@ NTSTATUS It8888ClearErrors(PDEVICE_CONTEXT ctx)
   return st;
 }
 
-NTSTATUS It8888PciDumpCfgBdf(PIT8888_PCI_CFG_DUMP dump)
+static NTSTATUS CfgDumpLocked(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_DUMP dump)
 {
     if (dump->Device > 31 || dump->Function > 7)
         return STATUS_INVALID_PARAMETER;
@@ -497,16 +504,21 @@ NTSTATUS It8888PciDumpCfgBdf(PIT8888_PCI_CFG_DUMP dump)
 
     {
         BOOLEAN own = FALSE;
-        if (CfgLockCovers(dump->Bus, dump->Device, dump->Function, &own)) {
-            if (!own || !g_CfgLock.ShadowValid) {
-                g_CfgLock.Refused++;
+        PDEVICE_CONTEXT card = NULL;
+        if (CfgForeignBus(ctx, dump->Bus)) {
+            dump->Status = 2;
+            return STATUS_CONFLICTING_ADDRESSES;
+        }
+        if (CfgLockCovers(ctx, dump->Bus, dump->Device, dump->Function, &card, &own)) {
+            if (!own || !card->CfgLock.ShadowValid) {
+                card->CfgLock.Refused++;
                 dump->Status = 2;
                 return STATUS_INVALID_DEVICE_STATE;
             }
-            C_ASSERT(sizeof(dump->Data) <= sizeof(g_CfgLock.Shadow));
-            RtlCopyMemory(dump->Data, g_CfgLock.Shadow, sizeof(dump->Data));
+            C_ASSERT(sizeof(dump->Data) <= sizeof(card->CfgLock.Shadow));
+            RtlCopyMemory(dump->Data, card->CfgLock.Shadow, sizeof(dump->Data));
             dump->BytesRead = sizeof(dump->Data);
-            g_CfgLock.Served++;
+            card->CfgLock.Served++;
             return STATUS_SUCCESS;
         }
     }
@@ -529,6 +541,15 @@ NTSTATUS It8888PciDumpCfgBdf(PIT8888_PCI_CFG_DUMP dump)
     }
 
     return STATUS_SUCCESS;
+}
+
+NTSTATUS It8888PciDumpCfgBdf(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_DUMP dump)
+{
+    NTSTATUS st;
+    It8888CardsLock();
+    st = CfgDumpLocked(ctx, dump);
+    It8888CardsUnlock();
+    return st;
 }
 
 static NTSTATUS It8888PciMakeSlot(UCHAR device, UCHAR function, PPCI_SLOT_NUMBER slot)
@@ -589,7 +610,9 @@ static VOID It8888PciCfgRawWrite(UCHAR bus, UCHAR device, UCHAR function, UCHAR 
     WRITE_PORT_ULONG((PULONG)(ULONG_PTR)0xCF8, address);
     WRITE_PORT_ULONG((PULONG)(ULONG_PTR)0xCFC, dwordValue);
 }
-NTSTATUS It8888PciCfgRwBdf(PIT8888_PCI_CFG_RW rw)
+/* With the card lock held: the CF8h/CFCh pair is not atomic, and two cards'
+   queues run in parallel. */
+static NTSTATUS CfgRwLocked(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_RW rw)
 {
     if (rw->Device > 31 || rw->Function > 7)
         return STATUS_INVALID_PARAMETER;
@@ -603,20 +626,23 @@ NTSTATUS It8888PciCfgRwBdf(PIT8888_PCI_CFG_RW rw)
     if ((rw->Width == 2 && (rw->Offset & 1)) || (rw->Width == 4 && (rw->Offset & 3)))
         return STATUS_INVALID_PARAMETER;
 
-    if (rw->Write && g_CfgLock.BdfValid && rw->Bus == g_CfgLock.Bus &&
-        rw->Device == g_CfgLock.Dev && rw->Function == g_CfgLock.Fn)
-        rw->Value = CfgSlowDecode(rw->Offset, rw->Width, rw->Value);   /* ASM1083: no fast I/O window */
-
     {
         BOOLEAN own = FALSE;
-        if (CfgLockCovers(rw->Bus, rw->Device, rw->Function, &own)) {
+        PDEVICE_CONTEXT card = NULL;
+        BOOLEAN closed;
+        if (CfgForeignBus(ctx, rw->Bus))
+            return STATUS_CONFLICTING_ADDRESSES;
+        closed = CfgLockCovers(ctx, rw->Bus, rw->Device, rw->Function, &card, &own);
+        if (rw->Write && own)
+            rw->Value = CfgSlowDecode(card, rw->Offset, rw->Width, rw->Value);   /* ASM1083: no fast I/O window */
+        if (closed) {
             NTSTATUS lst;
             if (!own) {
-                g_CfgLock.Refused++;
+                card->CfgLock.Refused++;
                 return STATUS_INVALID_DEVICE_STATE;
             }
-            lst = rw->Write ? CfgLockWrite(rw->Offset, rw->Width, rw->Value)
-                            : CfgLockRead(rw->Offset, rw->Width, &rw->Value);
+            lst = rw->Write ? CfgLockWrite(card, rw->Offset, rw->Width, rw->Value)
+                            : CfgLockRead(card, rw->Offset, rw->Width, &rw->Value);
             if (NT_SUCCESS(lst)) {
                 rw->Bytes = rw->Width;
                 rw->Status = 0x10CCu;   /* answered from the copy, no bus cycle */
@@ -644,23 +670,16 @@ NTSTATUS It8888PciCfgRwBdf(PIT8888_PCI_CFG_RW rw)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS It8888PciCfgReadSimple(UCHAR bus, UCHAR dev, UCHAR fn, UCHAR off, UCHAR width, PULONG value)
+NTSTATUS It8888PciCfgRwBdf(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_RW rw)
 {
-    IT8888_PCI_CFG_RW rw; RtlZeroMemory(&rw, sizeof(rw));
-    rw.Bus=bus; rw.Device=dev; rw.Function=fn; rw.Offset=off; rw.Width=width;
-    NTSTATUS st = It8888PciCfgRwBdf(&rw);
-    if (NT_SUCCESS(st)) *value = rw.Value;
+    NTSTATUS st;
+    It8888CardsLock();
+    st = CfgRwLocked(ctx, rw);
+    It8888CardsUnlock();
     return st;
 }
 
-static NTSTATUS It8888PciCfgWriteSimple(UCHAR bus, UCHAR dev, UCHAR fn, UCHAR off, UCHAR width, ULONG value)
-{
-    IT8888_PCI_CFG_RW rw; RtlZeroMemory(&rw, sizeof(rw));
-    rw.Bus=bus; rw.Device=dev; rw.Function=fn; rw.Offset=off; rw.Width=width; rw.Write=1; rw.Value=value;
-    return It8888PciCfgRwBdf(&rw);
-}
-
-NTSTATUS It8888BridgeSetIoWindow(PIT8888_BRIDGE_IOWIN win)
+static NTSTATUS BridgeIoWindowLocked(PDEVICE_CONTEXT ctx, PIT8888_BRIDGE_IOWIN win)
 {
     ULONG oldCmd = 0;
     ULONG oldBase = 0;
@@ -676,8 +695,11 @@ NTSTATUS It8888BridgeSetIoWindow(PIT8888_BRIDGE_IOWIN win)
 
     {
         BOOLEAN own = FALSE;
-        if (CfgLockCovers(win->Bus, win->Device, win->Function, &own)) {
-            g_CfgLock.Refused++;
+        PDEVICE_CONTEXT card = NULL;
+        if (CfgForeignBus(ctx, win->Bus) || !It8888CardIoWindowOk(ctx, win))
+            return STATUS_CONFLICTING_ADDRESSES;   /* another card's bus or ports */
+        if (CfgLockCovers(ctx, win->Bus, win->Device, win->Function, &card, &own)) {
+            card->CfgLock.Refused++;
             return STATUS_INVALID_DEVICE_STATE;
         }
     }
@@ -713,3 +735,11 @@ NTSTATUS It8888BridgeSetIoWindow(PIT8888_BRIDGE_IOWIN win)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS It8888BridgeSetIoWindow(PDEVICE_CONTEXT ctx, PIT8888_BRIDGE_IOWIN win)
+{
+    NTSTATUS st;
+    It8888CardsLock();
+    st = BridgeIoWindowLocked(ctx, win);
+    It8888CardsUnlock();
+    return st;
+}

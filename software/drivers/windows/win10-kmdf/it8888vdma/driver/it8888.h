@@ -54,6 +54,7 @@
  *   it and leaves recovery to a power-off, as the card-dirty marker does.
  * IT8888_SAFE_CHANNEL_ALLOW: DDMA unmask (ARM with UNMASK, START) only on
  *   channels in the allow mask (bit n = channel n).  2026-12-14 (floppy):
+ *   (2026-12-23: also settable while running, IOCTL_IT8888_SET_CHANNELS)
  *   the mask is read at device add from the DWORD "ChannelAllowMask" in the
  *   device's hardware key (Enum\<instance>\Device Parameters); without it,
  *   IT8888_DDMA_CHANNEL_ALLOW.  A floppy controller needs channel 2 (0x0E);
@@ -200,6 +201,23 @@ typedef struct _IT8888_ASPM_STATE
   isa8888_aspm_auto Auto;
 } IT8888_ASPM_STATE;
 
+/* ASM1083 config lock and slow decode (it8888_pci.c), one per card. */
+typedef struct _IT8888_CFGLOCK_STATE
+{
+  ULONG Mode;                /* IT8888_CFGLOCK_MODE_* */
+  BOOLEAN BdfValid;
+  UCHAR Bus, Dev, Fn;
+  BOOLEAN Asm108x;           /* the bridge above is 1B21:1080 */
+  BOOLEAN ParentValid;       /* the bridge above: where the bus reset is written */
+  UCHAR PBus, PDev, PFn;
+  USHORT PVendor, PDevice;
+  volatile BOOLEAN Locked;
+  BOOLEAN ShadowValid;
+  ULONG Shadow[64];
+  ULONG Served, Refused, Skipped;
+  ULONG SlowDecodeCount;     /* fast I/O windows written as slow */
+} IT8888_CFGLOCK_STATE;
+
 typedef struct _DEVICE_CONTEXT
 {
   WDFDEVICE Device;
@@ -257,6 +275,10 @@ typedef struct _DEVICE_CONTEXT
   LONGLONG R6GapUntil;          /* QPC: no guarded IOCTL before this */
   ULONG LastAccessUs;           /* the last timed access (settle gate) */
   IT8888_ASPM_STATE Aspm;
+  /* Several cards (cards.c) */
+  ULONG CardIndex;              /* 1..IT8888_MAX_CARDS; 0 = not in the card table */
+  USHORT Alias;                 /* IOCTL_IT8888_ALIAS: this card's high alias block */
+  IT8888_CFGLOCK_STATE CfgLock;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
@@ -279,7 +301,6 @@ NTSTATUS It8888SetSafety(PDEVICE_CONTEXT ctx, PIT8888_SAFETY io);
 BOOLEAN It8888IsSlowLatched(PDEVICE_CONTEXT ctx);
 VOID It8888Rule6Note(PDEVICE_CONTEXT ctx, USHORT port, BOOLEAN write);
 BOOLEAN It8888IoctlIsHostOnly(ULONG code);
-extern USHORT g_It8888Alias;   /* IOCTL_IT8888_ALIAS (it8888_io.c) */
 EVT_WDF_DRIVER_DEVICE_ADD It8888EvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE It8888EvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE It8888EvtReleaseHardware;
@@ -347,10 +368,25 @@ VOID It8888CfgLockArm(PDEVICE_CONTEXT ctx);
 VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx);
 EVT_WDF_DEVICE_D0_ENTRY It8888EvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT It8888EvtD0Exit;
-BOOLEAN It8888CfgLocked(VOID);
-VOID It8888CfgLockGet(PIT8888_SAFETY out);
-NTSTATUS It8888CfgLockSetMode(ULONG mode);
-NTSTATUS It8888PciCfgRwBdf(PIT8888_PCI_CFG_RW rw);
+BOOLEAN It8888CfgLocked(PDEVICE_CONTEXT ctx);
+VOID It8888CfgLockGet(PDEVICE_CONTEXT ctx, PIT8888_SAFETY out);
+NTSTATUS It8888CfgLockSetMode(PDEVICE_CONTEXT ctx, ULONG mode);
+NTSTATUS It8888PciCfgRwBdf(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_RW rw);
+NTSTATUS It8888ChannelsSet(PDEVICE_CONTEXT ctx, PIT8888_CHANNELS io);   /* device.c */
+/* several cards (cards.c).  The lock is a fast mutex: IRQL below DISPATCH_LEVEL,
+   not recursive, and nobody who holds it takes another lock that waits. */
+VOID It8888CardsInit(VOID);
+VOID It8888CardsLock(VOID);
+VOID It8888CardsUnlock(VOID);
+NTSTATUS It8888CardAdd(PDEVICE_CONTEXT ctx);
+VOID It8888CardRemove(PDEVICE_CONTEXT ctx);
+VOID It8888CardGet(PDEVICE_CONTEXT ctx, PIT8888_CARD out);
+NTSTATUS It8888CardSetAlias(PDEVICE_CONTEXT ctx, ULONG base);
+/* the next three: with the lock held */
+PDEVICE_CONTEXT It8888CardOnBus(PDEVICE_CONTEXT ctx, UCHAR bus);
+PDEVICE_CONTEXT It8888CardAt(UCHAR bus, UCHAR dev, UCHAR fn);
+BOOLEAN It8888CardIoWindowOk(PDEVICE_CONTEXT ctx, const IT8888_BRIDGE_IOWIN *win);
+EVT_WDF_OBJECT_CONTEXT_CLEANUP It8888EvtDeviceCleanup;
 /* automatic ASPM (aspm.c) */
 NTSTATUS It8888AspmInit(PDEVICE_CONTEXT ctx);
 VOID It8888AspmDetect(PDEVICE_CONTEXT ctx);
@@ -363,7 +399,8 @@ UCHAR It8888AspmBegin(PDEVICE_CONTEXT ctx, ULONG code);
 VOID It8888AspmEnd(PDEVICE_CONTEXT ctx, UCHAR call);
 VOID It8888AspmGet(PDEVICE_CONTEXT ctx, PIT8888_ASPM out);
 NTSTATUS It8888AspmSet(PDEVICE_CONTEXT ctx, PIT8888_ASPM io);
-NTSTATUS It8888BridgeSetIoWindow(PIT8888_BRIDGE_IOWIN win); NTSTATUS It8888PciDumpCfgBdf(PIT8888_PCI_CFG_DUMP dump);
+NTSTATUS It8888BridgeSetIoWindow(PDEVICE_CONTEXT ctx, PIT8888_BRIDGE_IOWIN win);
+NTSTATUS It8888PciDumpCfgBdf(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_DUMP dump);
 
 
 

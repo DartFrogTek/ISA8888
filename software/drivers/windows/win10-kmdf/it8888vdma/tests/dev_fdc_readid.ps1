@@ -38,14 +38,15 @@
 param(
     [int]$Cylinder = 0,        # physical cylinder for READ ID (after recal; 360K disk in a 1.2M drive: logical x2)
     [switch]$DorGate,          # DOR bit 3 on (1C/0C), as the September driver did; DREQ2 then idles low, ch2 stays masked
+    [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [switch]$KeepAspm,
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "card_pick.ps1")
 $ctl    = Join-Path $here "..\dist\Debug_x64\it8888ctl.exe"
 $ctlDev = Join-Path $here "..\dist\Debug_x64\it8888ctl.exe"   # the same tool; the old repo kept a second copy named it8888ctl_dev.exe
-$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $logf   = Join-Path $here ("fdc-readid-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 
 $B   = 0x87F0          # FDC base as the CPU sees it
@@ -150,6 +151,11 @@ foreach ($p in @($ctl, $ctlDev)) { if (-not (Test-Path $p)) { Say "MISSING: $p";
 if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl, it8888ctl_dev -ErrorAction SilentlyContinue)) {
     Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; Finish 1
 }
+$isa = $(if ($DryRun) { New-IsaCard } else { Select-IsaCard $ctl $Slot })
+if (-not $isa.Ok) { Say $isa.Why; Finish 1 }
+if ($isa.Text) { Say $isa.Text }
+$no = Protect-IsaCard $ctl $isa
+if ($no) { Say $no; Finish 1 }
 
 # ---- once-per-boot setup (same gates as dev_sb_setup.ps1) ----
 $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
@@ -161,15 +167,12 @@ if ($bootType -gt 0) {
     Finish 1
 }
 $doSetup = $true
-if (Test-Path $mark) {
-    $mw = (Get-Content $mark -Raw).Trim() -split '\s+'
-    $what = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" })
-    if ($mw[0] -eq $boot) {
-        if ($what -eq "fdc") { Say "FDC setup already ran this boot; repeating only the FDC test."; $doSetup = $false }
-        else {
-            Say "This boot was already set up for '$what'. A second init + bridge-iowin in one boot froze the PC (2026-12-11). Shut down, power off fully, boot, then run this first."
-            Finish 1
-        }
+$what = Get-IsaMark $isa $boot
+if ($what) {
+    if ($what -eq "fdc") { Say "FDC setup already ran this boot; repeating only the FDC test."; $doSetup = $false }
+    else {
+        Say "This boot was already set up for '$what'. A second init + bridge-iowin in one boot froze the PC (2026-12-11). Shut down, power off fully, boot, then run this first."
+        Finish 1
     }
 }
 
@@ -203,7 +206,7 @@ if ($doSetup) {
     Ctl $ctl @("window", "0x5C", "0x8340", "8") | Out-Null
     Ctl $ctl @("window", "0x60", "0x87F0", "8") | Out-Null
     Ctl $ctl @("cfgread", "0x60", "4") | Out-Null
-    if (-not $DryRun) { "$boot fdc" | Set-Content $mark }
+    if (-not $DryRun) { Set-IsaMark $isa $boot "fdc" }
     Say "marker: $boot fdc"
     if (-not $KeepAspm) {
         Say "> it8888ctl_dev.exe aspm off"
@@ -219,6 +222,12 @@ if ($doSetup) {
 Say ("--- FDC at 87F0h (DOR gate {0}) ---" -f $(if ($DorGate) {'on'} else {'off'}))
 $m0 = InB $MSR
 Say ("first MSR read: {0:X2} (FF = nothing decoding)" -f $m0)
+if ($m0 -eq 0xFF -and (Protect-IsaCard $ctl $isa)) {
+    # 2026-12-23: a missing card reads FF within microseconds; a timeout means the ISA cycle never ended
+    Say "The read timed out: the IT8888 started the ISA cycle and it never ended. That is not a missing card or drive. Check IOCHRDY (ISA A10, about 5 V when idle), the 5 V supply and the seating of the card."
+    Say "Shut down and power off at the wall for 30 s before anything else."
+    Finish 1
+}
 if ($m0 -eq 0xFF) { Say "Nothing answers at 87F4h. Check the card is seated and the window (cfg60) read back E30087F0. Stopping."; Finish 1 }
 
 Say "reset: DOR 00 (reset, motors off, DMA/IRQ gate off), CCR 00, DOR 04 (run, no motor, gate off)"

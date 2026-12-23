@@ -30,6 +30,8 @@ ${CC:-cc} $cflags \
 ${CC:-cc} $cflags \
   "$here/test_service_hw.c" "$core/hw/service_hw.c" "$core/hw/ddma.c" "$core/hw/it8888_cfg.c" \
   -o "$out/test_service_hw"
+${CC:-cc} $cflags -I"$core/cards" \
+  "$here/test_card_select.c" -o "$out/test_card_select"
 "$out/test_bridge"
 "$out/test_vdma8237"
 "$out/test_fdc"
@@ -41,3 +43,4 @@ ${CC:-cc} $cflags \
 "$out/test_aspm_auto"
 "$out/test_gf1"
 "$out/test_service_hw"
+"$out/test_card_select"

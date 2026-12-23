@@ -49,11 +49,13 @@ static BOOLEAN AspmCfg(UCHAR bus, UCHAR dev, UCHAR fn, USHORT off, PVOID buf, UL
   RtlZeroMemory(&slot, sizeof(slot));
   slot.u.bits.DeviceNumber = dev;
   slot.u.bits.FunctionNumber = fn;
+  It8888CardsLock();   /* another card's CF8h/CFCh access may be under way (cards.c) */
 #pragma warning(push)
 #pragma warning(disable:4996)
   done = write ? HalSetBusDataByOffset(PCIConfiguration, bus, slot.u.AsULONG, buf, off, len)
                : HalGetBusDataByOffset(PCIConfiguration, bus, slot.u.AsULONG, buf, off, len);
 #pragma warning(pop)
+  It8888CardsUnlock();
   return done == len;
 }
 

@@ -33,16 +33,17 @@ param(
     [switch]$Snapshot,
     [string]$Image = "",
     [switch]$Last,
-    [string]$Sim = ""
+    [string]$Sim = "",
+    [string]$Slot = ""         # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
 )
 $ErrorActionPreference = "Stop"
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\tests\card_pick.ps1")
 $repo   = (Resolve-Path (Join-Path $here "..\..\..\..")).Path
 $ctl    = Join-Path $repo "software\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64\it8888ctl.exe"
 $dosbox = Join-Path $here "..\upstream\bin\x64\Release SDL2\dosbox-x.exe"
 $conf   = Join-Path $here "..\conf\fdc-live.conf"
 $outDir = Join-Path $here "floppy"
-$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 New-Item -ItemType Directory -Force $outDir | Out-Null
 
 if (-not (Test-Path $dosbox)) { throw "DOSBox-X not found at $dosbox (build it with software\emulators\dosbox-x\build.ps1)" }
@@ -58,13 +59,21 @@ function Assert-Elevated($why) {
 function Assert-FdcBoot {
     $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
     $boot = if ($bootEv) { $bootEv.TimeCreated.ToString("o") } else { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o") }
-    $mw = if (Test-Path $mark) { (Get-Content $mark -Raw).Trim() -split '\s+' } else { @() }
-    if ($mw.Count -lt 2 -or $mw[0] -ne $boot -or $mw[1] -ne "fdc") {
+    if ((Get-IsaMark $script:isa $boot) -ne "fdc") {
         Write-Host "This boot is not set up for the floppy yet. Run this first (once per boot):"
         Write-Host "  cd $repo\software\drivers\windows\win10-kmdf\it8888vdma\tests"
-        Write-Host "  .\dev_fdc_readid.ps1"
+        Write-Host "  .\dev_fdc_readid.ps1$(if ($Slot) { " -Slot $Slot" })"
         exit 1
     }
+}
+
+# The card, before anything opens the driver.
+function Select-Card {
+    $script:isa = Select-IsaCard $ctl $Slot
+    if (-not $isa.Ok) { throw $isa.Why }
+    if ($isa.Text) { Write-Host $isa.Text }
+    $no = Protect-IsaCard $ctl $isa
+    if ($no) { throw $no }
 }
 
 # Start-Process with each argument quoted that needs it (Windows PowerShell
@@ -100,6 +109,8 @@ if (-not $Snapshot -and -not $Image -and -not $Last) {
         Write-Host "SIMULATED FDC holding $Sim (no card, no driver)."
     } else {
         Assert-Elevated "DOSBox-X opens the it8888vdma driver"
+        Select-Card
+        if ($isa.Base -ne 0x8000) { $dbArgs += @("-set", ("isa8888 fdc base={0:x}" -f ($isa.Base + 0x7F0))) }
         if (Test-Path $ctl) {
             # the driver refuses a new user while a channel is left armed: say so before DOSBox-X starts
             $st = & $ctl state 2>&1 | Out-String
@@ -138,6 +149,7 @@ if ($Image) {
 } else {
     if (-not (Test-Path $ctl)) { throw "it8888ctl not found at $ctl (build it8888vdma first)" }
     Assert-Elevated "it8888ctl needs the driver"
+    Select-Card
     Assert-FdcBoot
     $g = if ($Geom -eq "auto") { "360k" } else { $Geom }
     $Image = Join-Path $outDir ("floppy-{0}-{1}.img" -f $g, (Get-Date -Format "yyyyMMdd-HHmmss"))

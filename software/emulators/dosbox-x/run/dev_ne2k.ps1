@@ -25,6 +25,7 @@ param(
     [string]$Telnet = "telehack.com",  # the host -Internet telnets to
     [int]$PollUs = 0,
     [switch]$Trace,            # bridge trace file in hdd: every card access, IRQ, guest CS:IP each 100 ms
+    [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [switch]$NoDriver,
     [switch]$NoIdle,           # DOSBox-X "dos idle api=false": INT 2Fh AX=1680h no longer halts the CPU
     [switch]$MtcpLog,          # mTCP's own debug log: SET DEBUGGING=255, LOGFILE=C:\MTCP.LOG (hdd\net\MTCP.LOG)         # do not load NE2000.COM: you type it at the DOS prompt
@@ -32,11 +33,11 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\tests\card_pick.ps1")
 $dosbox = Join-Path $here "..\upstream\bin\x64\Release SDL2\dosbox-x.exe"
 $t      = Join-Path $here "..\..\..\testbed\hdd"
 $conf   = Join-Path $here "..\conf\ne2k.conf"
 $net    = Join-Path $t "net"
-$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $logf   = Join-Path $here ("ne2k-dosbox-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 
 function Say([string]$s) {
@@ -50,12 +51,17 @@ foreach ($p in @($dosbox, $conf)) { if (-not (Test-Path $p)) { Say "MISSING: $p"
 if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl, it8888ctl_dev -ErrorAction SilentlyContinue)) {
     Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; exit 1
 }
+$ctl = Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64\it8888ctl.exe"
+$isa = $(if ($DryRun) { New-IsaCard } else { Select-IsaCard $ctl $Slot })
+if (-not $isa.Ok) { Say $isa.Why; exit 1 }
+if ($isa.Text) { Say $isa.Text }
+$no = Protect-IsaCard $ctl $isa
+if ($no) { Say $no; exit 1 }
 
 # the window must have been set up this boot by dev_ne2k_prom.ps1
 $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o") } else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o") }
-$mw = $(if (Test-Path $mark) { (Get-Content $mark -Raw).Trim() -split '\s+' } else { @() })
-if ($mw.Count -lt 2 -or $mw[0] -ne $boot -or $mw[1] -ne "ne2k-300") {
+if ((Get-IsaMark $isa $boot) -ne "ne2k-300") {
     Say "The NE2000 window is not set up this boot. Run .\dev_ne2k_prom.ps1 first (after a full power-off and boot), then this again."
     if (-not $DryRun) { exit 1 }
 }

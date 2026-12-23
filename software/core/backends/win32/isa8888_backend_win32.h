@@ -6,7 +6,53 @@
 extern "C" {
 #endif
 
-/* Open \\.\IT8888VDMA and fill `be`.  Returns 0 on success; on failure `err`
+/* Several IT8888 cards (2026-12-23).  A card is picked by a selector, from the
+   environment variable IT8888_CARD (isa8888_win32_open) or given:
+     1 2 ...          the driver's number (can change when a card moves)
+     28.3 or 0:28.3   its PCIe root port: the slot
+     asm1083 it8893   the PCIe-to-PCI bridge above it
+   Empty or NULL: the only card.  With more than one card that is an error, so
+   no program ever picks the wrong one by itself. */
+#define ISA8888_CARDS_MAX 8
+typedef struct isa8888_card_id {
+  unsigned number;                        /* 1.. */
+  int have_root, have_bridge;             /* the driver knew it */
+  unsigned bus, dev, fn;                  /* the IT8888 */
+  unsigned root_bus, root_dev, root_fn;
+  unsigned bridge_vendor, bridge_device;
+  unsigned alias, channels;               /* its port block and DMA channel mask */
+} isa8888_card_id;
+/* 1 = the selector names this card */
+static __inline int isa8888_card_match(const char *sel, const isa8888_card_id *c) {
+  static const struct { const char *name; unsigned ven, dev; } br[4] = {
+    {"asm1083", 0x1B21, 0x1080}, {"asm1085", 0x1B21, 0x1080}, {"it8893", 0x1283, 0x8893}, {"it8892", 0x1283, 0x8892}};
+  unsigned v[3] = {0, 0, 0}, n = 0, i, colon = 0;
+  const char *p;
+  for (i = 0; i < 4; ++i) {
+    unsigned k = 0;
+    while (br[i].name[k] && (sel[k] | 0x20) == br[i].name[k]) ++k;
+    if (!br[i].name[k] && !sel[k]) return c->have_bridge && c->bridge_vendor == br[i].ven && c->bridge_device == br[i].dev;
+  }
+  for (p = sel; ; ++n) {                  /* [bus:]device.function, or a number */
+    if (n == 3 || *p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9' && v[n] < 1000) v[n] = v[n] * 10 + (unsigned)(*p++ - '0');
+    if (!*p) break;
+    if (*p == ':' && n == 0) colon = 1;
+    else if (*p != '.' || n != colon) return 0;
+    ++p;
+  }
+  if (n == 0) return v[0] == c->number;
+  if (n != colon + 1) return 0;
+  return c->have_root && (!colon || v[0] == c->root_bus) && v[n - 1] == c->root_dev && v[n] == c->root_fn;
+}
+/* The cards the driver runs (no bus cycle): count, at most max filled. */
+int isa8888_win32_cards(isa8888_card_id *out, int max);
+/* Opens the picked card's device; *handle is a Windows HANDLE.  0 = open;
+   -1 = no device, 1 = the selector names none or more than one of them. */
+int isa8888_win32_open_card(const char *selector, void **handle, isa8888_card_id *id, char *err, size_t errlen);
+
+/* Open the it8888vdma device of the card IT8888_CARD names (\\.\IT8888VDMA
+   when there is one card) and fill `be`.  Returns 0 on success; on failure `err`
    (if not NULL) receives a short reason.  Not available off Windows (-1). */
 int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen);
 /* As isa8888_win32_open, but no IT8888 config cycle ever (no GET_INFO, no

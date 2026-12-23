@@ -53,7 +53,32 @@ cd software\testbed
 
 Every run also checks the driver version and state, the bridges above the IT8888 (`bridge-path`, first run of a boot only) and the driver's counters for slow or refused accesses.
 
-A result with no known-good value yet shows as NEW. Check it, then run again with `-Accept`. After a step that fails on the hardware, no later card step runs. Known-good values and logs are in `software/testbed/regress/`.
+A result with no known-good value yet shows as NEW. Check it, then run again with `-Accept`. After a step that fails on the hardware, no later card step runs. Known-good values and logs are in `software/testbed/regress/`. The bridge path has one known-good value per adapter (IT8893 or ASM1083), so changing adapters is not a failure.
+
+The `gus` run leaves ASPM off on the root port, as `dev_gus_doom.ps1` does. A reboot or `it8888ctl aspm restore` puts it back.
+
+## Two ISA8888 cards in one PC
+
+Passed on the M93p on 2026-12-23, with a floppy controller behind the ASM1083 and a PicoGUS in GUS mode behind the IT8893. `two_cards.ps1` read a 360K disk with 0 retries while the PicoGUS did DMA uploads: 50 verified, 40 of them during the read, slowest access 21 us. Only this pair, one run, no DOSBox-X yet.
+
+Each ISA8888 gets its own driver state, its own device name and its own 4 KB port block: 8000-8FFF for the first card Windows finds, 9000-9FFF for the second. Each card has its own card setup, once per boot, and its own DMA channel mask.
+
+```powershell
+# in software\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64
+.\it8888ctl.exe cards                          # number, root port, adapter, ports and channels of each card
+.\it8888ctl.exe card=it8893 state              # one command on one card
+.\it8888ctl.exe card=it8893 channels 1,3 save  # its DMA channels, at once and for later boots
+```
+
+- A card is named by its number, its root port (`28.3`) or its adapter (`asm1083`, `it8893`). The setup and run scripts and `regress.ps1` take the same as `-Slot`. With two cards and no name given, they stop and list the cards.
+- In it8888ctl, port numbers starting with 8 always mean the named card's own block, so `in 0x8246 1` works on both cards.
+- After fitting the second card, boot once so that Windows installs the driver for it, then shut down, power off and boot again before the first test. DMA tests refuse to run in the boot in which the driver was installed.
+- Only allow DMA channels that a card on that ISA8888 drives: `1,3` for a PicoGUS, `2` for a floppy controller alone.
+- `regress.ps1` keeps separate known-good values for the bridge path and the mask when there are two cards, because bus numbers change.
+- `two_cards.ps1 -Disk <name>` reads the whole floppy on one card while the other does verified PicoGUS uploads. Run `regress.ps1` for each card first, in the same boot.
+- `driver_safety_check.ps1` always tests the first card.
+- If one card is missing from `cards`, or `alive` reads FFFFFFFF, power off and reseat it first. On 2026-12-23 a badly seated card dropped out this way, with a parity error in its PCI status (8A80 instead of 0280).
+- Two cards behind the same bridge or root port are not supported yet: the bridge needs one window for both blocks.
 
 ## Checking audio without listening
 

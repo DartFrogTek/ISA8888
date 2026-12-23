@@ -157,6 +157,42 @@ static void test_alias(void)
   CHECK(isa8888_path_pick_alias(rb, re, 0) == 0);
 }
 
+/* two cards: an ASM1083 on 0:1C.1 (buses 2-3), an IT8893 on 0:1C.3 (4-5) */
+static void test_two_cards(void)
+{
+  ftopo t;
+  fdev *x;
+  isa8888_pci_node par;
+  uint32_t rb[2], re[2], used[2];
+  printf("two cards\n");
+  memset(&t, 0, sizeof(t));
+  x = add(&t, 0, 0x1C, 0, 0x8C108086ul, 0x060400D5ul, 1, 1, 1); pcie(x, 4);
+  x->cfg[3] |= 0x00800000ul;
+  x = add(&t, 0, 0x1C, 1, 0x8C128086ul, 0x060400D5ul, 1, 2, 3); pcie(x, 4);
+  x = add(&t, 0, 0x1C, 3, 0x8C168086ul, 0x060400D5ul, 1, 4, 5); pcie(x, 4);
+  add(&t, 2, 0, 0, ISA8888_ASM108X_ID, 0x06040001ul, 1, 3, 3);
+  add(&t, 3, 0, 0, 0x88881283ul, 0x06800001ul, 0, 0, 0);
+  add(&t, 4, 0, 0, 0x88931283ul, 0x06040141ul, 1, 5, 5);
+  add(&t, 5, 0, 0, 0x88881283ul, 0x06800001ul, 0, 0, 0);
+  CHECK(isa8888_path_find_parent(frd, &t, 5, 4, &par) == 1 && par.bus == 4 && par.device == 0x8893);
+  CHECK(t.reads_bus[2] == 0 && t.reads_bus[3] == 0 && t.reads_bus[5] == 0);   /* the other card's buses are left alone */
+  CHECK(isa8888_path_find_parent(frd, &t, 3, 2, &par) == 1 && par.bus == 2 && par.device == 0x1080);
+  CHECK(t.reads_bus[3] == 0);
+
+  rb[0] = 0x0000; re[0] = 0x0CF7; rb[1] = 0x0D00; re[1] = 0xFFFF;
+  used[0] = 0x8000; used[1] = 0x9000;
+  CHECK(isa8888_path_free_alias(rb, re, 2, used, 0, 0) == 0x8000);
+  CHECK(isa8888_path_free_alias(rb, re, 2, used, 1, 0) == 0x9000);
+  CHECK(isa8888_path_free_alias(rb, re, 2, used, 2, 0) == 0xA000);
+  CHECK(isa8888_path_free_alias(rb, re, 2, used, 1, 0xC000) == 0xC000);
+  CHECK(isa8888_path_free_alias(rb, re, 2, used, 1, 0x8000) == 0x9000);   /* wanted, but taken */
+  CHECK(isa8888_path_free_alias(NULL, NULL, 0, used, 1, 0) == 0x9000);     /* ranges unknown */
+  rb[0] = 0x7000; re[0] = 0x8FFF;
+  CHECK(isa8888_path_free_alias(rb, re, 1, used, 1, 0x9000) == 0x7000);
+  rb[0] = 0x8000; re[0] = 0x8FFF;
+  CHECK(isa8888_path_free_alias(rb, re, 1, used, 1, 0) == 0);
+}
+
 static void test_slow(void)
 {
   int ch = -1;
@@ -177,6 +213,7 @@ int main(void)
   test_it8893();
   test_plan();
   test_alias();
+  test_two_cards();
   test_slow();
   printf(fails ? "pci_path: %d FAILED\n" : "pci_path: all passed\n", fails);
   return fails ? 1 : 0;

@@ -8,6 +8,10 @@
 #   .\set_channel_mask.ps1 -Mask 0x0E      # channels 1, 2, 3 (floppy controller fitted: DMA 2)
 #   .\set_channel_mask.ps1 -Mask 0x0A      # channels 1 and 3 (PicoGUS only, the build default)
 #   .\set_channel_mask.ps1 -Remove         # back to the build default (0A)
+#   ... -Slot it8893                       # with several cards: this one (number, root port or adapter)
+#
+# 2026-12-23: with a driver of contract 3 `it8888ctl channels 1,2,3 save` does
+# the same at once, without the power-off.
 #
 # Bit n = channel n.  Bit 4 (the cascade) is always dropped by the driver.
 # Allow a channel only while a fitted card drives its DREQ line: unmasking a
@@ -15,10 +19,15 @@
 
 param(
     [string]$Mask = "",
-    [switch]$Remove
+    [switch]$Remove,
+    [string]$Slot = ""
 )
 $ErrorActionPreference = "Stop"
-$dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_1283&DEV_8888' } | Select-Object -First 1
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "card_pick.ps1")
+$isa = Select-IsaCard (Join-Path $here "..\dist\Debug_x64\it8888ctl.exe") $Slot
+if (-not $isa.Ok) { Write-Host $isa.Why; exit 1 }
+$dev = Get-IsaPnpDevice $isa
 if (-not $dev) { Write-Host "No IT8888 (PCI VEN_1283 DEV_8888) present."; exit 1 }
 $key = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($dev.InstanceId)\Device Parameters"
 Write-Host "IT8888: $($dev.InstanceId)"

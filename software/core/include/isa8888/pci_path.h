@@ -62,7 +62,9 @@ int isa8888_path_read_node(isa8888_cfg_read32_fn rd, void *ctx, uint8_t bus, uin
                            isa8888_pci_node *n);
 
 /* The PCI-PCI bridge whose secondary bus is `bus`: scans buses 0..last_bus
-   (the driver passes bus - 1: never the IT8888's own bus).  1 = found; *n
+   (the driver passes bus - 1: never the IT8888's own bus).  A bus below a
+   bridge that does not lead to `bus` is not read: with a second IT8888 in
+   the PC, that can be the other card's PCI bus.  1 = found; *n
    has 00h/08h/18h (no PCIe type: one fewer walk of the capability list). */
 int isa8888_path_find_parent(isa8888_cfg_read32_fn rd, void *ctx, uint8_t bus, uint8_t last_bus,
                              isa8888_pci_node *n);
@@ -114,6 +116,14 @@ void isa8888_path_bridge_plan(const isa8888_pci_node *n, uint32_t cfg04, uint32_
    8000-8FFF, else the first 4 KB block at or above 1000h inside a range.
    0 = none fits. */
 uint32_t isa8888_path_pick_alias(const uint32_t *range_base, const uint32_t *range_end, unsigned count);
+
+/* Several IT8888 cards: the first 4 KB block that no other card uses.
+   used[] = the other cards' alias blocks.  8000h up to F000h, then 1000h up
+   to 7000h.  range_count = 0: the root bus's ranges are unknown, any block
+   will do.  `prefer` (0 = none) wins if it is free and inside a range.
+   0 = none left. */
+uint32_t isa8888_path_free_alias(const uint32_t *range_base, const uint32_t *range_end, unsigned range_count,
+                                 const uint32_t *used, unsigned used_count, uint32_t prefer);
 
 /* 1 = one of the ranges holds lo..hi. */
 int isa8888_path_ranges_hold(const uint32_t *range_base, const uint32_t *range_end, unsigned count,

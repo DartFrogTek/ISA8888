@@ -773,8 +773,8 @@ isa8888_floppy *isa8888_floppy_create(const isa8888_backend *be, const isa8888_f
   if (f->retries > 50u)
     f->retries = 50u;
   f->motor_off_ms = (o && o->motor_off_ms) ? o->motor_off_ms : 3000u;
-  if (f->base < 0x8000u || f->base > 0x8FF8u || (f->base >= 0x8378u && f->base <= 0x83FFu)) {
-    snprintf(err, errlen, "floppy base %04X must be in 8000-8FF8 and clear of the IT8888 DDMA block 8380-83FF",
+  if (f->base < 0x8000u || f->base > 0xFFF8u || ((f->base & 0xFFFu) >= 0x378u && (f->base & 0xFFFu) <= 0x3FFu)) {
+    snprintf(err, errlen, "floppy base %04X must be in 8000-FFF8 and clear of the IT8888 DDMA registers (380-3FF in its block)",
              (unsigned)f->base);
     free(f);
     return NULL;

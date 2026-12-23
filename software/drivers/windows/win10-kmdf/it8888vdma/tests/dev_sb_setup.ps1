@@ -42,6 +42,7 @@
 #   .\dev_sb_setup.ps1 -Cfg58Layout   # diagnostic only: KNOWN to cause config timeouts
 
 param(
+    [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [switch]$KeepAspm,
     [switch]$GusLikeWindows,   # accepted for compatibility: now the default
     [switch]$Cfg58Layout,      # diagnostic only: the old layout, known to cause 45 ms config timeouts
@@ -50,9 +51,9 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "card_pick.ps1")
 $ctl    = Join-Path $here "..\dist\Debug_x64\it8888ctl.exe"
 $ctlDev = Join-Path $here "..\dist\Debug_x64\it8888ctl.exe"   # the same tool; the old repo kept a second copy named it8888ctl_dev.exe
-$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $logf   = Join-Path $here ("sb-setup-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 
 # Run an it8888ctl program; stdout and stderr together as plain text.
@@ -117,6 +118,11 @@ foreach ($p in @($ctl, $ctlDev)) { if (-not (Test-Path $p)) { Say "MISSING: $p";
 if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl, it8888ctl_dev -ErrorAction SilentlyContinue)) {
     Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; Finish 1
 }
+$isa = $(if ($DryRun) { New-IsaCard } else { Select-IsaCard $ctl $Slot })
+if (-not $isa.Ok) { Say $isa.Why; Finish 1 }
+if ($isa.Text) { Say $isa.Text }
+$no = Protect-IsaCard $ctl $isa
+if ($no) { Say $no; Finish 1 }
 
 # The shared boot marker: one setup per boot, whichever it is.
 # Power-on identity (2026-12-12): the newest Kernel-Boot event 27, written at
@@ -131,19 +137,16 @@ else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("
 if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
 $fastStartMsg = "This power-on was a Windows Fast Startup resume (boot type $bootType): the card and the IT8888 were powered off, but Windows and the it8888vdma driver kept their state from the boot at $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime). Card setup in that state is untested. Do a full shutdown instead: run  shutdown /s /t 0  then switch off at the wall or PSU switch for 30 s, and boot."
 if ($bootType -gt 0) { Say $fastStartMsg; Finish 1 }
-if (Test-Path $mark) {
-    $mw = (Get-Content $mark -Raw).Trim() -split '\s+'
-    $what = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" })
-    if ($mw[0] -eq $boot) {
-        if ($what -eq "sb") { Say "SB setup already ran this boot ($boot). Nothing to do: go on with sb-step-test." ; Finish 0 }
-        Say "This boot was already set up by $(if ($what -eq 'gus') { 'dev_gus_doom.ps1 (GUS)' } else { 'pgus_set_sb_mode_safe.ps1 (mode switch)' })."
-        Say "A second init + bridge-iowin in one boot froze the PC (2026-12-11). Shut down, power off fully, boot, then run this first."
-        Finish 1
-    }
+$what = Get-IsaMark $isa $boot
+if ($what) {
+    if ($what -eq "sb") { Say "SB setup already ran this boot ($boot). Nothing to do: go on with sb-step-test." ; Finish 0 }
+    Say "This boot was already set up by $(if ($what -eq 'gus') { 'dev_gus_doom.ps1 (GUS)' } else { 'pgus_set_sb_mode_safe.ps1 (mode switch)' })."
+    Say "A second init + bridge-iowin in one boot froze the PC (2026-12-11). Shut down, power off fully, boot, then run this first."
+    Finish 1
 }
 
 # Driver (re)installed after this boot started: setup is fine, DDMA is not.
-$dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'VEN_1283&DEV_8888' } | Select-Object -First 1
+$dev = Get-IsaPnpDevice $isa
 if ($dev) {
     $inst = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_InstallDate -ErrorAction SilentlyContinue).Data
     $bootT = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
@@ -204,7 +207,7 @@ if ($Cfg58Layout) {
         Ctl $ctl @("window", "0x64", "0x8788", "4") | Out-Null
     }
 }
-if (-not $DryRun) { "$boot sb" | Set-Content $mark }
+if (-not $DryRun) { Set-IsaMark $isa $boot "sb" }
 Say "marker: $boot sb"
 
 if (-not $KeepAspm) {

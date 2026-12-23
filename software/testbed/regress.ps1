@@ -9,10 +9,15 @@
 #   .\regress.ps1 -Card fdc -Disk scratch1 -WriteTest   # DESTROYS one track of the disk first
 #   .\regress.ps1 -Card gus                    # PicoGUS in GUS mode: DDMA uploads, verified
 #   .\regress.ps1 -Card ne2k                   # NE2000: PROM (MAC) and buffer RAM
+#   ... -Slot it8893                           # which ISA8888, when there are several
 #   ... -Accept                                # save this run's values as known-good
 #
 # The script can't tell which card is fitted without writing to unknown ports,
 # so -Card is required.  Cards that aren't fitted are simply not run.
+#
+# Several ISA8888 cards in the PC (2026-12-23): -Slot says which one this run
+# is for (number, root port or adapter, see `it8888ctl cards`); each has its own
+# card setup and its own known-good values.  two_cards.ps1 runs two at once.
 #
 # Run it elevated, with DOSBox-X closed, on a boot after a full power-off (one
 # card setup per boot).  A second run in the same boot, same card, repeats the
@@ -38,6 +43,7 @@
 
 param(
     [ValidateSet('fdc', 'gus', 'ne2k')][string]$Card,
+    [string]$Slot = '',               # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [string]$Disk = 'default',        # -Card fdc: a name for the disk in the drive; its image is compared under this name
     [ValidateSet('360k', '360k-250', '320k', '320k-250', '1200k')][string]$Geometry = '360k',
     [switch]$NoImage,                 # -Card fdc: skip the whole-disk image (about 45 s for 360K)
@@ -54,7 +60,6 @@ $vdma  = Join-Path $here '..\drivers\windows\win10-kmdf\it8888vdma'
 $ctl   = Join-Path $vdma 'dist\Debug_x64\it8888ctl.exe'
 $tests = Join-Path $vdma 'tests'
 $gus   = Join-Path $here '..\emulators\dosbox-x\run\dev_gus_doom.ps1'
-$mark  = Join-Path ($env:TEMP) 'isa8888-setup-boot.txt'
 $psExe = (Get-Process -Id $PID).Path
 $goodDir  = Join-Path $here 'regress\known-good'
 $goodFile = Join-Path $goodDir "$([Environment]::MachineName).json"
@@ -66,6 +71,8 @@ if ($Disk -notmatch '^[A-Za-z0-9_-]+$') { Quit '-Disk: letters, digits, - and _ 
 if ($WriteTest -and $Card -ne 'fdc') { Quit '-WriteTest is for -Card fdc.' }
 if ($WriteTest -and -not $PSBoundParameters.ContainsKey('Disk')) { Quit '-WriteTest destroys a track: name the scratch disk with -Disk, so it is not mixed up with another disk''s image.' }
 foreach ($p in @($ctl, $tests, $gus)) { if (-not (Test-Path $p)) { Quit "MISSING: $p" } }
+. (Join-Path $tests 'card_pick.ps1')
+$isa = New-IsaCard
 
 # ---- results ----
 $results = New-Object System.Collections.Generic.List[object]
@@ -158,6 +165,21 @@ function Get-PathLines([string[]]$lines) {
     } | ForEach-Object { $_ -replace '(== IT8888 .*command [0-9A-F]{4}) status [0-9A-F]{4}', '$1' })
 }
 
+# Known-good key for the bridge path: one per adapter card, named after the last
+# bridge above the IT8888 (1B21:1080 = ASM1083), so that changing adapters is
+# not a failure and -Accept keeps the other adapter's values.
+function Get-PathKey([string[]]$lines) {
+    $id = 'none'
+    foreach ($l in $lines) { if ($l -match '^== \[\d+\] \S+ ([0-9A-Fa-f]{4}:[0-9A-Fa-f]{4})\b') { $id = $Matches[1].ToUpper() } }
+    return "bridge-path.$id"
+}
+# Files saved before 2026-12-23 have one bridge path with no adapter in its name.
+if ($known.ContainsKey('bridge-path')) {
+    $k = Get-PathKey @($known['bridge-path'])
+    if (-not $known.ContainsKey($k)) { $known[$k] = $known['bridge-path'] }
+    $known.Remove('bridge-path')
+}
+
 # ---- before anything runs ----
 $need = @{ fdc = 2; gus = 1; ne2k = -1 }[$Card]
 $fresh = $true
@@ -165,22 +187,28 @@ if (-not $DryRun) {
     $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Quit 'Run this in an elevated PowerShell (Run as administrator).' }
     if (Get-Process dosbox-x, it8888ctl -ErrorAction SilentlyContinue) { Quit 'Close DOSBox-X and it8888ctl first (the driver allows one user at a time).' }
+    $isa = Select-IsaCard $ctl $Slot        # the child scripts and it8888ctl get it from $env:IT8888_CARD
+    if (-not $isa.Ok) { Quit $isa.Why }
+    $no = Protect-IsaCard $ctl $isa
+    if ($no) { Quit $no }
     # power-on identity and the shared once-per-boot marker, as in dev_fdc_readid.ps1
     $ev = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
     if ($ev) { $boot = $ev.TimeCreated.ToString('o'); $bootType = [int]$ev.Properties[0].Value }
     else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o'); $bootType = -1 }
     if ($bootType -gt 0) { Quit "This power-on was a Windows Fast Startup resume. Run  shutdown /s /t 0 , switch off at the wall for 30 s, and boot." }
-    if (Test-Path $mark) {
-        $mw = (Get-Content $mark -Raw).Trim() -split '\s+'
-        $what = $(if ($mw.Count -gt 1) { $mw[1] } else { 'gus' })
-        if ($mw[0] -eq $boot) {
-            if ($what -ne $Card) { Quit "This boot was already set up for '$what'. One card setup per boot: shut down, power off fully, boot, then run this." }
-            $fresh = $false
-        }
+    $what = (Get-IsaMark $isa $boot) -replace '^ne2k-.*', 'ne2k'     # dev_ne2k_prom.ps1 adds the card's base
+    if ($what) {
+        if ($what -ne $Card) { Quit "This boot was already set up for '$what'. One card setup per boot: shut down, power off fully, boot, then run this." }
+        $fresh = $false
     }
 }
 
+# Bus numbers and channel masks differ once there is a second card, so those
+# values are kept apart from the one-card ones.
+$many = $(if ($isa.Count -gt 1) { ".$($isa.Count)cards" } else { '' })
+
 Log "=== ISA8888 regression run: card $Card$(if ($DryRun) { ' (DRY RUN)' }) $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
+if ($isa.Text) { Log $isa.Text }
 
 # ---- 1. driver ----
 $r = Ctl @('version')
@@ -194,9 +222,9 @@ if (-not $DryRun -and -not $script:stopped) {
     elseif (-not $s0.Parsed) { $script:stopped = $true; Result 'driver state' 'FAIL' 'cannot read the counters from it8888ctl state' }
     elseif ($need -ge 0 -and -not ($s0.Mask -band (1 -shl $need))) {
         $script:stopped = $true
-        Result 'driver state' 'FAIL' ("DMA channel {0} is not allowed (mask {1:X2}): see tests\set_channel_mask.ps1" -f $need, $s0.Mask)
+        Result 'driver state' 'FAIL' ("DMA channel {0} is not allowed (mask {1:X2}). If the fitted card drives it: it8888ctl channels {0} save, or a list such as 1,2,3" -f $need, $s0.Mask)
     }
-    else { Compare-Known 'channel mask' "mask.$Card" ('{0:X2}' -f $s0.Mask) ('mask {0:X2}' -f $s0.Mask) }
+    else { Compare-Known 'channel mask' "mask.$Card$many" ('{0:X2}' -f $s0.Mask) ('mask {0:X2}' -f $s0.Mask) }
 }
 
 # ---- 2. the path to the IT8888, before the card setup ----
@@ -210,7 +238,7 @@ if (-not $script:stopped) {
             if (-not $DryRun) {
                 $pl = @(Get-PathLines $r.Lines)
                 if ($r.Exit -ne 0 -or $pl.Count -lt 5) { Fail-Card 'bridge path' $r 'bridge-path failed' }
-                else { Compare-Known 'bridge path' 'bridge-path' $pl "$($pl.Count) lines" }
+                else { $pk = Get-PathKey $pl; Compare-Known 'bridge path' "$pk$many" $pl "adapter $($pk -replace '^bridge-path\.', ''), $($pl.Count) lines" }
             }
         }
     }

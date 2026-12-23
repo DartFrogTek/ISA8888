@@ -55,6 +55,7 @@ typedef struct win32_ctx {
   int ring_via_driver;                   /* isa8888_win32_set_ring_via_driver, default 0 */
   int ring_last;                         /* last ring arm: 0 none, 1 port path, 2 driver flag */
   IT8888_VERSION ver;                    /* what the driver reported at open */
+  isa8888_card_id card;                  /* which card this is */
 } win32_ctx;
 
 static BOOL raw_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
@@ -599,6 +600,105 @@ static DWORD WINAPI watchdog_main(LPVOID arg) {
 
 static void w_stop_all(void *ctx);
 
+/* ---- which card (2026-12-23): \\.\IT8888VDMA, \\.\IT8888VDMA2, ... ---- */
+static HANDLE card_open(unsigned number, isa8888_card_id *id) {
+  char name[32];
+  IT8888_CARD k;
+  DWORD r = 0;
+  HANDLE h;
+  if (number == 1)
+    snprintf(name, sizeof(name), "%s", IT8888_DEVICE_DOS_NAME);
+  else
+    snprintf(name, sizeof(name), "%s%u", IT8888_DEVICE_DOS_NAME, number);
+  h = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                  FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE)
+    return h;
+  memset(id, 0, sizeof(*id));
+  id->number = number;
+  memset(&k, 0, sizeof(k));
+  if (DeviceIoControl(h, IOCTL_IT8888_GET_CARD, NULL, 0, &k, sizeof(k), &r, NULL) && r >= sizeof(k)) {
+    id->have_root = (k.Flags & IT8888_CARD_F_ROOT_PORT) != 0;
+    id->have_bridge = (k.Flags & IT8888_CARD_F_BRIDGE) != 0;
+    id->bus = k.Bus; id->dev = k.Device; id->fn = k.Function;
+    id->root_bus = k.RootBus; id->root_dev = k.RootDevice; id->root_fn = k.RootFunction;
+    id->bridge_vendor = k.BridgeVendorId; id->bridge_device = k.BridgeDeviceId;
+    id->alias = k.Alias; id->channels = k.ChannelAllowMask;
+  }   /* a driver before contract 3 runs one card only: the number is all there is */
+  return h;
+}
+
+int isa8888_win32_cards(isa8888_card_id *out, int max) {
+  unsigned i;
+  int n = 0;
+  for (i = 1; i <= IT8888_MAX_CARDS; ++i) {
+    isa8888_card_id id;
+    HANDLE h = card_open(i, &id);
+    if (h == INVALID_HANDLE_VALUE)
+      continue;
+    CloseHandle(h);
+    if (n < max)
+      out[n] = id;
+    ++n;
+  }
+  return n;
+}
+
+int isa8888_win32_open_card(const char *sel, void **handle, isa8888_card_id *id, char *err, size_t errlen) {
+  HANDLE pick = INVALID_HANDLE_VALUE;
+  DWORD e = 0;
+  unsigned i, cards = 0, hits = 0;
+  char list[256];
+  size_t at = 0;
+  list[0] = 0;
+  for (i = 1; i <= IT8888_MAX_CARDS; ++i) {
+    isa8888_card_id c;
+    HANDLE h = card_open(i, &c);
+    if (h == INVALID_HANDLE_VALUE) {
+      if (i == 1)
+        e = GetLastError();
+      continue;
+    }
+    ++cards;
+    if (at < sizeof(list) - 1) {
+      int w = c.have_root ? snprintf(list + at, sizeof(list) - at, "%s%u (slot %u.%u)", cards > 1 ? ", " : "", c.number, c.root_dev, c.root_fn)
+                          : snprintf(list + at, sizeof(list) - at, "%s%u", cards > 1 ? ", " : "", c.number);
+      if (w > 0)
+        at += (size_t)w;
+    }
+    if (sel && sel[0] && !isa8888_card_match(sel, &c)) {
+      CloseHandle(h);
+      continue;
+    }
+    if (hits++ == 0) {
+      pick = h;
+      *id = c;
+    } else {
+      CloseHandle(h);
+    }
+  }
+  if (hits == 1) {
+    *handle = pick;
+    return 0;
+  }
+  if (pick != INVALID_HANDLE_VALUE)
+    CloseHandle(pick);
+  if (err) {
+    if (cards == 0)
+      snprintf(err, errlen, "cannot open %s (error %lu). Is it8888vdma installed, and is it8888ctl closed?",
+               IT8888_DEVICE_DOS_NAME, (unsigned long)e);
+    else if (!sel || !sel[0])
+      snprintf(err, errlen, "there are %u ISA8888 cards: %s. Say which one: set IT8888_CARD to a number, a slot such as "
+               "28.3, asm1083 or it8893 (`it8888ctl cards` lists them)", cards, list);
+    else
+      snprintf(err, errlen, "IT8888_CARD=%.40s names %s of the ISA8888 cards here: %s (`it8888ctl cards` lists them)", sel,
+               hits ? "more than one" : "none", list);
+  }
+  if (cards == 0)
+    SetLastError(e);
+  return cards == 0 ? -1 : 1;
+}
+
 static int open_impl(isa8888_backend *be, char *err, size_t errlen, int no_config);
 
 int isa8888_win32_open(isa8888_backend *be, char *err, size_t errlen) {
@@ -623,15 +723,19 @@ static int open_impl(isa8888_backend *be, char *err, size_t errlen, int no_confi
   if (!c)
     return -1;
   c->wr = (IT8888_DMA_WRITE *)calloc(1, sizeof(*c->wr));
-  c->dev = CreateFileA(IT8888_DEVICE_DOS_NAME, GENERIC_READ | GENERIC_WRITE,
-                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                       FILE_ATTRIBUTE_NORMAL, NULL);
+  {
+    void *dev = NULL;
+    char sel[64];
+    DWORD len = GetEnvironmentVariableA("IT8888_CARD", sel, sizeof(sel));
+    if (len == 0 || len >= sizeof(sel))
+      sel[0] = 0;
+    if (!c->wr || isa8888_win32_open_card(sel, &dev, &c->card, err, errlen) != 0)
+      dev = INVALID_HANDLE_VALUE;
+    c->dev = (HANDLE)dev;
+  }
   if (!c->wr || c->dev == INVALID_HANDLE_VALUE) {
-    if (err)
-      snprintf(err, errlen,
-               "cannot open %s (error %lu). Is it8888vdma installed, and is "
-               "it8888ctl closed?",
-               IT8888_DEVICE_DOS_NAME, (unsigned long)GetLastError());
+    if (!c->wr && c->dev != INVALID_HANDLE_VALUE)
+      CloseHandle(c->dev);
     free(c->wr);
     free(c);
     return -1;
@@ -868,12 +972,15 @@ int isa8888_win32_driver_safety(const isa8888_backend *be, char *buf, size_t n) 
 
 int isa8888_win32_driver_version(const isa8888_backend *be, char *buf, size_t n) {
   const win32_ctx *c = be ? (const win32_ctx *)be->ctx : NULL;
+  char where[48] = "";
   if (!c || !buf || !n)
     return -1;
-  snprintf(buf, n, "it8888vdma %u.%u.%u.%u, IOCTL contract %u (serves %u-%u), features %08X",
+  if (c->card.have_root)
+    snprintf(where, sizeof(where), ", card %u in slot %u.%u", c->card.number, c->card.root_dev, c->card.root_fn);
+  snprintf(buf, n, "it8888vdma %u.%u.%u.%u, IOCTL contract %u (serves %u-%u), features %08X%s",
            (unsigned)c->ver.Driver[0], (unsigned)c->ver.Driver[1], (unsigned)c->ver.Driver[2],
            (unsigned)c->ver.Driver[3], (unsigned)IT8888_CONTRACT_VERSION, (unsigned)c->ver.ContractOldest,
-           (unsigned)c->ver.Contract, (unsigned)c->ver.Features);
+           (unsigned)c->ver.Contract, (unsigned)c->ver.Features, where);
   return 0;
 }
 uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) {
@@ -941,6 +1048,12 @@ void isa8888_win32_set_ring_via_driver(isa8888_backend *be, int on) { (void)be; 
 int isa8888_win32_driver_safety(const isa8888_backend *be, char *buf, size_t n) { (void)be; (void)buf; (void)n; return -1; }
 int isa8888_win32_driver_version(const isa8888_backend *be, char *buf, size_t n) { (void)be; (void)buf; (void)n; return -1; }
 int isa8888_win32_alias(const isa8888_backend *be, uint16_t *alias) { (void)be; (void)alias; return -1; }
+int isa8888_win32_cards(isa8888_card_id *out, int max) { (void)out; (void)max; return 0; }
+int isa8888_win32_open_card(const char *selector, void **handle, isa8888_card_id *id, char *err, size_t errlen) {
+  (void)selector; (void)handle; (void)id;
+  if (err && errlen) err[0] = 0;
+  return -1;
+}
 uint32_t isa8888_win32_guard_count(const isa8888_backend *be, uint32_t *blocks) {
   (void)be;
   if (blocks)

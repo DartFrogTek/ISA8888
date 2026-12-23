@@ -28,6 +28,33 @@ static VOID It8888ReadChannelAllowMask(PDEVICE_CONTEXT ctx)
   It8888Trace(ctx, IT8888_TRACE_INFO, 0xA110, ctx->ChannelAllowMask, v);
 }
 
+/* IOCTL_IT8888_SET_CHANNELS: the same mask while the driver runs.  The registry
+   is written first, so a failed write changes nothing.  No hardware access. */
+NTSTATUS It8888ChannelsSet(PDEVICE_CONTEXT ctx, PIT8888_CHANNELS io)
+{
+  ULONG old = ctx->ChannelAllowMask;
+  if ((io->Mask & ~0xEFu) || (io->Flags & ~IT8888_CHANNELS_PERSIST))
+    return STATUS_INVALID_PARAMETER;
+  if (io->Flags & IT8888_CHANNELS_PERSIST) {
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS st = WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ | KEY_WRITE,
+                                           WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(st))
+      return st;
+    RtlInitUnicodeString(&name, L"ChannelAllowMask");
+    st = WdfRegistryAssignULong(key, &name, io->Mask);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(st))
+      return st;
+  }
+  ctx->ChannelAllowMask = io->Mask;
+  io->OldMask = old;
+  io->Reserved = 0;
+  It8888Trace(ctx, IT8888_TRACE_INFO, 0xA111, io->Mask, ((ULONGLONG)io->Flags << 32) | old);
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
   UNREFERENCED_PARAMETER(Driver);
@@ -37,7 +64,6 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   PDEVICE_CONTEXT ctx;
   WDF_IO_QUEUE_CONFIG qcfg;
   WDF_INTERRUPT_CONFIG icfg; WDF_DMA_ENABLER_CONFIG dmacfg; WDF_PNPPOWER_EVENT_CALLBACKS pnp;
-  UNICODE_STRING sym;
   WDF_FILEOBJECT_CONFIG fcfg;
   WDF_OBJECT_ATTRIBUTES fattrs;
 
@@ -51,6 +77,7 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
   WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_IT8888VDMA);
   WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered); WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp); pnp.EvtDevicePrepareHardware = It8888EvtPrepareHardware; pnp.EvtDeviceReleaseHardware = It8888EvtReleaseHardware; pnp.EvtDeviceD0Entry = It8888EvtD0Entry; pnp.EvtDeviceD0Exit = It8888EvtD0Exit; WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp); WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
+  attrs.EvtCleanupCallback = It8888EvtDeviceCleanup;   /* out of the card table */
   status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
   if (!NT_SUCCESS(status))
     return status;
@@ -60,6 +87,7 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   ctx->Device = device;
   ctx->VendorId = IT8888_VENDOR_ID_DEFAULT;
   ctx->DeviceId = IT8888_DEVICE_ID_DEFAULT;
+  ctx->CfgLock.Mode = IT8888_CFGLOCK_MODE_AUTO;
   KeInitializeEvent(&ctx->IrqEvent, NotificationEvent, FALSE);
 
   WDF_OBJECT_ATTRIBUTES lockAttrs;
@@ -84,8 +112,7 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   It8888ReadChannelAllowMask(ctx);   /* 2026-12-14: registry, else the build default */
   Vdma8237Reset(ctx);
 
-  RtlInitUnicodeString(&sym, IT8888_DOS_DEVICE_NAME);
-  status = WdfDeviceCreateSymbolicLink(device, &sym);
+  status = It8888CardAdd(ctx);   /* its number, device name and alias block */
   if (!NT_SUCCESS(status))
     return status;
 
@@ -262,7 +289,7 @@ VOID It8888EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
 
 ULONG It8888SafeFeatures(VOID)
 {
-  return 0
+  return 0 | IT8888_FEATURE_CARDS
 #if IT8888_SAFE_SINGLE_OWNER
          | IT8888_FEATURE_SINGLE_OWNER
 #endif
@@ -270,7 +297,7 @@ ULONG It8888SafeFeatures(VOID)
          | IT8888_FEATURE_CLOSE_SAFE
 #endif
 #if IT8888_SAFE_CHANNEL_ALLOW
-         | IT8888_FEATURE_CHANNEL_ALLOW
+         | IT8888_FEATURE_CHANNEL_ALLOW | IT8888_FEATURE_SET_CHANNELS
 #endif
 #if IT8888_SAFE_VDMA16_FIX
          | IT8888_FEATURE_VDMA16_FIX

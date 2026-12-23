@@ -14,6 +14,7 @@ The contract is `software/drivers/windows/win10-kmdf/it8888vdma/driver/public.h`
 | --- | --- |
 | 1 | `IOCTL_IT8888_GET_VERSION` added. Everything before it is contract 0. |
 | 2 | `IOCTL_IT8888_GET_ASPM` and `IOCTL_IT8888_SET_ASPM` added (feature bit 4000h). Callers built for contract 1 still work. |
+| 3 | `IOCTL_IT8888_GET_CARD` (feature bit 8000h) and `IOCTL_IT8888_SET_CHANNELS` (10000h) added. Older callers still work. |
 
 ## PCI/config/I/O
 
@@ -23,6 +24,16 @@ The contract is `software/drivers/windows/win10-kmdf/it8888vdma/driver/public.h`
 - `IOCTL_IT8888_PORT_READ`
 - `IOCTL_IT8888_PORT_WRITE`
 - `IOCTL_IT8888_INIT_DEFAULT`
+
+## Several cards
+
+Each card has its own device and its own driver state (owner, DMA, safety record, channel mask). The first card is `\\.\IT8888VDMA`, the next ones `\\.\IT8888VDMA2` to `\\.\IT8888VDMA8`. Each gets its own 4 KB port block: 8000h for the first, the next free one for the others.
+
+- `IOCTL_IT8888_GET_CARD` (driver state only, any handle): the card's number, where it is (root port, the bridge above it, bus/device/function), its port block and its channel mask.
+- `IOCTL_IT8888_SET_CHANNELS`: which DMA channels this card may unmask, at once; optionally also stored for the next driver start. Refused while a channel is armed or abandoned, and for channel 4.
+- Config calls (`PCI_CFGRW`, `BRIDGE_IOWIN`) refuse the other card's PCI bus and port block with error 487.
+
+`isa8888_win32_open` and it8888ctl take the card from the environment variable `IT8888_CARD` (its number, its root port such as `28.3`, or its adapter: `asm1083`, `it8893`). With several cards and no choice they refuse and list the cards.
 
 ## DMA buffer
 

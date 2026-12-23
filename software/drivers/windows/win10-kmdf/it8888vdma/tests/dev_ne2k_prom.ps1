@@ -53,14 +53,15 @@ param(
     [int]$Seconds = 20,
     [switch]$Arp,              # after the PROM: send ONE ARP probe on the cable and wait for the reply
     [string]$Target = "",      # with -Arp: IPv4 to ask for (default: this PC's default gateway)        # with -Rx: how long to listen             # after the PROM: one 60-byte frame in internal loopback (TCR 02h), polled
+    [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [switch]$KeepAspm,
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "card_pick.ps1")
 $ctl    = Join-Path $here "..\dist\Debug_x64\it8888ctl.exe"
 $ctlDev = Join-Path $here "..\dist\Debug_x64\it8888ctl.exe"   # the same tool; the old repo kept a second copy named it8888ctl_dev.exe
-$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $logf   = Join-Path $here ("ne2k-prom-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 
 # ---- base check: 32-port window inside 8000-8FFF, clear of the other windows ----
@@ -491,6 +492,11 @@ foreach ($p in @($ctl, $ctlDev)) { if (-not (Test-Path $p)) { Say "MISSING: $p";
 if (-not $DryRun -and (Get-Process dosbox-x, it8888ctl, it8888ctl_dev -ErrorAction SilentlyContinue)) {
     Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; Finish 1
 }
+$isa = $(if ($DryRun) { New-IsaCard } else { Select-IsaCard $ctl $Slot })
+if (-not $isa.Ok) { Say $isa.Why; Finish 1 }
+if ($isa.Text) { Say $isa.Text }
+$no = Protect-IsaCard $ctl $isa
+if ($no) { Say $no; Finish 1 }
 
 # ---- once-per-boot setup (same gates as dev_fdc_readid.ps1) ----
 $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
@@ -503,15 +509,12 @@ if ($bootType -gt 0) {
 }
 $tag = "ne2k-{0:x}" -f $Base
 $doSetup = $true
-if (Test-Path $mark) {
-    $mw = (Get-Content $mark -Raw).Trim() -split '\s+'
-    $what = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" })
-    if ($mw[0] -eq $boot) {
-        if ($what -eq $tag) { Say "NE2000 setup for this base already ran this boot; repeating only the test."; $doSetup = $false }
-        else {
-            Say "This boot was already set up for '$what'. A second init + bridge-iowin in one boot froze the PC (2026-12-11), and a window change after card access is a config cycle after card I/O. Shut down, power off fully, boot, then run this first."
-            Finish 1
-        }
+$what = Get-IsaMark $isa $boot
+if ($what) {
+    if ($what -eq $tag) { Say "NE2000 setup for this base already ran this boot; repeating only the test."; $doSetup = $false }
+    else {
+        Say "This boot was already set up for '$what'. A second init + bridge-iowin in one boot froze the PC (2026-12-11), and a window change after card access is a config cycle after card I/O. Shut down, power off fully, boot, then run this first."
+        Finish 1
     }
 }
 
@@ -546,7 +549,7 @@ if ($doSetup) {
     Ctl $ctl @("window", "0x60", "0x87F0", "8") | Out-Null
     Ctl $ctl @("cfgwrite", "0x64", "4", ("0x{0:x8}" -f $cfg64)) | Out-Null
     Ctl $ctl @("cfgread", "0x64", "4") | Out-Null
-    if (-not $DryRun) { "$boot $tag" | Set-Content $mark }
+    if (-not $DryRun) { Set-IsaMark $isa $boot "$tag" }
     Say "marker: $boot $tag"
     if (-not $KeepAspm) {
         Say "> it8888ctl_dev.exe aspm off"

@@ -31,6 +31,7 @@ static BOOLEAN It8888IoctlIsHardwareFree(ULONG code)
   case IOCTL_IT8888_GET_STATE:
   case IOCTL_IT8888_GET_SAFETY:   /* Part E; SET_SAFETY claims ownership */
   case IOCTL_IT8888_GET_ASPM:     /* SET_ASPM claims ownership */
+  case IOCTL_IT8888_GET_CARD:
   case IOCTL_IT8888_IRQ_STATUS:
   case IOCTL_IT8888_TRACE_GET:
   case IOCTL_IT8888_DMA_INFO:
@@ -175,7 +176,7 @@ VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     GET_IN(IT8888_PCI_CFG_RW, in);
     GET_OUT(IT8888_PCI_CFG_RW, out);
     *out = *in;
-    status = It8888PciCfgRwBdf(out);
+    status = It8888PciCfgRwBdf(ctx, out);
     if (NT_SUCCESS(status)) COMPLETE(sizeof(*out));
     break;
 }
@@ -183,14 +184,14 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
     GET_IN(IT8888_BRIDGE_IOWIN, in);
     GET_OUT(IT8888_BRIDGE_IOWIN, out);
     *out = *in;
-    status = It8888BridgeSetIoWindow(out);
+    status = It8888BridgeSetIoWindow(ctx, out);
     if (NT_SUCCESS(status)) COMPLETE(sizeof(*out));
     break;
 } case IOCTL_IT8888_PCI_DUMPCFG: {
     GET_IN(IT8888_PCI_CFG_DUMP, in);
     GET_OUT(IT8888_PCI_CFG_DUMP, out);
     *out = *in;
-    status = It8888PciDumpCfgBdf(out);
+    status = It8888PciDumpCfgBdf(ctx, out);
     if (NT_SUCCESS(status)) COMPLETE(sizeof(*out));
     break;
 } case IOCTL_IT8888_GET_INFO:
@@ -269,14 +270,41 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
       if (in->Base != 0) {
         if (!ISA8888_ALIAS_VALID(in->Base)) { status = STATUS_INVALID_PARAMETER; break; }
         if (ctx->Ddma.Armed) { status = STATUS_DEVICE_BUSY; break; }
-        g_It8888Alias = (USHORT)in->Base;
+        status = It8888CardSetAlias(ctx, in->Base);   /* refused if another card has it */
+        if (!NT_SUCCESS(status))
+          break;
         It8888Trace(ctx, IT8888_TRACE_INFO, 0x210, in->Base, 0);
       }
-      out->Base = g_It8888Alias;
+      out->Base = ctx->Alias;
       out->Reserved = 0;
       COMPLETE(sizeof(*out));
       break;
     }
+    case IOCTL_IT8888_GET_CARD:
+    {
+      GET_OUT(IT8888_CARD, out);
+      It8888CardGet(ctx, out);
+      COMPLETE(sizeof(*out));
+      break;
+    }
+#if IT8888_SAFE_CHANNEL_ALLOW
+    case IOCTL_IT8888_SET_CHANNELS:
+    {
+      GET_IN(IT8888_CHANNELS, in);
+      GET_OUT(IT8888_CHANNELS, out);
+      if (out != in)
+        *out = *in;        /* METHOD_BUFFERED: the same system buffer */
+      /* the mask of a live channel stays as it was when it was unmasked */
+      if ((ctx->Ddma.Armed && !(ctx->Ddma.Flags & IT8888_DDMA_FLAG_DRY_RUN)) || ctx->Abandoned) {
+        status = STATUS_DEVICE_BUSY;
+        break;
+      }
+      status = It8888ChannelsSet(ctx, out);
+      if (NT_SUCCESS(status))
+        COMPLETE(sizeof(*out));
+      break;
+    }
+#endif
     case IOCTL_IT8888_INIT_DEFAULT:
     {
       status = It8888ApplyDefaultInit(ctx);

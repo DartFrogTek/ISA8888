@@ -61,10 +61,18 @@ static int no_device(uint32_t id)
 int isa8888_path_find_parent(isa8888_cfg_read32_fn rd, void *ctx, uint8_t bus, uint8_t last_bus,
                              isa8888_pci_node *n)
 {
-  unsigned b, d, f;
+  unsigned b, d, f, k;
+  uint8_t skip[32];     /* one bit per bus: below a bridge that leads elsewhere */
   if (bus == 0)
     return 0;
+  for (k = 0; k < 32u; ++k)
+    skip[k] = 0;
   for (b = 0; b <= last_bus; ++b) {
+    if (skip[b >> 3] & (1u << (b & 7u))) {
+      if (b == 255u)
+        break;
+      continue;
+    }
     for (d = 0; d < 32u; ++d) {
       for (f = 0; f < 8u; ++f) {
         uint32_t id = 0, hdr = 0, bn = 0;
@@ -76,8 +84,14 @@ int isa8888_path_find_parent(isa8888_cfg_read32_fn rd, void *ctx, uint8_t bus, u
         if (!RD(b, d, f, 0x0C, &hdr))
           hdr = 0;
         hdr = (hdr >> 16) & 0xFFu;
-        if ((hdr & 0x7Fu) == 1u && RD(b, d, f, 0x18, &bn) && ((bn >> 8) & 0xFFu) == bus)
-          return read_ids(rd, ctx, (uint8_t)b, (uint8_t)d, (uint8_t)f, id, n);
+        if ((hdr & 0x7Fu) == 1u && RD(b, d, f, 0x18, &bn)) {
+          unsigned sec = (unsigned)((bn >> 8) & 0xFFu), sub = (unsigned)((bn >> 16) & 0xFFu);
+          if (sec == bus)
+            return read_ids(rd, ctx, (uint8_t)b, (uint8_t)d, (uint8_t)f, id, n);
+          if (sec > b && sec <= sub && (bus < sec || bus > sub))
+            for (k = sec; k <= sub; ++k)
+              skip[k >> 3] |= (uint8_t)(1u << (k & 7u));
+        }
         if (f == 0 && !(hdr & 0x80u))
           break;
       }
@@ -220,6 +234,23 @@ uint32_t isa8888_path_pick_alias(const uint32_t *range_base, const uint32_t *ran
     if (c < 0x1000ul)
       c = 0x1000ul;
     if (c + 0xFFFul <= range_end[k] && c <= 0xF000ul)
+      return c;
+  }
+  return 0;
+}
+
+uint32_t isa8888_path_free_alias(const uint32_t *range_base, const uint32_t *range_end, unsigned range_count,
+                                 const uint32_t *used, unsigned used_count, uint32_t prefer)
+{
+  unsigned i, k;
+  for (i = 0; i <= 15u; ++i) {
+    uint32_t c = (i == 0) ? prefer : (i <= 8u) ? (uint32_t)(i + 7u) << 12 : (uint32_t)(i - 8u) << 12;
+    if (c < 0x1000ul || c > 0xF000ul || (c & 0xFFFul))
+      continue;
+    for (k = 0; k < used_count && used[k] != c; ++k)
+      ;
+    if (k == used_count &&
+        (range_count == 0 || isa8888_path_ranges_hold(range_base, range_end, range_count, c, c + 0xFFFul)))
       return c;
   }
   return 0;

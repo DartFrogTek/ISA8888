@@ -13,32 +13,33 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 1. [Hardware regression runs](#hardware-regression-runs): catches breakage from every item below.
 2. [TLA714 captures from the dev PC](#tla714-captures-from-the-dev-pc): shows the real bus cycles around a failure, so every item below is easier to debug.
 3. [Hardware interrupts after the circuit change](#hardware-interrupts-after-the-circuit-change): the result decides what goes on the new PCBs, so it comes before ordering them.
-4. [Runtime DMA channel allow mask (to investigate)](#runtime-dma-channel-allow-mask-to-investigate): small, and ends the power-off after each mask change.
-5. [Sleep, hibernate and Fast Startup](#sleep-hibernate-and-fast-startup): start with the resume check that refuses card access; setting up again can wait.
+4. [Several ISA8888 cards](#several-isa8888-cards): moved up on 2026-12-23, while the interrupt parts are late. First run with two cards passed the same day. Left: both cards in one DOSBox-X.
+5. [Runtime DMA channel allow mask](#runtime-dma-channel-allow-mask): ends the power-off after each mask change. Written with the item above. The two-card run used a separate mask for each card (04 and 0A); changing it at runtime still needs its own check.
+6. [Sleep, hibernate and Fast Startup](#sleep-hibernate-and-fast-startup): start with the resume check that refuses card access; setting up again can wait.
 
 **Next: the plug and play goal**
 
-6. [Recovery without a power-off](#recovery-without-a-power-off): what it shows about resets and repeat setup feeds autoconfiguration.
-7. [Full autoconfiguration without a reboot](#full-autoconfiguration-without-a-reboot): needs the runtime mask, and is safer with recovery.
-8. [Core modules: one module per function](#core-modules-one-module-per-function): autoconfiguration and new card types plug into these. New functions come one at a time.
-9. [ISA Plug and Play cards](#isa-plug-and-play-cards): probably the most common cards users will try.
-10. [Card control app: taskbar icon and volume control](#card-control-app-taskbar-icon-and-volume-control): shows and sets what the items above provide.
-11. [Release for end users](#release-for-end-users): once setup needs no scripts. Start the driver signing paperwork earlier.
+7. [Recovery without a power-off](#recovery-without-a-power-off): what it shows about resets and repeat setup feeds autoconfiguration.
+8. [Full autoconfiguration without a reboot](#full-autoconfiguration-without-a-reboot): needs the runtime mask, and is safer with recovery.
+9. [Core modules: one module per function](#core-modules-one-module-per-function): autoconfiguration and new card types plug into these. New functions come one at a time.
+10. [ISA Plug and Play cards](#isa-plug-and-play-cards): probably the most common cards users will try.
+11. [Card control app: taskbar icon and volume control](#card-control-app-taskbar-icon-and-volume-control): shows and sets what the items above provide.
+12. [Release for end users](#release-for-end-users): once setup needs no scripts. Start the driver signing paperwork earlier.
 
 **Then: real DOS and more platforms**
 
-12. [Native DOS support and testing, higher in the stack](#native-dos-support-and-testing-higher-in-the-stack): the resident DOS driver is the base for the throttler.
-13. [CPU throttler for real DOS (DOSBox-X style cycles)](#cpu-throttler-for-real-dos-dosbox-x-style-cycles): the no-card prototype can start any time; the full version needs the DOS driver.
-14. [Other emulators](#other-emulators): 86Box also covers Windows 3.1, 95 and 98 guests.
-15. [Linux driver](#linux-driver): reuses the core once it has settled.
+13. [Native DOS support and testing, higher in the stack](#native-dos-support-and-testing-higher-in-the-stack): the resident DOS driver is the base for the throttler.
+14. [CPU throttler for real DOS (DOSBox-X style cycles)](#cpu-throttler-for-real-dos-dosbox-x-style-cycles): the no-card prototype can start any time; the full version needs the DOS driver.
+15. [Other emulators](#other-emulators): 86Box also covers Windows 3.1, 95 and 98 guests.
+16. [Linux driver](#linux-driver): reuses the core once it has settled.
 
 **Last: bigger or narrower jobs**
 
-16. [16-bit cards and ISA bus masters](#16-bit-cards-and-isa-bus-masters): SCSI and VGA depend on it.
-17. [Card BIOS ROMs](#card-bios-roms): needs the ISA memory cycles from the 16-bit item.
-18. [Several ISA8888 cards, and motherboards with an IT8888 on board](#several-isa8888-cards-and-motherboards-with-an-it8888-on-board): few users will have more than one.
-19. [ISA over LPC](#isa-over-lpc): a different bus backend, with open questions about DMA on new boards.
-20. [Direct DMA and IRQs on ICH5 boards](#direct-dma-and-irqs-on-ich5-boards-low-priority-to-investigate): helps only a few old boards.
+17. [16-bit cards and ISA bus masters](#16-bit-cards-and-isa-bus-masters): SCSI and VGA depend on it.
+18. [Card BIOS ROMs](#card-bios-roms): needs the ISA memory cycles from the 16-bit item.
+19. [Motherboards with an IT8888 on board](#motherboards-with-an-it8888-on-board): needs a board to test on.
+20. [ISA over LPC](#isa-over-lpc): a different bus backend, with open questions about DMA on new boards.
+21. [Direct DMA and IRQs on ICH5 boards](#direct-dma-and-irqs-on-ich5-boards-low-priority-to-investigate): helps only a few old boards.
 
 ## The goal: a plug and play ISA bus
 
@@ -56,7 +57,7 @@ Most of the items below serve this goal. Each one says what exists today and wha
 
 Added 2026-12-20.
 
-**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Floppy passed on the card: 360K disk, two full reads with the same SHA-256, 0 retries. Still to run on hardware: GUS (rebuild it8888ctl first), NE2000, `-WriteTest`, and the bridge path compare on a second boot.
+**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Floppy passed on the card: 360K disk, two full reads with the same SHA-256, 0 retries. GUS passed on 2026-12-23 behind the IT8893: two runs, each one 8 KB and ten 512-byte DDMA uploads, 0 mismatches. On 2026-12-23 the first run of a new boot also matched the saved ASM1083 bridge path. Still to run on hardware: NE2000 and `-WriteTest`.
 
 **Why:** each core change on 2026-12-20 was checked on the card by hand: floppy READ ID, a write test, a full image, and a `bridge-path` diff against the old log.
 
@@ -112,25 +113,36 @@ Added 2026-12-22.
 - Software interrupts (the bridge's IRQ synthesis for the guest) next to the hardware ones: which cards need which, and how the two mix.
 - Then drive the NE2000 and the sound cards by interrupt instead of polling.
 
-## Runtime DMA channel allow mask (to investigate)
+## Several ISA8888 cards
+
+**Status (2026-12-23):** works on the M93p with a PicoGUS behind the IT8893 and a floppy controller behind the ASM1083. Each passed its own `regress.ps1` run, then both ran at once: a whole 360K disk with 0 retries during 40 verified PicoGUS uploads, no slow access (`two_cards.ps1`, [how to](../isa8888/testbed.md#two-isa8888-cards-in-one-pc)). One run so far. Next: both cards in one DOSBox-X.
+
+**What it does:** the driver keeps separate state, a separate name and a separate 4 KB port block for each card. it8888ctl, the scripts and the DOSBox-X backend pick a card by number, root port or adapter.
+
+**Still to do:**
+
+- Both cards in one DOSBox-X, for example the sound card and the floppy controller. DOSBox-X opens one card today.
+- Two cards behind one bridge or root port: that bridge needs one I/O window that covers both port blocks.
+- Two cards behind one root port with automatic ASPM: each would switch the same port.
+- `driver_safety_check.ps1` for a card other than the first.
+
+## Runtime DMA channel allow mask
 
 Part of the autoconfiguration goal above.
 
-Added 2026-12-20.
+Added 2026-12-20. **Status (2026-12-23):** the driver call is written (`it8888ctl channels 1,2,3 [save]`), not yet run on the card. Open: whether DOSBox-X should turn channel 2 on by itself, and the INF default.
 
 **Why:** today the driver reads `ChannelAllowMask` once at start, so every mask change needs `tests\set_channel_mask.ps1` and then a full power-off. The stored value is also lost silently:
 - A reinstall can reset it, and so can moving the ISA8888 to another slot or adapter (a new device instance).
 - On 2026-12-20 the mask was back at 0A after a drive swap. DOSBox-X then logged "DDMA arm (ISA->RAM) refused", and `it8888ctl state` showed "channel allow mask 0A; refused: channel 1".
 
+**Done:** `IOCTL_IT8888_SET_CHANNELS`. Refused while a channel is armed or abandoned, and for channel 4. `save` also writes the registry value.
+
 **Idea, not decided:**
-- A driver call (`IOCTL_IT8888_SET_CHANNEL_MASK`, it8888ctl `chmask 0x0E [persist=1]`) that changes the mask with no restart.
-  - Refused while a channel is armed or abandoned.
-  - Channel 4 (cascade) always dropped.
-  - `persist=1` also writes the registry value.
 - `dev_floppy.ps1`, and DOSBox-X with `card = fdc`, enable channel 2 themselves at start, and maybe drop back afterwards.
 - A default `ChannelAllowMask` in the INF (HKR AddReg), so a reinstall keeps a known value.
 
-**To check first:**
+**To check on the card:**
 - Whether changing the mask at runtime is safe in every state. The mask touches no card register; the rule 3 hazard (unmasking a channel whose DREQ floats) happens at DDMA_ARM. Confirm that nothing else reads the mask at an awkward moment (GET_STATE, the auto-finish path).
 - Who may change it: any opener, or only when nobody else has the driver open.
 - How this fits the card control app's mask page below. It may be the same feature, with the app as its front end.
@@ -329,16 +341,14 @@ Added 2026-12-20.
 
 Both need ISA memory cycles (see 16-bit cards above).
 
-## Several ISA8888 cards, and motherboards with an IT8888 on board
+## Motherboards with an IT8888 on board
 
-**Why:** one PC with more than one ISA8888, or an old board whose chipset has an IT8888 soldered on, should just work.
+**Why:** an old board whose chipset has an IT8888 soldered on should just work.
 
-**What exists:** the path code already copes with servers that have several root buses (DL380 Gen10, one per socket). It finds the IT8888's root bus from Plug and Play, reads that root bus's I/O ranges and picks the alias block that root bus owns (it8888ctl `bridge-path`, `alias`; core `hw/pci_path.c` `isa8888_path_pick_alias`). Multiple cards extend that work.
+**What exists:** the path code already copes with servers that have several root buses (DL380 Gen10, one per socket). It finds the IT8888's root bus from Plug and Play, reads that root bus's I/O ranges and picks the alias block that root bus owns (it8888ctl `bridge-path`, `alias`; core `hw/pci_path.c`).
 
 **To do:**
 
-- The driver and the tools handle N devices: one alias block per card, no overlaps, each card on its own root bus range where needed.
-- `it8888ctl` and DOSBox-X choose a card (by location or serial), with one as the default.
 - On-board IT8888s: no PCIe-to-PCI bridge above it, so the path may be just the host bridge. The IT8888 may also be the board's subtractive decoder, or sit next to an onboard ISA bridge. Find a board to test on first.
 - Up to 8 ISA slots per card: what the bus can drive electrically, and how the driver lists what is in each slot.
 

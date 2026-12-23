@@ -40,6 +40,7 @@ param(
     # the speaker: always on for 6); every DSP command and the SB16 mixer work
     # in every type.  Live at once in the firmware; saved by E1h for later boots.
     [ValidateRange(0, 6)][int]$SbType = 0,
+    [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [switch]$CheckOnly,
     [switch]$WriteOnly,
     [switch]$WhatIf,
@@ -48,9 +49,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "card_pick.ps1")
 $Ctl    = Join-Path $here "..\dist\Debug_x64\it8888ctl.exe"
 $CtlDev = Join-Path $here "..\dist\Debug_x64\it8888ctl.exe"   # the same tool; the old repo kept a second copy named it8888ctl_dev.exe
-$mark   = Join-Path $env:TEMP "isa8888-setup-boot.txt"
 $stamp  = Get-Date -Format "yyyyMMdd-HHmmss"
 $logf   = Join-Path $here "pgus-mode-$stamp.log"
 $chkLog = Join-Path $here "pgus-check-$stamp.log"
@@ -111,6 +112,11 @@ foreach ($p in @($Ctl, $CtlDev)) { if (-not (Test-Path $p)) { Stop-Here "missing
 if (-not $dry -and (Get-Process dosbox-x, it8888ctl, it8888ctl_dev -ErrorAction SilentlyContinue)) {
     Stop-Here "close DOSBox-X and it8888ctl first (the driver allows one user at a time)"
 }
+$isa = $(if ($dry) { New-IsaCard } else { Select-IsaCard $Ctl $Slot })
+if (-not $isa.Ok) { Stop-Here $isa.Why }
+if ($isa.Text) { Log $isa.Text }
+$no = Protect-IsaCard $Ctl $isa
+if ($no) { Stop-Here $no }
 # Power-on identity (2026-12-12): the newest Kernel-Boot event 27, written at
 # every power-on, including a Windows Fast Startup resume, where LastBootUpTime
 # does NOT change (Shut down with Fast Startup on hibernates the kernel; the
@@ -123,11 +129,7 @@ else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("
 if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
 $fastStartMsg = "This power-on was a Windows Fast Startup resume (boot type $bootType): the card and the IT8888 were powered off, but Windows and the it8888vdma driver kept their state from the boot at $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime). Card setup in that state is untested. Do a full shutdown instead: run  shutdown /s /t 0  then switch off at the wall or PSU switch for 30 s, and boot."
 if ($bootType -gt 0) { Stop-Here $fastStartMsg }
-$markWhat = ""
-if (Test-Path $mark) {
-    $mw = (Get-Content $mark -Raw).Trim() -split '\s+'
-    if ($mw[0] -eq $boot) { $markWhat = $(if ($mw.Count -gt 1) { $mw[1] } else { "gus" }) }
-}
+$markWhat = Get-IsaMark $isa $boot
 if ($markWhat -and $markWhat -ne "pgus-mode") {
     Stop-Here "this boot was already set up for '$markWhat'. The mode switch needs a fresh boot (a second init + bridge-iowin in one boot froze the PC on 2026-12-11). Shut down, power off, boot, and run this first."
 }
@@ -139,7 +141,7 @@ if ($opened) {
     Log "step 1-2: skipped: init, bridge-iowin and cfg60 already ran this boot (marker $boot pgus-mode)"
 } else {
     Log "boot ${boot}: no card setup has run this boot"
-    if (-not $dry) { "$boot pgus-mode" | Set-Content $mark }
+    if (-not $dry) { Set-IsaMark $isa $boot "pgus-mode" }
     Log "marker: $boot pgus-mode (from here on no other setup runs this boot, and this script will not repeat steps 1-2)"
     Log "step 1: init and the high bridge window, as on 12-11"
     Ctl $Ctl @("init") | Out-Null

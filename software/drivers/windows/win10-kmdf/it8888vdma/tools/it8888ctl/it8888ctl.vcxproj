@@ -9,6 +9,6 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ItemDefinitionGroup><ClCompile><WarningLevel>Level3</WarningLevel><PreprocessorDefinitions>WIN32;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\..\..\..\..\core\cards;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile></ItemDefinitionGroup>
   <ItemGroup><ClCompile Include="it8888ctl.c" /><ClCompile Include="it8888ctl_core.c" /></ItemGroup>
-  <ItemGroup><ClInclude Include="public.h" /><ClInclude Include="it8888ctl_core.h" /></ItemGroup>
+  <ItemGroup><ClInclude Include="public.h" /><ClInclude Include="it8888ctl_core.h" /><ClInclude Include="card_ports.h" /></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

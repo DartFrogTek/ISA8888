@@ -23,6 +23,8 @@
 /* GF1 and PicoGUS register access, DRAM peek/poke: core cards/isa8888_gf1.c,
    on the port IOCTLs of this tool's handle (gb below). */
 #include "../../../../../../core/cards/isa8888_gf1.c"
+/* 8xxx = the selected card's port block (several cards) */
+#include "card_ports.h"
 
 static uint32_t u32(const char *s) { return (uint32_t)strtoul(s, NULL, 0); }
 /* Rule 6 (2026-12-12, boots 17:27-18:30): a config cycle, or any access that
@@ -68,14 +70,24 @@ static void r6_exit(void) {
     fprintf(stderr, "rule 6: WARNING - the last card access was a write to %04X and no safe read port is known there; "
                     "do not let a config access be the next cycle (read a port of that device first)\n", r6_wport);
 }
+/* every IOCTL: 8xxx is this card's port block (card_ports.h) */
+static BOOL xl_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, DWORD outb, LPDWORD ret, LPOVERLAPPED ov) {
+  static uint64_t buf[(XL_BUF + 7) / 8];
+  uint16_t port = (code == IOCTL_IT8888_PORT_READ && in && inb >= sizeof(IT8888_PORT_ACCESS)) ? ((PIT8888_PORT_ACCESS)in)->Port : 0;
+  BOOL ok = DeviceIoControl(h, code, xl_in(code, in, inb, buf), inb, out, outb, ret, ov);
+  if (ok) xl_out(code, out, outb, port);
+  return ok;
+}
+/* a port as rule 6 below knows it: 8xxx */
+static uint16_t r6_norm(uint16_t p) { return xl_alias == 0x8000u ? p : xl_canon(xl_real(p)); }
 static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, DWORD outb, LPDWORD ret, LPOVERLAPPED ov) {
   BOOL ok;
   r6_h = h;
   if (!r6_reg) { r6_reg = 1; atexit(r6_exit); }
   if ((code == IOCTL_IT8888_PORT_READ || code == IOCTL_IT8888_PORT_WRITE) && in && inb >= sizeof(IT8888_PORT_ACCESS) &&
-      r6_card(((PIT8888_PORT_ACCESS)in)->Port)) {
-    uint16_t port = ((PIT8888_PORT_ACCESS)in)->Port;
-    ok = DeviceIoControl(h, code, in, inb, out, outb, ret, ov);
+      r6_card(r6_norm(((PIT8888_PORT_ACCESS)in)->Port))) {
+    uint16_t port = r6_norm(((PIT8888_PORT_ACCESS)in)->Port);
+    ok = xl_dioc(h, code, in, inb, out, outb, ret, ov);
     if (code == IOCTL_IT8888_PORT_WRITE) { r6_wpend = r6_sb(port); r6_other = !r6_sb(port); r6_wport = port; }
     else { r6_wpend = 0; r6_other = 0; }
     return ok;
@@ -85,13 +97,14 @@ static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, D
     PIT8888_PORT_BATCH_OP op = (PIT8888_PORT_BATCH_OP)(bh + 1);
     int card_only = 1;
     uint32_t i;
-    for (i = 0; i < bh->Count && (BYTE *)(op + i + 1) <= (BYTE *)in + inb; ++i) if (!r6_card(op[i].Port)) card_only = 0;
+    for (i = 0; i < bh->Count && (BYTE *)(op + i + 1) <= (BYTE *)in + inb; ++i) if (!r6_card(r6_norm(op[i].Port))) card_only = 0;
     if (!card_only && r6_wpend && !r6_off) { r6_guard(h, code); if (r6_block(h, code)) return FALSE; }
-    ok = DeviceIoControl(h, code, in, inb, out, outb, ret, ov);
+    ok = xl_dioc(h, code, in, inb, out, outb, ret, ov);
     if (bh->Count && (BYTE *)(op + bh->Count) <= (BYTE *)in + inb) {
       PIT8888_PORT_BATCH_OP l = &op[bh->Count - 1];
-      if (r6_card(l->Port)) {
-        if (l->Flags & IT8888_BATCH_OP_WRITE) { r6_wpend = r6_sb(l->Port); r6_other = !r6_sb(l->Port); r6_wport = l->Port; }
+      uint16_t lp = r6_norm(l->Port);
+      if (r6_card(lp)) {
+        if (l->Flags & IT8888_BATCH_OP_WRITE) { r6_wpend = r6_sb(lp); r6_other = !r6_sb(lp); r6_wport = lp; }
         else { r6_wpend = 0; r6_other = 0; }
       }
     }
@@ -102,8 +115,9 @@ static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, D
   case IOCTL_IT8888_DMA_DUMP: case IOCTL_IT8888_DMA_WRITE: case IOCTL_IT8888_DMA_CHECK: case IOCTL_IT8888_IRQ_STATUS:
   case IOCTL_IT8888_WAIT_IRQ: case IOCTL_IT8888_TRACE_GET: case IOCTL_IT8888_TRACE_CLEAR: case IOCTL_IT8888_GET_FEATURES:
   case IOCTL_IT8888_GET_STATE: case IOCTL_IT8888_GET_SAFETY: case IOCTL_IT8888_SET_SAFETY:
+  case IOCTL_IT8888_GET_CARD: case IOCTL_IT8888_SET_CHANNELS:
   case IOCTL_IT8888_GET_ASPM: case IOCTL_IT8888_SET_ASPM:
-    return DeviceIoControl(h, code, in, inb, out, outb, ret, ov);
+    return xl_dioc(h, code, in, inb, out, outb, ret, ov);
   default:
     break;
   }
@@ -112,7 +126,7 @@ static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, D
      no guard read there.  2026-12-12 19:51: the only finish ever preceded by a
      card read froze; about 40 finishes with no read in between were clean. */
   if (r6_wpend && !r6_off && !r6_tc) { r6_guard(h, code); if (r6_block(h, code)) return FALSE; }
-  return DeviceIoControl(h, code, in, inb, out, outb, ret, ov);
+  return xl_dioc(h, code, in, inb, out, outb, ret, ov);
 }
 /* The guard read could not be done (a slow or refused access was already seen,
    or the guard read itself was slow): the write is still the last card cycle,
@@ -138,7 +152,7 @@ static void r6_guard(HANDLE h, DWORD why) {
   if (sbst_dead) return;
   memset(&a, 0, sizeof(a)); a.Port = 0x822C; a.Width = 1;
   QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
-  ok = DeviceIoControl(h, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a), &r, NULL);
+  ok = xl_dioc(h, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a), &r, NULL);
   QueryPerformanceCounter(&t1);
   ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
   /* 2026-12-14 (sb16=1 02:15, "1 of them right after another card write"):
@@ -171,16 +185,30 @@ static void r6_guard(HANDLE h, DWORD why) {
 #undef DeviceIoControl
 #define DeviceIoControl rule6_dioc
 
-static HANDLE open_dev(void) {
+/* Which card (2026-12-23): `card=` or IT8888_CARD; with one card neither is
+   needed.  *rc = main's exit code when no device comes back: 1 no driver, 2 a
+   card has to be named. */
+static isa8888_card_id the_card;
+static HANDLE open_dev(int *rc) {
 #ifdef IT8888CTL_FAKE
+  (void)rc;
+  the_card.number = 1;
   return fake_open();
 #else
-  HANDLE h = CreateFileA(IT8888_DEVICE_DOS_NAME, GENERIC_READ | GENERIC_WRITE,
-                         0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  if (h == INVALID_HANDLE_VALUE)
-    fprintf(stderr, "open %s failed: %lu\n", IT8888_DEVICE_DOS_NAME,
-            GetLastError());
-  return h;
+  void *h = NULL;
+  char err[512], num[16];
+  int r = isa8888_win32_open_card(getenv("IT8888_CARD"), &h, &the_card, err, sizeof(err));
+  *rc = r > 0 ? 2 : 1;
+  if (r != 0) {
+    if (r > 0) fprintf(stderr, "%s\nor give it to it8888ctl: it8888ctl card=<which> <command>. Nothing was sent.\n", err);
+    else fprintf(stderr, "open %s failed: %lu\n", IT8888_DEVICE_DOS_NAME, GetLastError());
+    return INVALID_HANDLE_VALUE;
+  }
+  /* the fdc commands open the device again through the core backend: the same card */
+  snprintf(num, sizeof(num), "%u", the_card.number);
+  _putenv_s("IT8888_CARD", num);
+  if (the_card.alias) xl_alias = the_card.alias;
+  return (HANDLE)h;
 #endif
 }
 /* 2026-12-14: plain words for the refusals the safety driver (features 10h-400h)
@@ -200,6 +228,9 @@ static const char *drv_err_hint(DWORD e) {
   case ERROR_ACCESS_DENIED:       /* 5: STATUS_ACCESS_DENIED from the channel allow mask */
     return "refused by the driver's DMA channel allow mask (only channels 1 and 3 are wired on this board); "
            "nothing reached the bus";
+  case ERROR_INVALID_ADDRESS:     /* 487: STATUS_CONFLICTING_ADDRESSES, several cards */
+    return "that is another ISA8888 card's PCI bus or port block; nothing reached the bus. Pick that card with card= "
+           "(`it8888ctl cards`), or use this card's own block (`it8888ctl alias`)";
   case ERROR_RETRY:               /* 1237: STATUS_RETRY, Part E rule 6 in mode refuse */
     return "rule 6 (driver): a card write was not followed by a card read and the gap before this config/DMA call; "
            "the driver refused it and nothing reached the bus. A tool or bridge bug, not a wedge (`it8888ctl safety` shows the counts)";
@@ -3717,6 +3748,17 @@ static uint32_t ddst_features(HANDLE h) {
    first: a 2-socket server lists 300+ PCI functions, more than a fixed 16K
    WCHAR buffer holds (DL380 Gen10, 2026-12-18: CR_BUFFER_SMALL, "not in Plug
    and Play"). */
+/* 1 = this devnode is the selected card (its bus, device and function), or
+   there is nothing to compare: one card, or a driver that cannot tell. */
+static int it_is_card(DEVINST di) {
+  DEVPROPTYPE t;
+  ULONG sz = sizeof(ULONG), bn = 0, addr = 0;
+  if (!the_card.alias || (the_card.bus == 0 && the_card.dev == 0)) return 1;
+  if (CM_Get_DevNode_PropertyW(di, &DEVPKEY_Device_BusNumber, &t, (PBYTE)&bn, &sz, 0) != CR_SUCCESS || t != DEVPROP_TYPE_UINT32) return 0;
+  sz = sizeof(ULONG);
+  if (CM_Get_DevNode_PropertyW(di, &DEVPKEY_Device_Address, &t, (PBYTE)&addr, &sz, 0) != CR_SUCCESS || t != DEVPROP_TYPE_UINT32) return 0;
+  return bn == the_card.bus && (addr >> 16) == the_card.dev && (addr & 0xFFFF) == the_card.fn;
+}
 static int it_devinst(DEVINST *out) {
   ULONG len = 0;
   WCHAR *ids, *p;
@@ -3727,9 +3769,9 @@ static int it_devinst(DEVINST *out) {
   ids = (WCHAR *)calloc(len, sizeof(WCHAR));
   if (!ids) return 0;
   if (CM_Get_Device_ID_ListW(L"PCI", ids, len, fl) == CR_SUCCESS) {
-    for (p = ids; *p && !wcsstr(p, L"VEN_1283&DEV_8888"); p += wcslen(p) + 1)
-      ;
-    if (*p && CM_Locate_DevNodeW(out, p, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) ok = 1;
+    for (p = ids; *p && !ok; p += wcslen(p) + 1)
+      if (wcsstr(p, L"VEN_1283&DEV_8888") && CM_Locate_DevNodeW(out, p, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS && it_is_card(*out))
+        ok = 1;
   }
   free(ids);
   return ok;
@@ -7720,7 +7762,7 @@ static void pc_isa_check(const char *who, const pc_win *w) {
   for (i = 0; i < sizeof(ports) / sizeof(ports[0]); ++i)
     if (ports[i] & 0x300)
       PC_FLAG("%s ISA Enable is ON: downstream I/O to %04X (A[9:8]=%u) is blocked when it is decoded by the I/O window",
-              who, ports[i], (ports[i] >> 8) & 3);
+              who, xl_real(ports[i]), (ports[i] >> 8) & 3);
 }
 
 static void pc_upstream_check(const char *who, const pc_win *w, uint16_t cmd) {
@@ -7767,7 +7809,7 @@ static void pc_it8888(const uint8_t *p) {
   PC_SAY("IT8888 40-7F raw:");
   pc_hex("IT8888", p, 0x40, 0x80);
   for (i = 0; i < 6; ++i)
-    if (rd32u(p, 0x40 + 4 * i) != init[i])
+    if (xl_cfg((uint16_t)(0x40 + 4 * i), 4, rd32u(p, 0x40 + 4 * i), xl_canon) != init[i])
       PC_FLAG("IT8888 cfg%02X=%08X differs from what init writes (%08X)", 0x40 + 4 * i, rd32u(p, 0x40 + 4 * i), init[i]);
   for (i = 0; i < sizeof(dd) / sizeof(dd[0]); ++i) {
     uint16_t v = rd16u(p, dd[i].off);
@@ -8000,13 +8042,30 @@ static int bp_root_ranges(uint32_t *rb, uint32_t *re, int max) {
   return n;
 }
 
+/* the other cards' alias blocks (no bus cycle) */
+static unsigned other_aliases(uint32_t *used) {
+  unsigned n = 0;
+#ifndef IT8888CTL_FAKE
+  isa8888_card_id c[ISA8888_CARDS_MAX];
+  int i, k = isa8888_win32_cards(c, ISA8888_CARDS_MAX);
+  for (i = 0; i < k && i < ISA8888_CARDS_MAX; ++i)
+    if (c[i].number != the_card.number && c[i].alias) used[n++] = c[i].alias;
+#else
+  (void)used;
+#endif
+  return n;
+}
+
 /* the alias block for this slot: 8000h if the root bus owns 8000-8FFF, else
    the first 4 KB block at or above 1000h inside one of its ranges.
    0 = none fits, -1 = the ranges are unknown (keep 8000h). */
-static long bp_pick_alias(void) {
-  uint32_t rb[BP_MAX_IO], re[BP_MAX_IO];
+static long bp_pick_alias(uint32_t cur) {
+  uint32_t rb[BP_MAX_IO], re[BP_MAX_IO], used[ISA8888_CARDS_MAX];
   int n = bp_root_ranges(rb, re, BP_MAX_IO);
+  unsigned nu = other_aliases(used);
   if (n < 0) return -1;
+  /* several cards: keep the block the driver gave this one if the root bus owns it, else the next free one */
+  if (nu) return n ? (long)isa8888_path_free_alias(rb, re, (unsigned)n, used, nu, cur) : 0;
   return (long)isa8888_path_pick_alias(rb, re, (unsigned)n);
 }
 
@@ -8070,7 +8129,7 @@ static void bp_asm108x(const uint8_t *p) {
   if ((r40 & 0x40) && !(r41 & 0x20))
     PC_FLAG("ASM108x is in legacy mode with INTx forwarding off (41h bit 5 = 0): PCI interrupts behind it never reach the host");
   if (!(r40 & 0x40))
-    PC_SAY("ASM108x positive decode (its default): it forwards I/O only inside its I/O window, so 8000-8FFF needs `bridge-open`");
+    PC_SAY("ASM108x positive decode (its default): it forwards I/O only inside its I/O window, so %04X-%04X needs `bridge-open`", xl_alias, xl_alias + 0xFFF);
   PC_SAY("ASM108x note: no ASPM on its link (data sheet rev 2.0); early ASM1083 revisions are known to lose INTx "
          "deassert messages (spurious or stuck PCI interrupts), so the IT8888's interrupt count is worth watching");
 }
@@ -8145,9 +8204,11 @@ static int alias_set(HANDLE h, uint32_t base) {
   a.Base = base;
   if (!DeviceIoControl(h, IOCTL_IT8888_ALIAS, &a, sizeof(a), &a, sizeof(a), &r, NULL)) {
     fprintf(stderr, "alias: the driver refused %04X (error %lu)%s\n", base, GetLastError(),
-            GetLastError() == ERROR_INVALID_FUNCTION ? ": this driver has no IOCTL_IT8888_ALIAS, rebuild it" : "");
+            GetLastError() == ERROR_INVALID_FUNCTION ? ": this driver has no IOCTL_IT8888_ALIAS, rebuild it" :
+            GetLastError() == ERROR_INVALID_ADDRESS ? ": another ISA8888 card has that block (`it8888ctl cards`)" : "");
     return -1;
   }
+  xl_alias = a.Base;
   return a.Base == base ? 0 : -1;
 }
 /* pick the alias from the slot's root bus (Plug and Play, no bus cycle) and
@@ -8169,7 +8230,7 @@ static int alias_auto(HANDLE h, int verbose) {
     return 0;
   }
   if (!bp_itbus(h, &itbus) || !bp_find(h, itbus, nd, &n)) return 0;   /* unknown: leave it */
-  pick = bp_pick_alias();
+  pick = bp_pick_alias(cur);
   if (pick < 0) return 0;
   if (pick == 0) {
     fprintf(stderr, "alias: root bus %u above the card owns no 4 KB I/O block (see bridge-path): no port can reach the card in this slot\n",
@@ -8196,7 +8257,7 @@ static int cmd_alias(HANDLE h, int ac, char **av) {
          "alias auto       pick it from the slot's root bus I/O ranges (as init does) and print it\n"
          "alias <base>     set it (4 KB aligned, 1000-F000); run init afterwards\n"
          "  Card port P is at P + alias; the IT8888's DDMA registers at alias + 380h-3FFh.\n"
-         "  8000h by default. Set IT8888_ALIAS to force it for init.");
+         "  8000h by default; with several cards the driver gives each one its own block. Set IT8888_ALIAS to force it for init.");
     return 0;
   }
   if (ac >= 3 && !strcmp(av[2], "auto")) { if (alias_auto(h, 1) < 0) return 1; }
@@ -8245,11 +8306,11 @@ static int cmd_bridge_path(HANDLE h, int ac, char **av) {
     if (isa8888_path_is_asm108x(x->vendor, x->device)) bp_asm108x(p);
     if (x->vendor == 0x1283 && x->device == 0x8893) pc_it8893(p);
     sub = isa8888_path_subtractive(x, p[0x40]);
-    covers = w.io_on && pc_in(0x8000, w.iob, w.iol) && pc_in(0x8FFF, w.iob, w.iol);
+    covers = w.io_on && pc_in(xl_alias, w.iob, w.iol) && pc_in(xl_alias + 0xFFF, w.iob, w.iol);
     if (!(c & 1)) { PC_FLAG("%s I/O enable is off: no PIO passes it", who); pio_ok = 0; }
-    if (sub) PC_SAY("%s subtractive decode: passes 8000-8FFF without a window", who);
-    else if (covers) PC_SAY("%s I/O window covers 8000-8FFF", who);
-    else { PC_FLAG("%s positive decode and its I/O window does not cover 8000-8FFF: PIO and the DDMA registers stop here", who); pio_ok = 0; }
+    if (sub) PC_SAY("%s subtractive decode: passes %04X-%04X without a window", who, xl_alias, xl_alias + 0xFFF);
+    else if (covers) PC_SAY("%s I/O window covers %04X-%04X", who, xl_alias, xl_alias + 0xFFF);
+    else { PC_FLAG("%s positive decode and its I/O window does not cover %04X-%04X: PIO and the DDMA registers stop here", who, xl_alias, xl_alias + 0xFFF); pio_ok = 0; }
     if (!sub && covers && (w.bc & 4)) {
       PC_FLAG("%s ISA Enable is on: 8100-83FF, 8500-87FF, ... (A[9:8] != 0) do not pass it, that is the GUS, SB and DDMA ports", who);
       pio_ok = 0;
@@ -8273,7 +8334,7 @@ static int cmd_bridge_path(HANDLE h, int ac, char **av) {
   PC_SAY("path: %s%u:%u.%u", n ? "" : "(none) ", n ? nd[0].bus : 0, n ? nd[0].dev : 0, n ? nd[0].fn : 0);
   for (k = 1; k < n; ++k) PC_SAY("      -> %u:%u.%u %s", nd[k].bus, nd[k].dev, nd[k].fn, isa8888_path_name(&nd[k]));
   PC_SAY("      -> IT8888 %u:%u.%u", itbus, bp_it_dev, bp_it_fn);
-  PC_SAY("PIO to 8000-8FFF: %s", pio_ok ? "every bridge passes it" : "BLOCKED: run `it8888ctl bridge-open` (once per boot, before any card access)");
+  PC_SAY("PIO to %04X-%04X: %s", xl_alias, xl_alias + 0xFFF, pio_ok ? "every bridge passes it" : "BLOCKED: run `it8888ctl bridge-open` (once per boot, before any card access)");
   PC_SAY("DDMA upstream: %s", dma_ok ? "bus master on along the path" : "BLOCKED: see the FLAG lines");
   {
     uint32_t al = 0x8000;
@@ -9472,23 +9533,23 @@ flags:
   PC_SAY("bus master: root port=%u %s=%u IT8888=%u; I/O enable: %u %u %u; memory enable: %u %u %u",
          (crp >> 2) & 1, bn, (cbr >> 2) & 1, (cit >> 2) & 1, crp & 1, cbr & 1, cit & 1, (crp >> 1) & 1, (cbr >> 1) & 1, (cit >> 1) & 1);
   if (!(crp & 1)) PC_FLAG("root port I/O enable is OFF: no PIO reaches the card");
-  if (wr.io_on && pc_in(0x8000, wr.iob, wr.iol) && pc_in(0x8FFF, wr.iob, wr.iol))
-    PC_SAY("root port I/O window covers 8000-8FFF");
+  if (wr.io_on && pc_in(xl_alias, wr.iob, wr.iol) && pc_in(xl_alias + 0xFFF, wr.iob, wr.iol))
+    PC_SAY("root port I/O window covers %04X-%04X", xl_alias, xl_alias + 0xFFF);
   else
-    PC_FLAG("root port I/O window does not cover 8000-8FFF");
+    PC_FLAG("root port I/O window does not cover %04X-%04X", xl_alias, xl_alias + 0xFFF);
   pc_isa_check("RP", &wr);
   if (wr.bc & 8) PC_FLAG("root port has VGA Enable set");
   pc_upstream_check("RP", &wr, crp);
   if (cbr) {
     int sub = br[0x09] == 1 || (!strcmp(bn, "ASM1083") && (br[0x40] & 0x40));
-    if (wb.io_on && pc_in(0x8000, wb.iob, wb.iol) && pc_in(0x8FFF, wb.iob, wb.iol))
-      PC_SAY("%s I/O window covers 8000-8FFF", bn);
+    if (wb.io_on && pc_in(xl_alias, wb.iob, wb.iol) && pc_in(xl_alias + 0xFFF, wb.iob, wb.iol))
+      PC_SAY("%s I/O window covers %04X-%04X", bn, xl_alias, xl_alias + 0xFFF);
     else if (sub)
-      PC_SAY("%s I/O window does NOT cover 8000-8FFF (%s %08X-%08X); it is in subtractive (legacy) mode, so it forwards 8000-8FFF anyway",
-             bn, wb.io_on ? "open" : "closed", wb.iob, wb.iol);
+      PC_SAY("%s I/O window does NOT cover %04X-%04X (%s %08X-%08X); it is in subtractive (legacy) mode, so it forwards them anyway",
+             bn, xl_alias, xl_alias + 0xFFF, wb.io_on ? "open" : "closed", wb.iob, wb.iol);
     else
-      PC_FLAG("%s I/O window does NOT cover 8000-8FFF (%s %08X-%08X) and it decodes positively: PIO would not pass it (`it8888ctl bridge-open`)",
-              bn, wb.io_on ? "open" : "closed", wb.iob, wb.iol);
+      PC_FLAG("%s I/O window does NOT cover %04X-%04X (%s %08X-%08X) and it decodes positively: PIO would not pass it (`it8888ctl bridge-open`)",
+              bn, xl_alias, xl_alias + 0xFFF, wb.io_on ? "open" : "closed", wb.iob, wb.iol);
     if (!(cbr & 1)) PC_FLAG("%s I/O enable is OFF", bn);
     pc_isa_check(bn, &wb);
     if (wb.bc & 8) PC_FLAG("%s has VGA Enable set", bn);
@@ -9657,10 +9718,11 @@ static int fdc_start(HANDLE h, fdc_run *r, const char *geo, unsigned base, unsig
   }
   if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); return 1; }
   if (!(ds.ChannelAllowMask & 0x04u)) {
-    ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X): set_channel_mask.ps1 -Mask 0x0E, then power off", (unsigned)ds.ChannelAllowMask);
+    ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X): `it8888ctl channels 1,2,3 save` allows it, only with a floppy controller on DREQ2", (unsigned)ds.ChannelAllowMask);
     return 1;
   }
   if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); return 1; }
+  base = xl_real((uint16_t)base);   /* the core talks to the driver itself */
   if (ctl_core_open(&r->be, err, sizeof(err)) != 0) { ddst_say("refusing: %s", err); return 1; }
   r->be_open = 1;
   memset(&fo, 0, sizeof(fo));
@@ -10097,7 +10159,9 @@ static void usage(void) {
   puts("it8888ctl commands:\n"
        " fdc-read (one floppy sector)  fdc-image (a whole floppy into an image file)\n"
        " fdc-write-test (format + write + read back ONE scratch track)  fdc-write-image (an image file back onto a disk)\n"
-       " version, state, safety (driver only, no bus cycle)\n"
+       " cards (list the ISA8888 cards), version, state, safety (driver only, no bus cycle)\n"
+       " channels (show or set the DMA channels this card may use)\n"
+       " several cards: it8888ctl card=<which> <command>, or set IT8888_CARD; <which> = number, slot (28.3), asm1083 or it8893\n"
        " bridge-path (read-only: the bridges above the IT8888)  bridge-open (open the alias block on them, once per boot)\n"
        " alias (print, auto or set the alias block)  bridge-reset (ASM1083: bus reset, gets config access back)\n"
        "other:\n"
@@ -10105,16 +10169,118 @@ static void usage(void) {
        "Gravis / PicoGUS:\n"
        " pgus-check gus-ddma-tone-test gus-ddma-wav-stream pgus-fwstring pgus-read8 pgus-write8 gus-dma-kick\n gus-dram-dump gus-voice-stop gus-dram-fill-safe gus-known-good-selftest-safe gus-dma-state-safe\n gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe");
 }
+/* cards (2026-12-23): every card the driver runs.  Driver state only, no bus
+   cycle, works while the cards are in use.  One line per card for the scripts:
+     card <n> slot <bus:dev.fn|-> bridge <asm1083|it8893|vvvv:dddd|-> at <b:d.f> ports <base>-<limit> channels <list> */
+static void chan_list(unsigned mask, char *out, size_t n) {
+  unsigned i;
+  size_t at = 0;
+  out[0] = 0;
+  for (i = 0; i < 8; ++i)
+    if ((mask >> i) & 1u) at += (size_t)snprintf(out + at, n - at, "%s%u", at ? "," : "", i);
+  if (!at) snprintf(out, n, "none");
+}
+static int cmd_cards(void) {
+#ifdef IT8888CTL_FAKE
+  puts("card 1 slot - bridge - at 0:0.0 ports 8000-8FFF channels 1,3");
+  return 0;
+#else
+  isa8888_card_id c[ISA8888_CARDS_MAX];
+  int i, n = isa8888_win32_cards(c, ISA8888_CARDS_MAX);
+  if (n == 0) { fprintf(stderr, "open %s failed: %lu\n", IT8888_DEVICE_DOS_NAME, GetLastError()); return 1; }
+  for (i = 0; i < n; ++i) {
+    char slot[24] = "-", br[24] = "-", ch[24];
+    if (!c[i].alias) {
+      printf("card %u: this driver has no IOCTL_IT8888_GET_CARD (before contract 3): it runs one card only\n", c[i].number);
+      continue;
+    }
+    if (c[i].have_root) snprintf(slot, sizeof(slot), "%u:%u.%u", c[i].root_bus, c[i].root_dev, c[i].root_fn);
+    if (isa8888_card_match("asm1083", &c[i])) snprintf(br, sizeof(br), "asm1083");
+    else if (isa8888_card_match("it8893", &c[i])) snprintf(br, sizeof(br), "it8893");
+    else if (c[i].have_bridge) snprintf(br, sizeof(br), "%04X:%04X", c[i].bridge_vendor, c[i].bridge_device);
+    chan_list(c[i].channels, ch, sizeof(ch));
+    printf("card %u slot %s bridge %s at %u:%u.%u ports %04X-%04X channels %s\n", c[i].number, slot, br, c[i].bus, c[i].dev,
+           c[i].fn, c[i].alias, c[i].alias + 0xFFFu, ch);
+  }
+  return 0;
+#endif
+}
+/* channels [list|0xMASK [save]] (2026-12-23): the card's DMA channel allow
+   mask, without a driver restart.  Driver state only, no bus cycle. */
+static int cmd_channels(HANDLE h, int ac, char **av) {
+  IT8888_STATE st;
+  IT8888_CHANNELS c;
+  DWORD r = 0;
+  char list[24];
+  memset(&c, 0, sizeof(c));
+  if (ac < 3) {
+    if (drv_state(h, &st) != 0) { printf("channels: this driver has no GET_STATE\n"); return 1; }
+    chan_list(st.ChannelAllowMask, list, sizeof(list));
+    printf("channels %s (mask 0x%02X)\n", list, (unsigned)st.ChannelAllowMask);
+    return 0;
+  }
+  if (!_strnicmp(av[2], "0x", 2)) c.Mask = u32(av[2]);
+  else {
+    const char *p = av[2];
+    while (*p >= '0' && *p <= '7') {
+      c.Mask |= 1u << (*p++ - '0');
+      if (*p == ',' && p[1]) ++p; else break;
+    }
+    if (*p) c.Mask = 0x100;   /* not a list */
+  }
+  if (ac > 3 && !strcmp(av[3], "save")) c.Flags = IT8888_CHANNELS_PERSIST;
+  if (c.Mask > 0xEF || (c.Mask & 0x10) || ac > 4 || (ac > 3 && !c.Flags)) {
+    fprintf(stderr, "channels [list|0xMASK [save]]   e.g. channels 1,3   channels 1,2,3 save   (0-7, not 4)\n"
+                    "  Which DMA channels this card may unmask, from now on; save keeps it for the next driver start too.\n"
+                    "  Only allow a channel whose DREQ line a fitted card drives: an open line can start a transfer by itself\n"
+                    "  and freeze the PC. PicoGUS or Sound Blaster alone: 1,3. With a floppy controller fitted: 1,2,3.\n");
+    return 2;
+  }
+  if (!DeviceIoControl(h, IOCTL_IT8888_SET_CHANNELS, &c, sizeof(c), &c, sizeof(c), &r, NULL)) {
+    DWORD e = GetLastError();
+    const char *hint = drv_err_hint(e);
+    fprintf(stderr, "channels: not changed (error %lu)%s%s\n", e, e == ERROR_INVALID_FUNCTION ? ": this driver cannot change it "
+            "while it runs, rebuild it or use set_channel_mask.ps1" : hint ? ": " : "", (e != ERROR_INVALID_FUNCTION && hint) ? hint : "");
+    return 1;
+  }
+  chan_list(c.Mask, list, sizeof(list));
+  printf("channels %s (mask 0x%02X, was 0x%02X)%s\n", list, (unsigned)c.Mask, (unsigned)c.OldMask,
+         (c.Flags & IT8888_CHANNELS_PERSIST) ? ", saved" : ", until the driver restarts");
+  return 0;
+}
+/* commands that show the driver's answers as they are; every other one compares with 8xxx values */
+static int is_raw_cmd(const char *c) {
+  static const char *const raw[] = {"info", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
+    "bridge-path", "bridge-open", "bridge-iowin", "bridge-reset", "ddma-precheck", "pci-dumpcfg", "pci-cfgread", "pci-cfgwrite",
+    "ddma-arm", "ddma-start", "ddma-poll", "ddma-status", "ddma-finish", "ddma-r8", "ddma-w8", "ddma-clear", "trace", "trace-clear",
+    "channels", "irq-status", "irq-ack", "wait-irq", "panic-reset", "clear-errors", "version", "state", "safety"};
+  unsigned i;
+  for (i = 0; i < sizeof(raw) / sizeof(raw[0]); ++i) if (!strcmp(c, raw[i])) return 1;
+  return !strncmp(c, "dma-", 4) || (c[0] == 'v' && strlen(c) < 9);
+}
 int main(int ac, char **av) {
   if (ac < 2) {
     usage();
     return 2;
   }
-  HANDLE h = open_dev();
-  if (h == INVALID_HANDLE_VALUE)
-    return 1;
+  /* card=<which> before the command (or IT8888_CARD): which ISA8888 */
+  if (!strncmp(av[1], "card=", 5)) {
+    _putenv_s("IT8888_CARD", av[1] + 5);
+    av[1] = av[0];
+    ++av; --ac;
+    if (ac < 2) { usage(); return 2; }
+  }
+  if (!strcmp(av[1], "cards")) return cmd_cards();
   int rc = 0;
+  HANDLE h = open_dev(&rc);
+  if (h == INVALID_HANDLE_VALUE)
+    return rc;
+  rc = 0;
   char *c = av[1];
+  xl_raw = is_raw_cmd(c);
+  if (xl_alias != 0x8000u && !xl_raw)
+    fprintf(stderr, "card %u: its ports are %04X-%04X; 8xxx below means %Xxxx\n", the_card.number, (unsigned)xl_alias,
+            (unsigned)xl_alias + 0xFFFu, (unsigned)xl_alias >> 12);
 #define IS(x) strcmp(c, x) == 0
   /* 2026-12-14: with the one-owner driver, say BUSY before any command if
      another program owns it (GET_STATE: no bus cycle); a stage test then never
@@ -10147,6 +10313,8 @@ int main(int ac, char **av) {
     rc = cmd_bridge_open(h, ac, av);
   else if (IS("alias"))
     rc = cmd_alias(h, ac, av);
+  else if (IS("channels"))
+    rc = cmd_channels(h, ac, av);
   else if (IS("bridge-reset"))
     rc = cmd_bridge_reset(h, ac, av);
   else if (IS("ddma-precheck"))

@@ -34,6 +34,11 @@ typedef UINT64 uint64_t;
 #endif
 
 #define IT8888_DEVICE_DOS_NAME "\\\\.\\IT8888VDMA"
+/* Several IT8888 cards in one PC (contract 3): the first card the driver starts
+   is \\.\IT8888VDMA, the next ones \\.\IT8888VDMA2 to \\.\IT8888VDMA8.  The
+   order can change when a card moves to another slot: IOCTL_IT8888_GET_CARD
+   says which card a name is. */
+#define IT8888_MAX_CARDS 8u
 #define IT8888_NT_DEVICE_NAME L"\\Device\\IT8888VDMA"
 #define IT8888_DOS_DEVICE_NAME L"\\DosDevices\\IT8888VDMA"
 
@@ -273,6 +278,8 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_SLOW_LATCH      0x00001000u /* every IT8888 port/config access timed; the arm/finish settle read is a gate; IT8888_SLOW_LATCH mode latches a stop for every handle */
 #define IT8888_FEATURE_ALIAS           0x00002000u /* IOCTL_IT8888_ALIAS: the high alias block is settable (default 8000h) */
 #define IT8888_FEATURE_ASPM_AUTO       0x00004000u /* IOCTL_IT8888_GET_ASPM / SET_ASPM: automatic ASPM on the root port (off by default) */
+#define IT8888_FEATURE_CARDS           0x00008000u /* several cards: IOCTL_IT8888_GET_CARD, and every card has its own state, device name and alias block */
+#define IT8888_FEATURE_SET_CHANNELS    0x00010000u /* IOCTL_IT8888_SET_CHANNELS: the DMA channel allow mask is settable without a driver restart */
 
 /* IOCTL_IT8888_ALIAS (added 2026-12-18): the 4 KB block of host I/O the
    bridges forward to the IT8888 (the "high alias": card port + alias, and the
@@ -284,7 +291,10 @@ typedef struct IT8888_INFO
    Out: Base = the alias now.  Touches no hardware; the port allowlist and
    INIT_DEFAULT follow it.  Refused (STATUS_DEVICE_BUSY) while a channel is
    armed.  Run INIT_DEFAULT after a change.  Lasts until the driver restarts.
-   Older drivers fail it (ERROR_INVALID_FUNCTION): their alias is 8000h. */
+   Older drivers fail it (ERROR_INVALID_FUNCTION): their alias is 8000h.
+   Contract 3, several cards: each card has its own block.  A card starts with
+   the first free one (8000h, 9000h, ...), and a block that another card has is
+   refused (ERROR_INVALID_ADDRESS, 487). */
 #define IOCTL_IT8888_ALIAS \
   IT8888_IOCTL(0x895, METHOD_BUFFERED, FILE_ANY_ACCESS)
 typedef struct IT8888_ALIAS
@@ -292,6 +302,54 @@ typedef struct IT8888_ALIAS
   uint32_t Base;
   uint32_t Reserved;
 } IT8888_ALIAS, *PIT8888_ALIAS;
+
+/* IOCTL_IT8888_GET_CARD (contract 3, 2026-12-23): which card this device name
+   is.  Driver state only, no bus cycle, any handle.  Where a card is plugged in
+   is told by its root port: the bus numbers below it move when another card
+   comes or goes.
+   Port and config access stay inside the card's own block and its own PCI bus:
+   PCI_CFGRW / PCI_DUMPCFG on another card's PCI bus, and BRIDGE_IOWIN over
+   another card's alias block, are refused (ERROR_INVALID_ADDRESS, 487). */
+#define IOCTL_IT8888_GET_CARD \
+  IT8888_IOCTL(0x898, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_CARD_VERSION 1u
+#define IT8888_CARD_F_LOCATION  0x00000001u /* Bus/Device/Function are valid */
+#define IT8888_CARD_F_BRIDGE    0x00000002u /* the bridge above is known */
+#define IT8888_CARD_F_ROOT_PORT 0x00000004u /* the PCIe root port is known */
+typedef struct IT8888_CARD
+{
+  uint32_t Version;       /* IT8888_CARD_VERSION */
+  uint32_t Flags;         /* IT8888_CARD_F_* */
+  uint32_t Index;         /* 1 = \\.\IT8888VDMA, 2 = \\.\IT8888VDMA2, ... */
+  uint32_t Count;         /* cards the driver runs now */
+  uint8_t  Bus, Device, Function;                 /* the IT8888 */
+  uint8_t  BridgeBus, BridgeDevice, BridgeFunction; /* the PCI bridge above it */
+  uint8_t  RootBus, RootDevice, RootFunction;     /* the PCIe root port (the slot) */
+  uint8_t  Reserved0;
+  uint16_t BridgeVendorId, BridgeDeviceId;        /* 1B21:1080 ASM1083/1085, 1283:8893 IT8893 */
+  uint16_t Reserved1;
+  uint32_t Alias;            /* as IOCTL_IT8888_ALIAS */
+  uint32_t ChannelAllowMask; /* as IOCTL_IT8888_GET_STATE */
+  uint32_t Reserved[4];
+} IT8888_CARD, *PIT8888_CARD;
+
+/* IOCTL_IT8888_SET_CHANNELS (contract 3, 2026-12-23): change this card's DMA
+   channel allow mask (bit n = channel n) without a driver restart.  Driver
+   state only, no bus cycle; the owner only.  Bit 4 (the cascade) and bits
+   above 7 are refused.  STATUS_DEVICE_BUSY while a channel is armed or
+   abandoned.  Allow only channels whose DREQ line a fitted card drives.
+   PERSIST also writes "ChannelAllowMask" in the device's registry key, which
+   the driver reads when it starts; without it the change lasts until then. */
+#define IOCTL_IT8888_SET_CHANNELS \
+  IT8888_IOCTL(0x899, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_CHANNELS_PERSIST 0x00000001u
+typedef struct IT8888_CHANNELS
+{
+  uint32_t Mask;          /* in: the new mask; out: the mask now */
+  uint32_t Flags;         /* IT8888_CHANNELS_PERSIST */
+  uint32_t OldMask;       /* out */
+  uint32_t Reserved;
+} IT8888_CHANNELS, *PIT8888_CHANNELS;
 
 /* IOCTL_IT8888_GET_STATE (added 2026-12-14): cached driver state, NO hardware
    access (no config or port cycle), so any handle may call it at any time,
@@ -505,7 +563,7 @@ typedef struct IT8888_ASPM
 
    IT8888_VERSION never grows (callers pass exactly its size); new fields
    take the Reserved words. */
-#define IT8888_CONTRACT_VERSION 2u
+#define IT8888_CONTRACT_VERSION 3u
 #define IT8888_CONTRACT_OLDEST  1u
 #define IOCTL_IT8888_GET_VERSION \
   IT8888_IOCTL(0x894, METHOD_BUFFERED, FILE_ANY_ACCESS)

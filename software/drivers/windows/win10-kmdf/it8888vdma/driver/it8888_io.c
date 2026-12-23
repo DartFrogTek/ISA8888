@@ -5,10 +5,7 @@
    trace and which IOCTLs are guarded. */
 #include "../../../../../core/hw/safety.c"
 
-/* IOCTL_IT8888_ALIAS: the high alias block (8000h unless changed) */
-USHORT g_It8888Alias = 0x8000;
-
-static BOOLEAN It8888PortAllowed(USHORT port, UCHAR width)
+static BOOLEAN It8888PortAllowed(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width)
 {
     if (!(width == 1 || width == 2 || width == 4))
         return FALSE;
@@ -18,7 +15,7 @@ static BOOLEAN It8888PortAllowed(USHORT port, UCHAR width)
         bridge test window.
     */
 
-    if (port >= g_It8888Alias && port <= (USHORT)(g_It8888Alias + 0xFFF)) return TRUE; /* high alias / bridge window, DDMA windows at +380h */
+    if ((port & 0xF000) == ctx->Alias) return TRUE; /* high alias / bridge window, DDMA windows at +380h */
 
     if (port >= 0x220 && port <= 0x22F) return TRUE;   /* SB 220 */
     if (port >= 0x240 && port <= 0x24F) return TRUE;   /* SB alt */
@@ -57,7 +54,7 @@ static BOOLEAN It8888CfgLockPort(USHORT port)
 BOOLEAN It8888IoctlIsHostOnly(ULONG code)
 {
   switch (code) {
-  case IOCTL_IT8888_ALIAS:
+  case IOCTL_IT8888_ALIAS: case IOCTL_IT8888_GET_CARD: case IOCTL_IT8888_SET_CHANNELS:
   case IOCTL_IT8888_GET_FEATURES: case IOCTL_IT8888_GET_VERSION: case IOCTL_IT8888_GET_STATE:
   case IOCTL_IT8888_GET_SAFETY: case IOCTL_IT8888_SET_SAFETY:
   case IOCTL_IT8888_GET_ASPM: case IOCTL_IT8888_SET_ASPM:   /* SET: root port only, with its own checks (aspm.c) */
@@ -248,8 +245,8 @@ VOID It8888GetSafety(PDEVICE_CONTEXT ctx, PIT8888_SAFETY out)
   out->Version = IT8888_SAFETY_VERSION;
   out->Flags = (It8888IsSlowLatched(ctx) ? IT8888_SAFETY_F_LATCHED : 0u) |
                (ctx->R6.pending ? IT8888_SAFETY_F_RULE6_PENDING : 0u) |
-               (It8888CfgLocked() ? IT8888_SAFETY_F_CFG_LOCKED : 0u);
-  It8888CfgLockGet(out);
+               (It8888CfgLocked(ctx) ? IT8888_SAFETY_F_CFG_LOCKED : 0u);
+  It8888CfgLockGet(ctx, out);
 }
 
 NTSTATUS It8888SetSafety(PDEVICE_CONTEXT ctx, PIT8888_SAFETY io)
@@ -268,7 +265,7 @@ NTSTATUS It8888SetSafety(PDEVICE_CONTEXT ctx, PIT8888_SAFETY io)
   if ((f & IT8888_SAFETY_SET_CFGLOCK) && io->Reserved[0] > IT8888_CFGLOCK_MODE_ON)
     return STATUS_INVALID_PARAMETER;
   if (f & IT8888_SAFETY_SET_CFGLOCK)
-    (VOID)It8888CfgLockSetMode(io->Reserved[0]);
+    (VOID)It8888CfgLockSetMode(ctx, io->Reserved[0]);
   if (f & IT8888_SAFETY_CLEAR_COUNTS) {
     SIZE_T off = FIELD_OFFSET(IT8888_SAFETY, Rule6Checks);
     RtlZeroMemory((PUCHAR)&ctx->Safety + off, sizeof(ctx->Safety) - off);
@@ -298,14 +295,14 @@ NTSTATUS It8888PortRead(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
 {
   KIRQL old;
   LONGLONG t0;
-  if (!It8888PortAllowed(port, width))
+  if (!It8888PortAllowed(ctx, port, width))
     return STATUS_ACCESS_DENIED;
   if (It8888IsSlowLatched(ctx))
     return STATUS_IO_TIMEOUT;
   ULONG v;
   if (It8888CfgLockPort(port))
     It8888CfgLockArm(ctx);
-  else if (It8888CfgLocked())
+  else if (It8888CfgLocked(ctx))
     return STATUS_INVALID_DEVICE_STATE;   /* the IT8888's own registers: would freeze */
   t0 = It8888AccBegin(&old);
   if (width == 1)
@@ -326,13 +323,13 @@ NTSTATUS It8888PortWrite(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
 {
   KIRQL old;
   LONGLONG t0;
-  if (!It8888PortAllowed(port, width))
+  if (!It8888PortAllowed(ctx, port, width))
     return STATUS_ACCESS_DENIED;
   if (It8888IsSlowLatched(ctx))
     return STATUS_IO_TIMEOUT;
   if (It8888CfgLockPort(port))
     It8888CfgLockArm(ctx);
-  else if (It8888CfgLocked())
+  else if (It8888CfgLocked(ctx))
     return STATUS_INVALID_DEVICE_STATE;   /* the IT8888's own registers: would freeze */
   t0 = It8888AccBegin(&old);
   if (width == 1)
@@ -379,7 +376,7 @@ NTSTATUS It8888PortBatch(PDEVICE_CONTEXT ctx, PVOID buf, size_t inLen,
   for (i = 0; i < count; ++i) {
     if (ops[i].Flags & ~IT8888_BATCH_OP_WRITE || ops[i].Reserved ||
         ops[i].DelayUs > IT8888_BATCH_MAX_DELAY_US ||
-        !It8888PortAllowed(ops[i].Port, ops[i].Width))
+        !It8888PortAllowed(ctx, ops[i].Port, ops[i].Width))
       return STATUS_INVALID_PARAMETER;
     totalDelay += ops[i].DelayUs;
     if (!(ops[i].Flags & IT8888_BATCH_OP_WRITE))
@@ -401,7 +398,7 @@ NTSTATUS It8888PortBatch(PDEVICE_CONTEXT ctx, PVOID buf, size_t inLen,
     }
     if (card)
       It8888CfgLockArm(ctx);
-    if (own && It8888CfgLocked())
+    if (own && It8888CfgLocked(ctx))
       return STATUS_INVALID_DEVICE_STATE;
   }
   for (i = 0; i < count; ++i) {

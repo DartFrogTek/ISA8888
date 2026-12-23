@@ -23,4 +23,4 @@ Every card that works behind the IT8893 also works behind an ASMedia ASM1083 PCI
 - Connect the adapter's auxiliary power input.
 - I/O ports 8000-8FFF must be free for `bridge-open`.
 - No ISA IRQ reaches the host. The DOSBox-X bridge does not need one.
-- The DMA channel allow mask is stored per device instance, so it goes back to the default (0A) when the card moves to another slot. Set it again with `tests\set_channel_mask.ps1`.
+- The DMA channel allow mask is stored per device instance, so it goes back to the default (0A) when the card moves to another slot. Set it again with `it8888ctl channels 1,2,3 save`, or with `tests\set_channel_mask.ps1` and a power-off on a driver before contract 3.
