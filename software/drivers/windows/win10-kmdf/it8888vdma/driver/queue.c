@@ -30,6 +30,7 @@ static BOOLEAN It8888IoctlIsHardwareFree(ULONG code)
   case IOCTL_IT8888_GET_VERSION:
   case IOCTL_IT8888_GET_STATE:
   case IOCTL_IT8888_GET_SAFETY:   /* Part E; SET_SAFETY claims ownership */
+  case IOCTL_IT8888_GET_ASPM:     /* SET_ASPM claims ownership */
   case IOCTL_IT8888_IRQ_STATUS:
   case IOCTL_IT8888_TRACE_GET:
   case IOCTL_IT8888_DMA_INFO:
@@ -81,6 +82,7 @@ VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
   PDEVICE_CONTEXT ctx = DeviceGetContext(WdfIoQueueGetDevice(Queue));
   NTSTATUS status = STATUS_SUCCESS;
   size_t info = 0;
+  UCHAR aspm = IT8888_ASPM_CALL_NONE;
   WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
 
   do
@@ -99,6 +101,9 @@ VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
       status = STATUS_IO_TIMEOUT;
       break;
     }
+    /* Automatic ASPM: off before the card is used (aspm.c).  Before the rule 6
+       check, which forgets a pending write once it has counted it. */
+    aspm = It8888AspmBegin(ctx, IoControlCode);
     /* Part E (IT8888_SAFE_RULE6): counts; refuses only in mode REFUSE. */
     if (!It8888Rule6Check(ctx, IoControlCode)) {
       status = STATUS_RETRY;
@@ -124,6 +129,26 @@ VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
         COMPLETE(sizeof(*out));
       break;
     }
+#if IT8888_ASPM_AUTO
+    case IOCTL_IT8888_GET_ASPM:
+    {
+      GET_OUT(IT8888_ASPM, out);
+      It8888AspmGet(ctx, out);
+      COMPLETE(sizeof(*out));
+      break;
+    }
+    case IOCTL_IT8888_SET_ASPM:
+    {
+      GET_IN(IT8888_ASPM, in);
+      GET_OUT(IT8888_ASPM, out);
+      if (out != in)
+        *out = *in;        /* METHOD_BUFFERED: the same system buffer */
+      status = It8888AspmSet(ctx, out);
+      if (NT_SUCCESS(status))
+        COMPLETE(sizeof(*out));
+      break;
+    }
+#endif
     case IOCTL_IT8888_GET_VERSION:
     {
       GET_OUT(IT8888_VERSION, out);
@@ -506,6 +531,7 @@ case IOCTL_IT8888_DDMA_PROBE: {
     }
   } while (0);
 
+  It8888AspmEnd(ctx, aspm);
   WdfRequestCompleteWithInformation(Request, status, info);
 }
 

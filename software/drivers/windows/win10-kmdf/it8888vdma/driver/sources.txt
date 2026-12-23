@@ -6,4 +6,5 @@ it8888_io.c
 it8888_dma.c
 vdma8237.c
 ddma.c
+aspm.c
 trace.c

@@ -50,7 +50,7 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, &fattrs);
 
   WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_IT8888VDMA);
-  WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered); WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp); pnp.EvtDevicePrepareHardware = It8888EvtPrepareHardware; pnp.EvtDeviceReleaseHardware = It8888EvtReleaseHardware; pnp.EvtDeviceD0Exit = It8888EvtD0Exit; WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp); WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
+  WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered); WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp); pnp.EvtDevicePrepareHardware = It8888EvtPrepareHardware; pnp.EvtDeviceReleaseHardware = It8888EvtReleaseHardware; pnp.EvtDeviceD0Entry = It8888EvtD0Entry; pnp.EvtDeviceD0Exit = It8888EvtD0Exit; WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp); WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
   status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
   if (!NT_SUCCESS(status))
     return status;
@@ -72,6 +72,10 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   WDF_OBJECT_ATTRIBUTES_INIT(&lockAttrs);
   lockAttrs.ParentObject = device;
   status = WdfSpinLockCreate(&lockAttrs, &ctx->OwnerLock);
+  if (!NT_SUCCESS(status))
+    return status;
+
+  status = It8888AspmInit(ctx);
   if (!NT_SUCCESS(status))
     return status;
 
@@ -158,6 +162,7 @@ NTSTATUS It8888EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
   }
 
   It8888CfgLockDetect(ctx);   /* before any port access; also fills bus/device/function */
+  It8888AspmDetect(ctx);      /* the root port and its ASPM bits: reads only */
   It8888PciRead(ctx, 0x00, 2, &val);
   ctx->VendorId = (USHORT)val;
   It8888PciRead(ctx, 0x02, 2, &val);
@@ -173,11 +178,20 @@ NTSTATUS It8888EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
   return STATUS_SUCCESS;
 }
 
-/* Leaving D0 for any reason: get the bus behind an ASM1083 out of the state
+NTSTATUS It8888EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+  UNREFERENCED_PARAMETER(PreviousState);
+  It8888AspmPowerUp(DeviceGetContext(Device));
+  return STATUS_SUCCESS;
+}
+
+/* Leaving D0 for any reason: put the root port's ASPM back if automatic mode
+   holds it off (aspm.c), and get the bus behind an ASM1083 out of the state
    in which the next config cycle freezes the PC (it8888_pci.c). */
 NTSTATUS It8888EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
   UNREFERENCED_PARAMETER(TargetState);
+  It8888AspmPowerDown(DeviceGetContext(Device));
   It8888CfgLockBusReset(DeviceGetContext(Device));
   return STATUS_SUCCESS;
 }
@@ -275,6 +289,9 @@ ULONG It8888SafeFeatures(VOID)
 #endif
 #if IT8888_SAFE_SLOW_LATCH
          | IT8888_FEATURE_SLOW_LATCH
+#endif
+#if IT8888_ASPM_AUTO
+         | IT8888_FEATURE_ASPM_AUTO
 #endif
       ;
 }

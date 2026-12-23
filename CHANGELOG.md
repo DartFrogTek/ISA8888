@@ -5,6 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versions: [Semantic Ver
 ## [Unreleased]
 
 ### Added
+- it8888vdma automatic ASPM (2026-12-23, experiment, off by default, switching test and Doom with DMA passed on the M93p; `dev_gus_doom.ps1` reads the card once after DOSBox-X closes so ASPM goes back): the driver turns PCIe ASPM off on the root port while the card is in use and puts it back when it is quiet, with a time for each (`it8888ctl aspm auto busy=ms idle=ms`, [docs](docs/isa8888/aspm.md)). Timing decisions in core `hw/aspm_auto.c` with host tests; `tests/aspm_auto_test.ps1` checks it on the card. IOCTL contract 2: `IOCTL_IT8888_GET_ASPM`, `IOCTL_IT8888_SET_ASPM`.
 - `software/testbed/tla/` (2026-12-22): start and stop captures on the TLA714 logic analyzer from the dev PC and get the data back, over the network ([README](software/testbed/tla/README.md)). First run on the TLA passed on 2026-12-22.
 - `software/testbed/regress.ps1` (2026-12-22): one regression run on the real card (floppy, GUS or NE2000), compared with this PC's known-good results ([testbed](docs/isa8888/testbed.md)). `dev_gus_doom.ps1 -SetupOnly` does only the card setup, for it. The floppy run passed on the card (2026-12-22); GUS and NE2000 are tested with a simulated it8888ctl only.
 - Repository created from the research repository (DartFrogTek/PCIe-PCI-ISA): Windows 10 KMDF driver (it8888vdma) and it8888ctl, floppy driver (dftfdc), DOS tool (it8dos), portable bridge core with win32 and simulator backends, DOSBox-X bridge, testbed with card and program profiles.

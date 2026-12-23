@@ -13,6 +13,7 @@ The contract is `software/drivers/windows/win10-kmdf/it8888vdma/driver/public.h`
 | Contract | Change |
 | --- | --- |
 | 1 | `IOCTL_IT8888_GET_VERSION` added. Everything before it is contract 0. |
+| 2 | `IOCTL_IT8888_GET_ASPM` and `IOCTL_IT8888_SET_ASPM` added (feature bit 4000h). Callers built for contract 1 still work. |
 
 ## PCI/config/I/O
 
@@ -44,6 +45,11 @@ The contract is `software/drivers/windows/win10-kmdf/it8888vdma/driver/public.h`
 - `IOCTL_IT8888_DDMA_POLL`
 - `IOCTL_IT8888_DDMA_STATUS`
 - `IOCTL_IT8888_DDMA_CLEAR`
+
+## Automatic ASPM
+
+- `IOCTL_IT8888_GET_ASPM` (driver state only, any handle)
+- `IOCTL_IT8888_SET_ASPM`
 
 ## IRQ/trace/recovery
 

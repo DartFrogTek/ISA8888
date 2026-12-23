@@ -110,6 +110,8 @@ The community can make skins without touching or rebuilding the code, as with Wi
 | Settings | startup, skins, notifications, profiles |
 | Sound card | volume page (the original card control app item in the roadmap) |
 
+**ASPM default (decided 2026-12-23):** automatic mode, with `busy` and `idle` times the user can change ([aspm.md](../isa8888/aspm.md)). Until the panel exists it stays off in the driver and is turned on with `it8888ctl aspm auto`. Behind an ASM1083/1085 there is no ASPM, so the option is greyed out.
+
 ## 6. Safety rules
 
 These come from the card's freezes and override any visual idea above.

@@ -484,6 +484,18 @@ if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()
 Say "DOSBox-X exited (code $($p.ExitCode))."
+# Automatic ASPM (2026-12-23): the bridge's last access is a card write (GF1
+# reset), and the driver puts ASPM back only after a card read (rule 6).  One
+# read of the IRQ status port, only while automatic mode waits for it.
+if (-not $Emulated -and (Select-String -Path $ctl -SimpleMatch -Quiet "aspm auto")) {
+    $as = Invoke-Native $ctl @("aspm", "auto", "show")
+    $sr = Invoke-Native $ctl @("state")
+    if ($LASTEXITCODE -eq 0 -and $as -match "ASPM held off|ASPM is still off") {
+        Say "Automatic ASPM: one card read, so the driver can put ASPM back."
+        Say "> it8888ctl in $(P 0x246) 1"
+        Say (Invoke-Native $ctl @("in", (P 0x246), "1"))
+    }
+}
 Show-DriverState "after the run"
 
 Write-Report

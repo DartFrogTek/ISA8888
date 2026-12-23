@@ -102,6 +102,7 @@ static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, D
   case IOCTL_IT8888_DMA_DUMP: case IOCTL_IT8888_DMA_WRITE: case IOCTL_IT8888_DMA_CHECK: case IOCTL_IT8888_IRQ_STATUS:
   case IOCTL_IT8888_WAIT_IRQ: case IOCTL_IT8888_TRACE_GET: case IOCTL_IT8888_TRACE_CLEAR: case IOCTL_IT8888_GET_FEATURES:
   case IOCTL_IT8888_GET_STATE: case IOCTL_IT8888_GET_SAFETY: case IOCTL_IT8888_SET_SAFETY:
+  case IOCTL_IT8888_GET_ASPM: case IOCTL_IT8888_SET_ASPM:
     return DeviceIoControl(h, code, in, inb, out, outb, ret, ov);
   default:
     break;
@@ -9115,6 +9116,105 @@ static int pc_watch(HANDLE h, unsigned secs, unsigned rb, unsigned rd, unsigned 
 static const char *aspm_l0s[8] = {"<64ns", "64-128ns", "128-256ns", "256-512ns", "512ns-1us", "1-2us", "2-4us", ">4us"};
 static const char *aspm_l1[8] = {"<1us", "1-2us", "2-4us", "4-8us", "8-16us", "16-32us", "32-64us", ">64us"};
 
+/* aspm auto (2026-12-23, experiment): the driver switches the same two bits by
+   itself, off while the card is in use and back after a quiet spell
+   (IOCTL_IT8888_SET_ASPM, driver/aspm.c).  `aspm auto show` works while another
+   program owns the card.  Returns 0 = read, -1 = the driver has no such mode. */
+static int drv_aspm(HANDLE h, IT8888_ASPM *a) {
+  DWORD r = 0;
+  memset(a, 0, sizeof(*a));
+  if (!DeviceIoControl(h, IOCTL_IT8888_GET_ASPM, NULL, 0, a, sizeof(*a), &r, NULL) ||
+      r < sizeof(*a) || a->Version != IT8888_ASPM_VERSION)
+    return -1;
+  return 0;
+}
+static void print_aspm_auto(const IT8888_ASPM *a) {
+  static const char *const bits[] = {"off", "L0s", "L1", "L0s+L1"};
+  if (a->Flags & IT8888_ASPM_F_ROOT_PORT)
+    printf("aspm auto: root port %u:%u.%u, link supports %s, ASPM to put back: %s\n", a->Bus, a->Device, a->Function,
+           a->SupportBits ? bits[a->SupportBits & 3] : "no ASPM", bits[a->BaseBits & 3]);
+  else
+    printf("aspm auto: no PCIe root port found above the IT8888\n");
+  if (a->Mode == IT8888_ASPM_MODE_AUTO)
+    printf("aspm auto: ON: off after %u ms of use%s, back after %u ms quiet; card writes: %s; now %s, ASPM %s\n",
+           (unsigned)a->BusyMs, a->BusyMs ? "" : " (before the first access)", (unsigned)a->IdleMs,
+           (a->Options & IT8888_ASPM_OPT_IGNORE_WRITE) ? "ignore" : "wait",
+           (a->Flags & IT8888_ASPM_F_IN_USE) ? "in use" : "quiet",
+           (a->Flags & IT8888_ASPM_F_HELD_OFF) ? "held off" : "left on");
+  else
+    printf("aspm auto: not on%s%s\n", (a->Flags & IT8888_ASPM_F_FAILED) ? ": it STOPPED ITSELF, a switch did not take" : "",
+           (a->Flags & IT8888_ASPM_F_HELD_OFF) ? "; ASPM is still off and goes back at the next safe moment" : "");
+  printf("aspm auto: turned off %u, put back %u, failed %u; one switch takes %u us (worst %u); had to wait: DMA %u, "
+         "card write %u, gap %u, stop %u\n", (unsigned)a->Offs, (unsigned)a->Ons, (unsigned)a->Fails,
+         (unsigned)a->LastSwitchUs, (unsigned)a->MaxSwitchUs, (unsigned)a->WaitDma, (unsigned)a->WaitWrite,
+         (unsigned)a->WaitGap, (unsigned)a->WaitStop);
+}
+static int aspm_ms(const char *s, uint32_t lo, uint32_t *out) {
+  char *end = NULL;
+  unsigned long v = strtoul(s, &end, 10);
+  if (!isdigit((unsigned char)*s) || *end || v < lo || v > 600000ul) return 0;
+  *out = (uint32_t)v;
+  return 1;
+}
+static int cmd_aspm_auto(HANDLE h, int ac, char **av) {
+  IT8888_ASPM a, q;
+  DWORD r = 0, e;
+  int i, off = 0, show = 0;
+  if (drv_aspm(h, &a) != 0) {
+    printf("aspm auto: this driver has no automatic ASPM: build and install it from this checkout\n");
+    return 1;
+  }
+  memset(&q, 0, sizeof(q));
+  q.Version = IT8888_ASPM_VERSION;
+  q.Flags = IT8888_ASPM_SET_MODE;
+  q.Mode = IT8888_ASPM_MODE_AUTO;
+  q.BusyMs = 0;
+  q.IdleMs = 1000;
+  if (a.Mode == IT8888_ASPM_MODE_AUTO) { q.BusyMs = a.BusyMs; q.IdleMs = a.IdleMs; q.Options = a.Options; }
+  for (i = 3; i < ac; ++i) {
+    if (!strcmp(av[i], "show")) show = 1;
+    else if (!strcmp(av[i], "off")) off = 1;
+    else if (!strncmp(av[i], "busy=", 5) && aspm_ms(av[i] + 5, 0, &q.BusyMs)) {}
+    else if (!strncmp(av[i], "idle=", 5) && aspm_ms(av[i] + 5, 1, &q.IdleMs)) {}
+    else if (!strcmp(av[i], "writes=wait")) q.Options &= ~IT8888_ASPM_OPT_IGNORE_WRITE;
+    else if (!strcmp(av[i], "writes=ignore")) q.Options |= IT8888_ASPM_OPT_IGNORE_WRITE;
+    else if (!strcmp(av[i], "clear=counts")) q.Flags |= IT8888_ASPM_CLEAR_COUNTS;
+    else {
+      printf("aspm auto: unknown or out of range: %s\n"
+             "usage: aspm auto [busy=ms] [idle=ms] [writes=wait|ignore] [clear=counts]   turn it on (or change it)\n"
+             "       aspm auto off     stop, and put ASPM back\n"
+             "       aspm auto show    no bus cycle; works while another program uses the card\n"
+             "  busy   the card is in use this long before ASPM goes off: 0-600000, default 0 = before the first access\n"
+             "  idle   the card is quiet this long before ASPM comes back: 1-600000, default 1000 (Windows rounds up to\n"
+             "         its clock tick, usually 15.6 ms)\n"
+             "  writes wait (default) = never switch between a card write and a card read plus the rule 6 gap;\n"
+             "         ignore = switch there too\n"
+             "  Lasts until the driver restarts or the PC reboots.\n", av[i]);
+      return 2;
+    }
+  }
+  if (!show) {
+    if (off) { q.Mode = IT8888_ASPM_MODE_LEAVE; q.BusyMs = q.IdleMs = 0; }
+    if (!DeviceIoControl(h, IOCTL_IT8888_SET_ASPM, &q, sizeof(q), &a, sizeof(a), &r, NULL) || r < sizeof(a)) {
+      e = GetLastError();
+      if (e == ERROR_NOT_SUPPORTED) {
+        print_aspm_auto(&a);
+        printf("aspm auto: NOT turned on: %s\n",
+               !(a.Flags & IT8888_ASPM_F_ROOT_PORT) ? "no root port" : !a.SupportBits ? "this link has no ASPM (an ASM1083/1085 never has)"
+               : "ASPM is off now and was off when the driver started, so there is nothing to put back. If `aspm off` did that, run `aspm restore` first");
+      } else if (e == ERROR_SHARING_VIOLATION) {
+        printf("aspm auto: another program is using the card: set it before that program starts\n");
+        return 4;
+      } else {
+        printf("aspm auto: failed (error %lu)\n", e);
+      }
+      return 1;
+    }
+  }
+  print_aspm_auto(&a);
+  return (a.Flags & IT8888_ASPM_F_FAILED) ? 3 : 0;
+}
+
 static int cmd_aspm(HANDLE h, int ac, char **av) {
   unsigned rb = 0, rd = 28, rf = 3, bits = 3, ptr = 0, seen = 0;
   int rp_given = 0, rp_auto = 0;
@@ -9137,7 +9237,8 @@ static int cmd_aspm(HANDLE h, int ac, char **av) {
   if (!rp_given) rp_auto = bp_root_port(h, &rb, &rd, &rf);
   if (strcmp(mode, "show") && strcmp(mode, "off") && strcmp(mode, "restore")) {
     puts("aspm show|off|restore [bits] [rp=B:D.F]   Link Control ASPM bits 1:0 of one root port (default: the root port above the IT8888)\n"
-         "  off: clears bits 1:0; restore: sets bits 1:0 to <bits> (default 3 = L0s+L1); everything else written back unchanged");
+         "  off: clears bits 1:0; restore: sets bits 1:0 to <bits> (default 3 = L0s+L1); everything else written back unchanged\n"
+         "aspm auto [busy=ms] [idle=ms] | off | show   the driver does it: off while the card is in use, back when it is quiet");
     return 2;
   }
   wr = strcmp(mode, "show") != 0;
@@ -9190,6 +9291,11 @@ static int cmd_aspm(HANDLE h, int ac, char **av) {
     ddst_say("to undo: it8888ctl aspm restore %u", lctl & 3);
   }
 out:
+  {
+    IT8888_ASPM a;
+    if (drv_aspm(h, &a) == 0 && a.Mode == IT8888_ASPM_MODE_AUTO)
+      ddst_say("note: automatic ASPM is on (`aspm auto show`): the driver changes these bits again as the card is used");
+  }
   ddst_say("log %s", ddst_log != INVALID_HANDLE_VALUE ? logpath : "(none)");
   if (ddst_log != INVALID_HANDLE_VALUE) { CloseHandle(ddst_log); ddst_log = INVALID_HANDLE_VALUE; }
   return 0;
@@ -9995,7 +10101,7 @@ static void usage(void) {
        " bridge-path (read-only: the bridges above the IT8888)  bridge-open (open the alias block on them, once per boot)\n"
        " alias (print, auto or set the alias block)  bridge-reset (ASM1083: bus reset, gets config access back)\n"
        "other:\n"
-       " info alive aspm ddma-precheck ddma-step-test sb-step-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
+       " info alive aspm (show, off, restore, auto) ddma-precheck ddma-step-test sb-step-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
        "Gravis / PicoGUS:\n"
        " pgus-check gus-ddma-tone-test gus-ddma-wav-stream pgus-fwstring pgus-read8 pgus-write8 gus-dma-kick\n gus-dram-dump gus-voice-stop gus-dram-fill-safe gus-known-good-selftest-safe gus-dma-state-safe\n gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe");
 }
@@ -10020,6 +10126,8 @@ int main(int ac, char **av) {
   }
   if (IS("safety"))
     return cmd_safety(h, ac, av);   /* driver checks only, no bus cycle */
+  if (IS("aspm") && ac > 2 && strcmp(av[2], "auto") == 0)
+    return cmd_aspm_auto(h, ac, av);   /* show works while another program owns the card */
   {
     int b = drv_busy(h);
     if (b == 1)

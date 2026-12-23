@@ -272,6 +272,7 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_RULE6_WATCH     0x00000800u /* rule 6 checked in the driver (card write -> card read -> gap -> config/DDMA); counts, refuses only in IT8888_RULE6_REFUSE (GET_SAFETY/SET_SAFETY) */
 #define IT8888_FEATURE_SLOW_LATCH      0x00001000u /* every IT8888 port/config access timed; the arm/finish settle read is a gate; IT8888_SLOW_LATCH mode latches a stop for every handle */
 #define IT8888_FEATURE_ALIAS           0x00002000u /* IOCTL_IT8888_ALIAS: the high alias block is settable (default 8000h) */
+#define IT8888_FEATURE_ASPM_AUTO       0x00004000u /* IOCTL_IT8888_GET_ASPM / SET_ASPM: automatic ASPM on the root port (off by default) */
 
 /* IOCTL_IT8888_ALIAS (added 2026-12-18): the 4 KB block of host I/O the
    bridges forward to the IT8888 (the "high alias": card port + alias, and the
@@ -429,6 +430,65 @@ typedef struct IT8888_SAFETY
   uint32_t Reserved[4];
 } IT8888_SAFETY, *PIT8888_SAFETY;
 
+/* IOCTL_IT8888_GET_ASPM / IOCTL_IT8888_SET_ASPM (contract 2, 2026-12-23;
+   experiment, not run on hardware yet).  Automatic ASPM: the driver turns PCIe
+   ASPM off on the root port above the card while the card is in use, and puts
+   the value it found back when the card has been quiet for a while.
+   GET: driver state only, no bus cycle, any handle.  SET: the owner only.
+   SET takes the struct with Flags = IT8888_ASPM_SET_MODE (Mode, BusyMs, IdleMs
+   and Options are applied together) and / or IT8888_ASPM_CLEAR_COUNTS, and
+   returns the result as GET does.  The setting outlives the handle and lasts
+   until it is changed or the driver restarts; the default is LEAVE.
+     BusyMs  in use this long before ASPM goes off; 0 = before the first access
+     IdleMs  quiet this long before it comes back on.  Windows rounds a timer
+             up to its clock tick, usually 15.6 ms.
+   A live DMA channel counts as use.  No switch while a channel is live or
+   abandoned or the slow stop is latched, nor after a card write until a card
+   read and the rule 6 gap have passed (OPT_IGNORE_WRITE drops that last one).
+   ERROR_NOT_SUPPORTED (50): no root port, no ASPM on its link (ASM1083/1085),
+   or ASPM is off now and was off when the driver started. */
+#define IOCTL_IT8888_GET_ASPM \
+  IT8888_IOCTL(0x896, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_SET_ASPM \
+  IT8888_IOCTL(0x897, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_ASPM_VERSION 1u
+#define IT8888_ASPM_MODE_LEAVE 0u /* the driver does not touch ASPM */
+#define IT8888_ASPM_MODE_AUTO  1u
+/* Flags in (SET) */
+#define IT8888_ASPM_SET_MODE     0x00000001u
+#define IT8888_ASPM_CLEAR_COUNTS 0x00000002u
+/* Flags out */
+#define IT8888_ASPM_F_ROOT_PORT  0x00000001u /* Bus/Device/Function/CapOffset are valid */
+#define IT8888_ASPM_F_HELD_OFF   0x00000002u /* the driver holds ASPM off now */
+#define IT8888_ASPM_F_IN_USE     0x00000004u /* the card is in use (not quiet for IdleMs yet) */
+#define IT8888_ASPM_F_FAILED     0x00000008u /* a switch did not take: automatic mode stopped itself */
+/* Options */
+#define IT8888_ASPM_OPT_IGNORE_WRITE 0x00000001u /* switch also right after a card write */
+typedef struct IT8888_ASPM
+{
+  uint32_t Version;       /* IT8888_ASPM_VERSION */
+  uint32_t Flags;
+  uint32_t Mode;          /* IT8888_ASPM_MODE_* */
+  uint32_t BusyMs;        /* 0-600000 */
+  uint32_t IdleMs;        /* 1-600000 */
+  uint32_t Options;       /* IT8888_ASPM_OPT_* */
+  /* out only (zero them on SET) */
+  uint8_t  Bus, Device, Function;  /* the root port */
+  uint8_t  CapOffset;     /* its PCIe capability */
+  uint8_t  BaseBits;      /* the ASPM bits put back: 1 = L0s, 2 = L1, 3 = both */
+  uint8_t  SupportBits;   /* what its link supports, 0 = none */
+  uint16_t Reserved0;
+  uint32_t Offs, Ons;     /* times turned off, put back */
+  uint32_t Fails;         /* switches that did not take */
+  uint32_t WaitDma;       /* a due switch held back: DMA live */
+  uint32_t WaitWrite;     /* ... card write without a card read after it */
+  uint32_t WaitGap;       /* ... less than the rule 6 gap after that read */
+  uint32_t WaitStop;      /* ... slow stop, or an abandoned channel */
+  uint32_t LastSwitchUs;  /* what the last switch cost, config reads included */
+  uint32_t MaxSwitchUs;
+  uint32_t Reserved[4];
+} IT8888_ASPM, *PIT8888_ASPM;
+
 /* IOCTL contract version (added with contract 1, 2026-12-15).  No bus cycle:
    any handle may call it at any time, even while the slow stop is latched.
 
@@ -445,7 +505,7 @@ typedef struct IT8888_SAFETY
 
    IT8888_VERSION never grows (callers pass exactly its size); new fields
    take the Reserved words. */
-#define IT8888_CONTRACT_VERSION 1u
+#define IT8888_CONTRACT_VERSION 2u
 #define IT8888_CONTRACT_OLDEST  1u
 #define IOCTL_IT8888_GET_VERSION \
   IT8888_IOCTL(0x894, METHOD_BUFFERED, FILE_ANY_ACCESS)

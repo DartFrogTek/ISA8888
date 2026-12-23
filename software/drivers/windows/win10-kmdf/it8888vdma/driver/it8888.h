@@ -18,6 +18,8 @@
 /* Rule 6 state and the slow-access decisions: core hw/safety.c, compiled into
    it8888_io.c.  DDMA writes and checks: core hw/ddma.c, compiled into ddma.c. */
 #include "../../../../../core/include/isa8888/safety.h"
+/* Automatic ASPM, the timing decisions: core hw/aspm_auto.c, compiled into aspm.c. */
+#include "../../../../../core/include/isa8888/aspm_auto.h"
 
 /* Driver version, reported by IOCTL_IT8888_GET_VERSION.  Keep it the same
    as DriverVer in it8888vdma.inf. */
@@ -72,7 +74,13 @@
  * IT8888_SAFE_SLOW_LATCH (Part E): time every IT8888 port/config access at
  *   DISPATCH_LEVEL; mode RECORD (default) counts, LATCH stops every handle at
  *   the first slow access and makes the arm/finish settle read a gate.
+ * IT8888_ASPM_AUTO (2026-12-23, experiment): the driver can turn PCIe ASPM off
+ *   on the root port while the card is in use and put it back when it is quiet
+ *   (aspm.c).  Built in, but does nothing until IOCTL_IT8888_SET_ASPM.
  */
+#ifndef IT8888_ASPM_AUTO
+#define IT8888_ASPM_AUTO 1
+#endif
 #ifndef IT8888_SAFE_SINGLE_OWNER
 #define IT8888_SAFE_SINGLE_OWNER 1
 #endif
@@ -175,6 +183,23 @@ typedef struct _IT8888_TRACE_RING
   WDFSPINLOCK Lock;
 } IT8888_TRACE_RING;
 
+/* Automatic ASPM (aspm.c), under Lock. */
+typedef struct _IT8888_ASPM_STATE
+{
+  WDFWAITLOCK Lock;
+  WDFTIMER Timer;
+  BOOLEAN TimerOn;
+  BOOLEAN Stopped;              /* out of D0: the timer may not start */
+  BOOLEAN InCall;               /* an IOCTL is on the bus now */
+  BOOLEAN Found;                /* the root port above the card, with its PCIe capability at Cap */
+  UCHAR Bus, Dev, Fn, Cap;
+  UCHAR Support;                /* Link Capabilities 11:10; 0 = no ASPM on this link */
+  UCHAR BaseBits;               /* Link Control 1:0 to put back */
+  ULONG Options;                /* IT8888_ASPM_OPT_* */
+  ULONG Offs, Ons, Fails, LastSwitchUs, MaxSwitchUs;
+  isa8888_aspm_auto Auto;
+} IT8888_ASPM_STATE;
+
 typedef struct _DEVICE_CONTEXT
 {
   WDFDEVICE Device;
@@ -231,6 +256,7 @@ typedef struct _DEVICE_CONTEXT
   isa8888_rule6 R6;             /* card write, no card read since (pending), and its port */
   LONGLONG R6GapUntil;          /* QPC: no guarded IOCTL before this */
   ULONG LastAccessUs;           /* the last timed access (settle gate) */
+  IT8888_ASPM_STATE Aspm;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
@@ -319,11 +345,24 @@ VOID It8888TraceGet(PDEVICE_CONTEXT ctx, PIT8888_TRACE_PACKET pkt);
 VOID It8888CfgLockDetect(PDEVICE_CONTEXT ctx);
 VOID It8888CfgLockArm(PDEVICE_CONTEXT ctx);
 VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx);
+EVT_WDF_DEVICE_D0_ENTRY It8888EvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT It8888EvtD0Exit;
 BOOLEAN It8888CfgLocked(VOID);
 VOID It8888CfgLockGet(PIT8888_SAFETY out);
 NTSTATUS It8888CfgLockSetMode(ULONG mode);
 NTSTATUS It8888PciCfgRwBdf(PIT8888_PCI_CFG_RW rw);
+/* automatic ASPM (aspm.c) */
+NTSTATUS It8888AspmInit(PDEVICE_CONTEXT ctx);
+VOID It8888AspmDetect(PDEVICE_CONTEXT ctx);
+VOID It8888AspmPowerUp(PDEVICE_CONTEXT ctx);
+VOID It8888AspmPowerDown(PDEVICE_CONTEXT ctx);
+#define IT8888_ASPM_CALL_NONE  0   /* not active, or no bus cycle */
+#define IT8888_ASPM_CALL_USE   1   /* the card is used */
+#define IT8888_ASPM_CALL_OTHER 2   /* config access to some other device */
+UCHAR It8888AspmBegin(PDEVICE_CONTEXT ctx, ULONG code);
+VOID It8888AspmEnd(PDEVICE_CONTEXT ctx, UCHAR call);
+VOID It8888AspmGet(PDEVICE_CONTEXT ctx, PIT8888_ASPM out);
+NTSTATUS It8888AspmSet(PDEVICE_CONTEXT ctx, PIT8888_ASPM io);
 NTSTATUS It8888BridgeSetIoWindow(PIT8888_BRIDGE_IOWIN win); NTSTATUS It8888PciDumpCfgBdf(PIT8888_PCI_CFG_DUMP dump);
 
 

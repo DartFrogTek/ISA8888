@@ -5,7 +5,7 @@ Portable C99, MIT licensed. Everything about the IT8888, the ISA bus and the car
 ```
 core/
   include/isa8888/  headers for hw/ and fdc/ code (types.h, vdma8237.h, fdc.h,
-               ddma.h, safety.h, it8888_cfg.h, pci_path.h, platform.h,
+               ddma.h, safety.h, it8888_cfg.h, pci_path.h, aspm_auto.h, platform.h,
                service_hw.h)
   hw/          hardware logic shared by the drivers; only service_hw does I/O,
                through the platform contract
@@ -20,6 +20,8 @@ core/
                  above it, names, subtractive decode, window decode, what a
                  bridge needs for the alias block, alias choice, ASM1083 slow
                  decode (it8888vdma, it8888ctl bridge-*, it8dos path/gussetup)
+    aspm_auto.c  when to turn PCIe ASPM off and back on for the card's link:
+                 the two times and what blocks a switch, no clock (it8888vdma)
     service_hw.c the service contract (isa8888_backend) straight on the
                  hardware through the platform contract: the bus cycles of
                  the Windows backend plus it8888vdma, with no driver (it8dos

@@ -80,6 +80,7 @@
     <ClCompile Include="it8888_dma.c" />
     <ClCompile Include="vdma8237.c" />
     <ClCompile Include="ddma.c" />
+    <ClCompile Include="aspm.c" />
     <ClCompile Include="trace.c" />
   </ItemGroup>
   <ItemGroup>
