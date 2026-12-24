@@ -180,6 +180,11 @@ struct isa8888_bridge {
   uint32_t wq_n;
   uint16_t wq_port[GUS_WQ];
   uint8_t wq_val[GUS_WQ];
+  /* an upload that waits for be.arm_ready: its data is in scratch */
+  uint8_t df_on, df_kick;
+  uint32_t df_n, df_addr;  /* bytes, and where they go in the card's DRAM */
+  uint64_t df_t;           /* host us of the kick */
+  isa8888_dma_state df_st; /* the guest's 8237 at the kick */
   uint8_t gus_irq_level;
   uint32_t gus_poll_phase; /* ticks since the last status-port read */
 
@@ -1216,17 +1221,13 @@ static void gus_ddma_give_up(isa8888_bridge *br, const char *why) {
 #define ISA8888_DDMA_COMMIT_UPLOADS 32u
 
 static void gus_xfer_wait(void *arg);
+static void gus_start(isa8888_bridge *br, uint8_t kick, uint32_t n, const isa8888_dma_state *st);
 static void gus_xfer_end(isa8888_bridge *br);
 
 static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   isa8888_dma_state st;
   stream_map map;
-  uint32_t n, rate, expect_ms, timeout;
-  uint64_t now;
-  uint16_t data_port = (uint16_t)(br->cfg.base + GUS_DATAHI);
-  int up_lvl = ISA8888_LOG_DEBUG;
-  uint8_t hw_kick;
-  gus_xfer *x = &br->xf;
+  uint32_t n;
 
   br->gus_kick_pending = 0;
   if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0) {
@@ -1252,6 +1253,50 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
     gus_pio_upload(br, kick, n, st.page_base + st.cur_addr);
     return;
   }
+  if (br->cfg.gus_async && br->host.job_start && br->be.arm_ready && !br->be.arm_ready(br->be.ctx)) {
+    br->df_on = 1;
+    br->df_kick = kick;
+    br->df_n = n;
+    br->df_addr = ((uint32_t)br->gus_r42 << 4) & 0xFFFFFu;
+    br->df_t = br->be.now_us(br->be.ctx);
+    br->df_st = st;
+    br->stats.gus_deferred++;
+    return; /* isa8888_tick starts it */
+  }
+  gus_start(br, kick, n, &st);
+}
+
+/* Starts the upload that waits, if there is one and its turn has come; with
+   `wait` it starts in any case, and the arm waits for the turn. */
+static void gus_deferred_start(isa8888_bridge *br, int wait) {
+  uint64_t dt;
+  if (!br->df_on)
+    return;
+  if (!wait) {
+    /* not between the two halves of a 16-bit register write */
+    if (br->gus_lo_pending || !br->be.arm_ready(br->be.ctx))
+      return;
+  } else {
+    br->stats.gus_deferred_joins++;
+  }
+  br->df_on = 0;
+  if (br->dead)
+    return;
+  gus_start(br, br->df_kick, br->df_n, &br->df_st); /* with `wait` the arm in it waits too */
+  dt = br->be.now_us(br->be.ctx) - br->df_t;
+  br->stats.gus_deferred_us += dt;
+  if (dt > br->stats.gus_deferred_max_us)
+    br->stats.gus_deferred_max_us = (uint32_t)dt;
+}
+
+/* The upload of n bytes in scratch, from the arm on. */
+static void gus_start(isa8888_bridge *br, uint8_t kick, uint32_t n, const isa8888_dma_state *st) {
+  uint32_t rate, expect_ms, timeout;
+  uint64_t now;
+  uint16_t data_port = (uint16_t)(br->cfg.base + GUS_DATAHI);
+  int up_lvl = ISA8888_LOG_DEBUG;
+  uint8_t hw_kick;
+  gus_xfer *x = &br->xf;
 
   rate = br->cfg.ddma_rate;
   expect_ms = (uint32_t)(((uint64_t)n * 1000u) / rate);
@@ -1274,7 +1319,7 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   logf_(br, up_lvl,
         "GUS DMA #%u: arming ch%d for %u bytes from guest %05X, kick %02X, %u us since the last finish",
         (unsigned)br->gus_uploads, br->cfg.dma, (unsigned)n,
-        (unsigned)(st.page_base + st.cur_addr), kick,
+        (unsigned)(st->page_base + st->cur_addr), kick,
         br->t_last_finish ? (unsigned)(now - br->t_last_finish) : 0u);
   timeout = br->cfg.dma_timeout_ms;
   now = br->be.now_us(br->be.ctx);
@@ -1307,9 +1352,9 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   x->hw_kick = hw_kick;
   x->n = n;
   x->lvl = up_lvl;
-  x->page_base = st.page_base;
-  x->base_addr = st.base_addr;
-  x->base_count = st.base_count;
+  x->page_base = st->page_base;
+  x->base_addr = st->base_addr;
+  x->base_count = st->base_count;
   x->first_ms = expect_ms > br->cfg.dma_settle_ms ? expect_ms : br->cfg.dma_settle_ms;
   /* The first uploads always run here, each step on disk before the next. */
   if (br->cfg.gus_async && br->host.job_start && br->host.job_done &&
@@ -1460,12 +1505,55 @@ static int gus_async_busy(isa8888_bridge *br, int wait) {
   return 0;
 }
 
+/* Bytes a voice plays from: `ctrl` as written to its register 00h. */
+static int gus_voice_plays(const isa8888_bridge *br, uint8_t ctrl, uint32_t addr, uint32_t n) {
+  const uint16_t *r = br->gus_vr[br->gus_voice & 0x1Fu];
+  uint32_t a[3], lo, hi;
+  int i;
+  a[0] = ISA8888_GF1_VOICE_ADDR(r[0x02], r[0x03]);
+  a[1] = ISA8888_GF1_VOICE_ADDR(r[0x04], r[0x05]);
+  a[2] = ISA8888_GF1_VOICE_ADDR(r[0x0A], r[0x0B]);
+  for (i = 0; i < 3; ++i)
+    if (ctrl & 0x04) /* 16-bit samples: a word address inside its 256 KB bank */
+      a[i] = (a[i] & 0xC0000u) | ((a[i] << 1) & 0x3FFFFu);
+  lo = hi = a[0];
+  for (i = 1; i < 3; ++i) {
+    if (a[i] < lo) lo = a[i];
+    if (a[i] > hi) hi = a[i];
+  }
+  return lo < addr + n && hi + 2u > addr;
+}
+
+/* A guest access while an upload waits for its turn: 1 = it needs the upload
+   done first. */
+static int gus_needs_upload(const isa8888_bridge *br, uint16_t port, int write, uint8_t val) {
+  uint16_t off = (uint16_t)(port - br->cfg.base);
+  if (off == GUS_DRAM) {
+    uint32_t a = (((uint32_t)(br->gus_r44 >> 8) << 16) | br->gus_r43) & 0xFFFFFu;
+    return a - br->df_addr < br->df_n;
+  }
+  if (!write || (off != GUS_DATALO && off != GUS_DATAHI))
+    return 0;
+  if (br->gus_reg == GUS_REG_DMACTRL || br->gus_reg == GUS_REG_DMAADDR || br->gus_reg == GUS_REG_RESET)
+    return 1;
+  return off == GUS_DATAHI && br->gus_reg == 0x00 && !(val & 0x03) && gus_voice_plays(br, val, br->df_addr, br->df_n);
+}
+
+/* No upload waits or runs after this. */
+static void gus_uploads_done(isa8888_bridge *br) {
+  gus_deferred_start(br, 1);
+  gus_async_busy(br, 1);
+}
+
 /* A guest write during an upload: 1 = held back.  A DMA control or GF1 reset
    write needs the end of the upload first, and so does a full queue. */
 static int gus_async_hold(isa8888_bridge *br, uint16_t port, uint8_t val) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
-  if (!gus_async_busy(br, 0))
+  if (!gus_async_busy(br, 0)) {
+    if (br->df_on && gus_needs_upload(br, port, 1, val))
+      gus_uploads_done(br);
     return 0;
+  }
   if (br->wq_n >= GUS_WQ ||
       ((off == GUS_DATAHI || off == GUS_DATALO) && (br->wq_reg == GUS_REG_DMACTRL || br->wq_reg == GUS_REG_RESET))) {
     gus_async_busy(br, 1);
@@ -1654,7 +1742,11 @@ static void gus_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
 
 static uint8_t gus_read(isa8888_bridge *br, uint16_t port) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
-  uint8_t v = raw_read(br, port);
+  uint8_t v;
+  if (br->df_on && off == GUS_DATAHI && br->gus_reg == GUS_REG_DMACTRL)
+    v = (uint8_t)(br->df_kick & ~0x40); /* the upload that waits looks like one that runs */
+  else
+    v = raw_read(br, port);
   if (off == GUS_IRQSTAT) {
     br->gus_serviced = 1;
     if (br->gus_irq_latch)
@@ -4229,6 +4321,8 @@ int isa8888_owns_port(const isa8888_bridge *br, uint16_t port) {
 uint8_t isa8888_io_read(isa8888_bridge *br, uint16_t port) {
   uint8_t v;
   gus_async_busy(br, 1);
+  if (br->df_on && gus_needs_upload(br, port, 0, 0))
+    gus_uploads_done(br);
   if (br->dead)
     return 0xFF;
   br->guest_io = 1;
@@ -4297,7 +4391,7 @@ void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
 void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked) {
   if (br->cfg.dma < 0 || ch != (unsigned)br->cfg.dma)
     return;
-  gus_async_busy(br, 1); /* the guest sets the channel up anew */
+  gus_uploads_done(br); /* the guest sets the channel up anew */
   if (br->dead)
     return;
   if (br->cfg.card == ISA8888_CARD_GUS) {
@@ -4351,6 +4445,9 @@ void isa8888_tick(isa8888_bridge *br) {
     return; /* the card is the upload's */
   if (br->dead)
     return;
+  gus_deferred_start(br, 0);
+  if (br->xf_run || br->dead)
+    return;
   if (br->cfg.card == ISA8888_CARD_GUS)
     gus_tick(br);
   else if (br->cfg.card == ISA8888_CARD_NE2K)
@@ -4362,6 +4459,7 @@ void isa8888_tick(isa8888_bridge *br) {
 }
 
 void isa8888_quiesce(isa8888_bridge *br) {
+  br->df_on = 0;
   gus_async_busy(br, 1);
   if (br->ses.on) {
     /* session ring (vii): stop the card with the channel live, last access
@@ -4381,7 +4479,7 @@ void isa8888_quiesce(isa8888_bridge *br) {
   br->gus_kick_pending = 0;
 }
 
-void isa8888_finish_upload(isa8888_bridge *br) { gus_async_busy(br, 1); }
+void isa8888_finish_upload(isa8888_bridge *br) { gus_uploads_done(br); }
 int isa8888_is_dead(const isa8888_bridge *br) { return !br->xf_run && br->dead; }
 uint32_t isa8888_sb_ring_lag(const isa8888_bridge *br) { return br->ses.xfer ? br->ses.lag : 0u; }
 int isa8888_sb_ring_tap(const isa8888_bridge *br, uint64_t j, uint64_t *view) {

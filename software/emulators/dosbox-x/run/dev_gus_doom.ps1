@@ -434,7 +434,7 @@ if ($FloppySlot -and -not $DryRun) {
     if (-not $fl.Ok) { Say $fl.Why; Finish }
     Say $fl.Text
     Say "A program waits for the floppy (about 4 s for the first read, 0.3 s per track); its sound goes on."
-    if ($share) { Say "Both cards on one ISA8888: DMA runs in turn. A sound upload during a floppy track waits for the track's end (up to 0.4 s)." }
+    if ($share) { Say "Both cards on one ISA8888: DMA runs in turn. A sound upload during a floppy track waits for the track's end (up to 0.4 s)$(if ($UploadWait) { ', and DOSBox-X with it' } else { '; the game runs on' })." }
     $floppyArgs = $fl.Args
 }
 
@@ -573,7 +573,10 @@ if ($App -eq "gusflop") {
     $w = $(if ($lt -match '(\d+) uploads waited for the floppy') { [int]$Matches[1] } else { 0 })
     Say ""
     Say $rt
-    if ($share) { Say "Uploads that came during a floppy DMA and waited for it: $w" }
+    if ($share) {
+        Say "Uploads that came during a floppy DMA and waited for it: $w"
+        if ($lt -match 'the game itself had to wait for (\d+) of them') { Say "  ... and the game with them: $($Matches[1])" }
+    }
     if ($Net) {
         $dt = Join-Path $appDir "DHCP.TXT"
         if ($rt -notlike "GUSFLOP: PASS*" -and (Test-Path $dt)) { Say "DHCP said:"; Get-Content $dt | Where-Object { $_.Trim() } | ForEach-Object { Say "  $_" } }

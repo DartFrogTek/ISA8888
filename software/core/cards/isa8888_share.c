@@ -9,6 +9,7 @@
 #define SH_SLOW_US   20000u     /* a guard read this slow: stop */
 #define SH_HOLD_US   5000u      /* the card waits at most this long for the FDC command */
 #define SH_GIVEUP_US 30000000u  /* a turn that never ends */
+#define SH_KEEP_US   50000u     /* the turn after a track is kept this long for an upload that waits */
 #define SH_MSR       4u
 
 enum { TURN_NONE, TURN_CARD, TURN_FDC };
@@ -21,6 +22,9 @@ struct isa8888_share {
   /* all below: under the lock, except fdc_waited and net_waited */
   int turn;
   int fdc_wants;               /* the floppy waits: no new turn for the card */
+  int card_next;               /* an upload that waits (c_ready) has the next turn */
+  int card_asked;              /* ... since t_asked */
+  uint64_t t_asked, t_kept;
   int hold;                    /* floppy armed, its FDC command not sent yet */
   uint64_t t_arm, t_last;
   int last;
@@ -197,7 +201,7 @@ static int c_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline)
   if (count > s->card_buf)
     return -1;
   lk(s);
-  while (!s->stopped && (s->turn != TURN_NONE || s->fdc_wants)) {
+  while (!s->stopped && (s->turn != TURN_NONE || (s->fdc_wants && !s->card_next))) {
     ul(s);
     waited = 1;
     s->raw.sleep_ms(s->raw.ctx, 1);
@@ -206,12 +210,14 @@ static int c_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline)
       stop_locked(s);
   }
   dt = raw_now(s) - t0;
-  if (waited && !s->stopped) {
+  if ((waited || s->card_asked) && !s->stopped) {
+    uint64_t w = s->card_asked ? raw_now(s) - s->t_asked : dt;
     ++s->st.card_waits;
-    s->st.card_wait_ms += dt / 1000u;
-    if (dt / 1000u > s->st.card_wait_max_ms)
-      s->st.card_wait_max_ms = (uint32_t)(dt / 1000u);
+    s->st.card_wait_ms += w / 1000u;
+    if (w / 1000u > s->st.card_wait_max_ms)
+      s->st.card_wait_max_ms = (uint32_t)(w / 1000u);
   }
+  s->card_next = s->card_asked = 0;
   if (s->stopped || ((s->last == LAST_FDC_WR || s->last == LAST_CARD_WR) && guard_read(s))) {
     ul(s);
     return -1;
@@ -223,6 +229,24 @@ static int c_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline)
   }
   ul(s);
   return rc;
+}
+
+/* Would an arm wait?  Then it has the turn after this track. */
+static int c_ready(void *c)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  int ready;
+  lk(s);
+  ready = s->stopped || (s->turn == TURN_NONE && (!s->fdc_wants || s->card_next));
+  if (ready || s->turn == TURN_FDC)
+    s->card_next = 1; /* else the floppy waits for the last upload: it is next */
+  s->t_kept = raw_now(s);
+  if (!ready && !s->card_asked) {
+    s->card_asked = 1;
+    s->t_asked = s->t_kept;
+  }
+  ul(s);
+  return ready;
 }
 
 /* The end of a turn.  A finish without the turn would end the other side's
@@ -243,6 +267,7 @@ static int finish(isa8888_share *s, int turn, int *gone)
     *gone = g;
   s->turn = TURN_NONE;
   s->hold = 0;
+  s->t_kept = raw_now(s);
   if (rc != 0 || g)
     stop_locked(s); /* the IT8888 does not answer: nothing more from either side */
   return rc;
@@ -354,13 +379,15 @@ static int n_busy(void *c)
 
 static uint64_t f_now(void *c) { isa8888_share *s = (isa8888_share *)c; return raw_now(s) - s->fdc_waited; }
 
-/* Takes the lock once no upload runs; -1 = stopped, not locked. */
-static int fdc_enter(isa8888_share *s)
+/* Takes the lock once no upload runs, and for an arm none waits for its turn;
+   -1 = stopped, not locked. */
+static int fdc_enter(isa8888_share *s, int arm)
 {
   uint64_t t0 = raw_now(s);
   int waited = 0;
   lk(s);
-  while (!s->stopped && s->turn == TURN_CARD) {
+  while (!s->stopped && (s->turn == TURN_CARD ||
+                         (arm && s->card_next && raw_now(s) - s->t_kept < SH_KEEP_US))) {
     s->fdc_wants = 1;
     waited = 1;
     ul(s);
@@ -370,6 +397,8 @@ static int fdc_enter(isa8888_share *s)
       stop_locked(s);
   }
   s->fdc_wants = 0;
+  if (arm)
+    s->card_next = 0;
   s->st.fdc_waits += (uint32_t)waited;
   s->fdc_waited += raw_now(s) - t0;
   if (s->stopped) {
@@ -382,7 +411,7 @@ static int fdc_enter(isa8888_share *s)
 static int f_io(isa8888_share *s, int wr, uint16_t p, uint8_t *v)
 {
   int rc;
-  if (fdc_enter(s))
+  if (fdc_enter(s, 0))
     return -1;
   rc = wr ? s->raw.port_write(s->raw.ctx, p, *v) : s->raw.port_read(s->raw.ctx, p, v);
   touched(s, wr ? LAST_FDC_WR : LAST_FDC_RD);
@@ -412,7 +441,7 @@ static int f_dr(void *c, uint32_t off, uint8_t *d, uint32_t n) { return f_buf((i
 static int f_arm(isa8888_share *s, int to_isa, unsigned ch, uint32_t off, uint32_t count, uint64_t deadline)
 {
   int rc;
-  if (off > ISA8888_SHARE_FDC_BUF || count > ISA8888_SHARE_FDC_BUF - off || fdc_enter(s))
+  if (off > ISA8888_SHARE_FDC_BUF || count > ISA8888_SHARE_FDC_BUF - off || fdc_enter(s, 1))
     return -1;
   if (s->last != LAST_FDC_RD && guard_read(s)) {
     ul(s);
@@ -492,6 +521,7 @@ int isa8888_share_open(isa8888_share **out, const isa8888_backend *raw, const is
   card->dma_buf_size = c_size;
   card->dma_write = c_dw;
   card->ddma_arm_start = c_arm; /* no ring: it would keep the turn for good */
+  card->arm_ready = c_ready;
   card->ddma_finish = c_fin;
   card->finish_info = raw->finish_info ? c_fin_info : NULL;
   card->now_us = b_now;

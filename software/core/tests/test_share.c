@@ -299,6 +299,150 @@ static void test_threads(int async)
   close_all();
 }
 
+static uint8_t pat(unsigned seq, uint32_t i) { return (uint8_t)(seq * 31u + i * 7u); }
+static void kick(isa8888_bridge *br, unsigned seq, uint32_t a)
+{
+  uint32_t i;
+  for (i = 0; i < 512; ++i) ram[0x1000 + i] = pat(seq, i);
+  isa8888_dma_mask_event(br, 1, 1);
+  memset(&dma, 0, sizeof(dma));
+  dma.dir = 2;
+  dma.base_addr = dma.cur_addr = 0x1000;
+  dma.base_count = dma.cur_count = 511;
+  gf1(br, 0x42, (uint16_t)(a >> 4));
+  isa8888_io_write(br, 0x343, 0x41);
+  isa8888_io_write(br, 0x345, 0x21);
+  for (i = 0; i < 512; ++i) ram[0x1000 + i] = 0xEE;   /* the data is taken at the kick */
+}
+static void voice(isa8888_bridge *br, unsigned v, uint32_t from, uint32_t to, uint8_t ctrl)
+{
+  isa8888_io_write(br, 0x342, (uint8_t)v);
+  gf1(br, 0x02, (uint16_t)(from >> 7)); gf1(br, 0x03, (uint16_t)(from << 9));
+  gf1(br, 0x04, (uint16_t)(to >> 7)); gf1(br, 0x05, (uint16_t)(to << 9));
+  gf1(br, 0x0A, (uint16_t)(from >> 7)); gf1(br, 0x0B, (uint16_t)(from << 9));
+  isa8888_io_write(br, 0x343, 0x00);
+  isa8888_io_write(br, 0x345, ctrl);
+}
+/* uploads armed so far */
+static uint32_t armed(void)
+{
+  isa8888_share_stats s;
+  isa8888_share_get_stats(sh, &s);
+  return s.card_turns;
+}
+
+/* A game that waits for the terminal count before its next upload: during a
+   floppy track only the upload waits, never the game. */
+static void test_deferred(void)
+{
+  isa8888_config cfg;
+  isa8888_host host;
+  isa8888_bridge *br;
+  isa8888_floppy *f;
+  isa8888_fdc_sim_stats st;
+  isa8888_share_stats ss;
+  isa8888_stats bs;
+  pthread_t ft;
+  unsigned ups = 0, bad = 0, polls = 0, i, how, early = 0;
+  uint64_t t0, dt, stall = 0;
+  uint32_t a, n0, n1;
+  uint8_t v;
+  if (open_all(1, 0)) return;
+  f = floppy_new();
+  isa8888_config_defaults(&cfg, ISA8888_CARD_GUS);
+  cfg.dma = 1; cfg.gus_upload_ddma = 1; cfg.gus_async = 1;
+  CHECK(isa8888_config_parse_ports(&cfg, "240-24f,340-347", 0x8000) == 0);
+  memset(&host, 0, sizeof(host));
+  host.raise_irq = h_irq; host.lower_irq = h_irq; host.dma_get = h_get; host.dma_set = h_set;
+  host.mem_read = h_mem; host.log = h_log; host.job_start = h_start; host.job_done = h_done;
+  br = isa8888_create(&cfg, &card, &host);
+  CHECK(br != NULL && f != NULL);
+  if (!br || !f) return;
+  for (; ups < 33; ++ups) {        /* the first 32 always make the game wait */
+    kick(br, ups, 0x10000u);
+    isa8888_finish_upload(br);
+  }
+  fl_done = 0; fl_bad = 0; fl_sectors = 54;
+  pthread_create(&ft, NULL, floppy_main, f);
+  while (!__atomic_load_n(&fl_done, __ATOMIC_SEQ_CST)) {
+    a = 0x10000u + (ups % 64u) * 512u;
+    kick(br, ups, a);
+    for (i = 0; i < 2000; ++i) {
+      t0 = raw.now_us(raw.ctx);
+      isa8888_tick(br);
+      isa8888_io_write(br, 0x343, 0x41);
+      v = isa8888_io_read(br, 0x345);
+      isa8888_io_read(br, 0x246);
+      voice(br, i & 7u, 0x40000u, 0x40100u, 0x00);     /* plays from elsewhere: no wait */
+      dt = raw.now_us(raw.ctx) - t0;
+      if (dt > stall) stall = dt;
+      ++polls;
+      if (v & 0x40) break;
+      raw.sleep_ms(raw.ctx, 1);
+    }
+    CHECK(i < 2000);
+    for (i = 0; i < 512; i += 73)
+      if (peek(br, a + i) != pat(ups, i)) ++bad;
+    ++ups;
+  }
+  pthread_join(ft, NULL);
+  isa8888_finish_upload(br);
+  isa8888_get_stats(br, &bs);
+  isa8888_share_get_stats(sh, &ss);
+  printf("  only the upload waits: %u uploads, %u waited for the floppy (longest %u ms), the game's longest stop %u us in %u rounds\n",
+         ups, bs.gus_deferred, ss.card_wait_max_ms, (unsigned)stall, polls);
+  CHECK(fl_bad == 0 && bad == 0 && bs.gus_deferred > 0 && bs.gus_deferred_joins == 0);
+  CHECK(ss.card_waits == bs.gus_deferred && bs.gus_deferred_us > 0 && bs.gus_deferred_max_us / 1000u + 20u > ss.card_wait_max_ms);
+  CHECK(bs.ddma_arms == ups && bs.ddma_timeouts == 0 && bs.ddma_fallbacks == 0);
+  CHECK(ss.card_wait_max_ms > 50 && stall < 50000u);
+
+  /* what needs the upload still waits for it.  A floppy track of our own holds the turn. */
+  for (how = 0; how < 8; ++how) {
+    static const char *const what[] = {"a DRAM read in its range", "a voice that plays it", "a write to 42h",
+                                       "a new 8237 setup", "a DRAM read elsewhere", "a 16-bit voice that plays it",
+                                       "a voice stop", "finish_upload"};
+    static const int needs[] = {1, 1, 1, 1, 0, 1, 0, 1};
+    pthread_t t;
+    a = 0x10000u + how * 512u;
+    fl_done = 0; fl_sectors = 18;
+    isa8888_floppy_flush(f);
+    pthread_create(&t, NULL, floppy_main, f);
+    for (i = 0; i < 400; ++i) {   /* until one comes during a track */
+      n0 = armed();
+      kick(br, ups++, a);
+      if (armed() == n0) break;
+      isa8888_finish_upload(br);
+      raw.sleep_ms(raw.ctx, 1);
+    }
+    CHECK(i < 400);
+    n0 = armed();
+    switch (how) {
+    case 0: if (peek(br, a + 100) != pat(ups - 1, 100)) ++early; break;
+    case 1: voice(br, 3, a + 200, a + 300, 0x00); break;
+    case 2: gf1(br, 0x42, 0x2000); break;
+    case 3: isa8888_dma_mask_event(br, 1, 1); break;
+    case 4: peek(br, 0x50000u); break;
+    case 5: voice(br, 3, (a & 0xC0000u) | ((a & 0x3FFFFu) >> 1), ((a & 0x3FFFFu) >> 1) + 20u, 0x04); break;
+    case 6: voice(br, 3, a, a + 100, 0x03); break;
+    default: isa8888_finish_upload(br); break;
+    }
+    n1 = armed();   /* no tick here: only the access itself can start it */
+    if ((n1 - n0) != (uint32_t)needs[how]) printf("  %s: %u waits\n", what[how], (unsigned)(n1 - n0));
+    CHECK(n1 - n0 == (uint32_t)needs[how]);
+    isa8888_finish_upload(br);
+    if (how != 2 && peek(br, a + 73) != pat(ups - 1, 73)) ++early;
+    pthread_join(t, NULL);
+  }
+  CHECK(early == 0 && fl_bad == 0 && !isa8888_is_dead(br));
+  isa8888_destroy(br);
+  isa8888_floppy_destroy(f);
+  isa8888_share_get_stats(sh, &ss);
+  isa8888_fdc_sim_get_stats(&sim, &st);
+  if (st.rule_breaks) printf("  rule break: %s\n", st.first_break);
+  CHECK(st.rule_breaks == 0 && st.accesses_after_stop == 0 && !st.stopped && !ss.stopped && min_gap >= 20);
+  close_all();
+}
+
 int main(int ac, char **av)
 {
   uint32_t i;
@@ -314,6 +458,33 @@ int main(int ac, char **av)
 
   test_threads(1);
   test_threads(0);
+  test_deferred();
+
+  /* the turn after a track is kept for an upload that asked, but not for good */
+  if (open_all(0, 0) == 0) {
+    uint64_t t0;
+    card.port_read(card.ctx, 0x8246, &v);
+    CHECK(card.arm_ready(card.ctx) == 1);
+    CHECK(card.ddma_arm_start(card.ctx, 1, 512, 0) == 0 && card.ddma_finish(card.ctx, &gone) == 0);
+    fdc.port_write(fdc.ctx, 0x87F2, 0x0C);
+    CHECK(fdc.ddma_arm_read(fdc.ctx, 2, 0, 512, 0) == 0);
+    CHECK(card.arm_ready(card.ctx) == 0);
+    fdc.sleep_ms(fdc.ctx, 30);
+    CHECK(fdc.ddma_finish(fdc.ctx, &gone) == 0);
+    t0 = raw.now_us(raw.ctx);
+    CHECK(fdc.ddma_arm_read(fdc.ctx, 2, 0, 512, 0) == 0);         /* nobody came: 50 ms, then the floppy goes on */
+    CHECK(raw.now_us(raw.ctx) - t0 >= 50000u && raw.now_us(raw.ctx) - t0 < 60000u);
+    CHECK(card.arm_ready(card.ctx) == 0 && fdc.ddma_finish(fdc.ctx, &gone) == 0);
+    CHECK(card.arm_ready(card.ctx) == 1 && card.ddma_arm_start(card.ctx, 1, 512, 0) == 0);
+    CHECK(card.ddma_finish(card.ctx, &gone) == 0);
+    t0 = raw.now_us(raw.ctx);
+    CHECK(fdc.ddma_arm_read(fdc.ctx, 2, 0, 512, 0) == 0 && raw.now_us(raw.ctx) - t0 < 2000u); /* it had its turn */
+    CHECK(fdc.ddma_finish(fdc.ctx, &gone) == 0);
+    isa8888_fdc_sim_get_stats(&sim, &st);
+    isa8888_share_get_stats(sh, &ss);
+    CHECK(st.rule_breaks == 0 && ss.card_waits == 1 && ss.card_wait_max_ms >= 80);
+    close_all();
+  }
 
   /* one thread, virtual time: turns, buffer parts, a finish without the turn */
   if (open_all(0, 0) == 0) {

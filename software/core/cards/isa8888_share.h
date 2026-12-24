@@ -8,7 +8,9 @@
 
    - One armed DMA channel at a time.  An arm waits for its turn; the turn ends
      with the finish.  The floppy has it for one track read (0.2-0.4 s), the
-     card for one upload.  Whoever waits is next.
+     card for one upload.  Whoever waits is next.  An upload can also ask
+     (arm_ready) instead of waiting in the arm: the turn after the track is
+     then kept for it, for up to 50 ms, and the game runs on until then.
    - During the card's upload the floppy's port accesses wait, so only the
      bridge's own check for the end reaches the bus.
    - During the floppy's DMA the card's ports go on, at least `pace_us` apart

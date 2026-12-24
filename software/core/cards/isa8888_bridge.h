@@ -89,7 +89,13 @@ typedef struct isa8888_config {
      time).  The card sees the same cycles in the same order: from the kick to
      the finish only the upload's own TC polls.  The guest's port writes wait in
      a queue, its reads (and a full queue) wait for the end.  0 = the guest
-     stands still, as before. */
+     stands still, as before.
+     With be.arm_ready (a floppy controller on the same ISA8888) an upload that
+     comes during a floppy track waits for the track's end on its own: the data
+     is copied at the kick, the guest runs on and uses the card, and sees the
+     upload as still running.  It waits only for what needs the upload: a write
+     to 41h, 42h or 4Ch, a change of the 8237 channel, a DRAM access in the
+     upload's range, or the start of a voice that plays from it. */
   int gus_async;
 
   /* GUS: read the IRQ status port once every this many ticks (1 tick = 1 ms
@@ -333,6 +339,9 @@ typedef struct isa8888_backend {
   /* Optional: 1 = a port access now would wait for another card on the same
      ISA8888 (isa8888_share).  The bridge leaves its own polls out then. */
   int (*busy)(void *ctx);
+  /* Optional: 1 = ddma_arm_start would not wait for another card's transfer
+     now; 0 = it would, and the next turn is kept for it.  Ask again until 1. */
+  int (*arm_ready)(void *ctx);
   /* Optional (2026-12-14): how the last ddma_arm_ring set 8237 auto-init, for
      the "SB ring: armed" log line.  NULL = not reported. */
   const char *(*ddma_ring_path)(void *ctx);
@@ -398,6 +407,10 @@ typedef struct isa8888_stats {
   uint32_t gus_async_joins;   /* ... of them the guest waited for in the end */
   uint64_t gus_async_join_us; /* ... and how long */
   uint32_t gus_async_queued;  /* guest port writes held back until an upload's end */
+  uint32_t gus_deferred;      /* uploads that waited for another card's transfer while the guest ran on */
+  uint64_t gus_deferred_us;   /* ... how long */
+  uint32_t gus_deferred_max_us;
+  uint32_t gus_deferred_joins; /* ... of them the guest waited for in the end */
   uint32_t gap_waits;     /* gus reg write gap: waits */
   uint64_t gap_us;        /* and microseconds waited */
   uint64_t io_us_total;  /* wall time spent in backend port reads/writes */

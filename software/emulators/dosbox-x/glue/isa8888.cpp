@@ -714,6 +714,10 @@ static void isa8888_close_bridge(void) {
             LOG_MSG("ISA8888: GUS uploads in the background: %u, the game waited for the end of %u (%llu us in all), %u of its port writes held until the end",
                     (unsigned)st.gus_async_uploads, (unsigned)st.gus_async_joins,
                     (unsigned long long)st.gus_async_join_us, (unsigned)st.gus_async_queued);
+        if (st.gus_deferred)
+            LOG_MSG("ISA8888: %u GUS uploads came during a floppy track and waited for its end while the game ran on (%llu ms in all, longest %u ms); the game itself had to wait for %u of them",
+                    (unsigned)st.gus_deferred, (unsigned long long)(st.gus_deferred_us / 1000u),
+                    (unsigned)(st.gus_deferred_max_us / 1000u), (unsigned)st.gus_deferred_joins);
         if (st.pio_uploads)
             LOG_MSG("ISA8888: %u GUS uploads by PIO (%llu bytes, %llu changed and written)",
                     (unsigned)st.pio_uploads, (unsigned long long)st.pio_bytes,
