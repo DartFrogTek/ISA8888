@@ -8,7 +8,8 @@
 # at the question for <repo>\tools\watcom (ignored by git).  If the folder
 # has no Open Watcom, the script offers to download the current Open Watcom
 # 2.0 snapshot (about 150 MB) from github.com/open-watcom/open-watcom-v2 and
-# unpack it there.  The output is dist\it8dos.exe.
+# unpack it there.  The output is dist\it8dos.exe and dist\fd8888.exe, and
+# ..\gus8888\dist\gus8888.exe.
 param(
     [string]$Watcom,
     [switch]$Clean
@@ -88,6 +89,8 @@ try {
     if ($Clean) { & cmd /c build_watcom.bat clean; if ($LASTEXITCODE -ne 0) { throw "clean failed" } }
     & cmd /c build_watcom.bat
     if ($LASTEXITCODE -ne 0) { throw "build failed: see build\err" }
+    & cmd /c ..\gus8888\build_watcom.bat
+    if ($LASTEXITCODE -ne 0) { throw "gus8888: build failed" }
 } finally {
     Pop-Location
     foreach ($n in $saveEnv.Keys) { [Environment]::SetEnvironmentVariable($n, $saveEnv[$n], "Process") }

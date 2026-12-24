@@ -1,7 +1,7 @@
 # IT8888 DOS bring-up utility
 
 This is a DOS-side port of the current Windows/KMDF IT8888 VDMA/DDMA bring-up code.
-`it8dos` is a plain DOS test utility; `fd8888` is a small resident driver that makes the real floppy drive A:.
+`it8dos` is a plain DOS test utility; `fd8888` is a small resident driver that makes the real floppy drive A:, and `gus8888` one that gives DOS games the PicoGUS.
 
 ## Test every card on real DOS (setup, cards, test)
 
@@ -70,6 +70,40 @@ dir a:
 - Programs that use the floppy controller's own ports (3F0h-3F7h), such as copy-protected games and some disk copiers, do not see the drive.
 
 Simulation (2026-12-24): FreeDOS, MS-DOS 3.3 and MS-DOS 6.22, each started in DOSBox-X with a BIOS that has no floppy drive and a simulated card behind `fd8888`. DIR, COPY both ways, DEL, CHKDSK, a program run from A:, changing between 360K and 1.2 MB disks, no disk, a write-protected disk, a slow access and unloading all did the right thing, and FORMAT did in both MS-DOS versions. Files written to A: were the same bytes in the disk image. `build_watcom.bat sim` builds that version (`fd8888_sim.c`).
+
+## A PicoGUS in DOS games (gus8888)
+
+**Status, 2026-12-24:** shareware Doom passed on the M93p from a FreeDOS stick, with music and effects: 6047 uploads, every one finished, no slowdown noticed, slowest access 273 us. In simulation only: a real-mode and a DOS4GW test program each did 100 uploads with every interrupt and no wrong byte.
+
+`gus8888` stays in memory. Games find a Gravis UltraSound at 240h, IRQ 5, DMA 1, and it passes their port accesses, uploads and interrupts to the card behind the ISA8888.
+
+It needs two free programs by Baron von Riedesel, which are not in this repository:
+
+| Files | From | For |
+|---|---|---|
+| `HDPMI32i.EXE` (with the i) | `HXRT223.zip`, [HX](https://github.com/Baron-von-Riedesel/HX/releases) | 32-bit protected-mode games, such as Doom |
+| `JEMMEX.EXE`, `JLOAD.EXE`, `QPIEMU.DLL` | `JemmB_v587.zip`, [Jemm](https://github.com/Baron-von-Riedesel/Jemm/releases) | expanded and extended memory, and real-mode games |
+
+Put those four into `gus8888\dist`, then run `gus8888\copy_to_stick.bat E:` with the drive letter of the DOS stick. It copies them, `it8dos`, `gus8888` and the testbed's Doom. Start the PC from the stick and type `doomgus`: it loads all of it, starts Doom and writes the counts to `GUS.TXT`. For another game:
+
+```bat
+gusload
+cd \game
+game
+gus8888 /s
+```
+
+- `gusload` runs `it8dos setup`, loads the four programs in the right order and sets `ULTRASND=240,1,1,5,5`. It takes the instrument patches from `C:\ULTRASND` unless `ULTRADIR` is set before.
+- The game's own setup must say Gravis UltraSound, port 240h, IRQ 5, DMA 1. The PicoGUS must be in GUS mode.
+- `gus8888 /s` shows uploads, interrupts and the slowest card access.
+- Only from plain DOS: no other memory manager (EMM386, HIMEM) and no other DPMI host first.
+- Not together with `fd8888`: take that out first (`fd8888 /u`).
+- To take `gus8888` out of memory, restart the PC.
+- Games with a 16-bit DOS extender do not work.
+- It uses the clock chip's interrupt (IRQ 8) 1024 times a second. A program that needs that for itself will not run right.
+- One card access of 20 ms or more stops all card access. Then power off at the wall for 30 seconds.
+
+`build.ps1` builds it too, or `..\gus8888\build_watcom.bat`. With `sim` it makes `gus8888s.exe` for DOSBox-X, whose own GUS at 260h is then the card.
 
 ## What was ported
 

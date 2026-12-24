@@ -281,6 +281,14 @@ Added 2026-12-20.
 - It takes about 64 KB of conventional memory. To check on the card: speed, and music from interrupts during a read.
 - Sound cards on real DOS are the larger part: games use ports such as 240h and the PC's own DMA controller, so both have to be trapped and passed to the card (see the throttler item).
 
+**PicoGUS sound in games on real DOS** (started 2026-12-24). **Status:** written, `gus8888` ([how to](../../software/drivers/dos/it8dos/README_DOS.md#a-picogus-in-dos-games-gus8888)). Shareware Doom passed on the M93p the same day, from a FreeDOS stick, with music and effects: about 80 seconds, 6047 uploads, every one finished, slowest access 273 us, longest time with interrupts off 33 ms.
+
+- *Catching the accesses:* [Jemm](https://github.com/Baron-von-Riedesel/Jemm) with its QPIEMU module for real-mode programs, HDPMI32i from [HX](https://github.com/Baron-von-Riedesel/HX) for 32-bit protected-mode games such as Doom. [VSBHDA](https://github.com/Baron-von-Riedesel/VSBHDA) uses the same two. It is GPL: read its documentation, take no code from it.
+- *Our part:* a resident 32-bit program. Card ports go to the bridge core DOSBox-X uses (`isa8888_bridge.c`), 8237 ports to a shadow 8237, and the card's interrupt is a call of the game's handler. The last two are core `cards/isa8888_dosfront.c`.
+- *Interrupts:* the board has no IRQ line, so a timer asks the card about 1,000 times a second. It uses the real-time clock (IRQ 8), which few games need.
+- *Limits of the first version:* no games with a 16-bit DOS extender, and not together with `fd8888`, because both would drive the ISA8888.
+- *Next:* more games (Duke Nukem 3D, Rise of the Triad); real-mode games (only a test program in simulation so far); shorter waits with interrupts off (up to 80 ms in the simulation when the game waits for its own upload).
+
 ## CPU throttler for real DOS (DOSBox-X style cycles)
 
 Added 2026-12-22.

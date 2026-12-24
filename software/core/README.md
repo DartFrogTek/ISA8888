@@ -40,7 +40,8 @@ core/
                the GF1 and PicoGUS registers, DRAM peek/poke and the GUS DDMA
                upload sequence (isa8888_gf1: it8888ctl gus-*/pgus-*, it8dos
                gusup; the bridge takes its register layout from it); an NE2000's
-               address and buffer RAM (isa8888_ne2k: it8dos test)
+               address and buffer RAM (isa8888_ne2k: it8dos test); the PC around a
+               sound card on real DOS: shadow 8237, interrupts (isa8888_dosfront: gus8888)
   backends/    implementations of the service contract (isa8888_backend in
                cards/isa8888_bridge.h)
     win32/     user mode on Windows: IOCTLs to it8888vdma.sys

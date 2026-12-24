@@ -1,0 +1,82 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * isa8888_dosfront - the PC around a card, for games on real DOS.
+ *
+ * DOSBox-X has an emulated 8237 and PIC that the bridge (isa8888_bridge.c)
+ * works with.  On real DOS a resident program catches the game's port
+ * accesses instead (a V86 monitor and a DPMI host do the catching) and hands
+ * them to this file, which supplies the same two chips:
+ *
+ *   - the card's ports go to the bridge,
+ *   - the 8237 ports go to a shadow (hw/vdma8237.c).  With env.port_in and
+ *     env.port_out the PC's own 8237 gets them too, with the card's channel
+ *     always masked there, so the other channels keep working,
+ *   - the card's interrupt is a call of the game's handler, made from the
+ *     tick when env.irq_open says the PC would take it.
+ *
+ * No OS headers, no globals.  One thread.  A tick may interrupt a port access
+ * only if the caller lets it: it then does nothing but count (`busy_ticks`).
+ */
+#ifndef ISA8888_DOSFRONT_H
+#define ISA8888_DOSFRONT_H
+
+#include "isa8888_bridge.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct isa8888_dosfront isa8888_dosfront;
+
+typedef struct isa8888_dosfront_env {
+  void *ctx;
+  /* 1 = the PC would take this interrupt now: not masked in its PIC, and
+     interrupts are on in the interrupted program. */
+  int (*irq_open)(void *ctx, unsigned irq);
+  /* Run the game's handler for this interrupt; returns when it has ended. */
+  void (*irq_call)(void *ctx, unsigned irq);
+  /* The game's memory, by the physical address it gave the 8237. */
+  void (*mem_read)(void *ctx, uint32_t phys, uint8_t *dst, uint32_t n);
+  void (*log)(void *ctx, int level, const char *msg); /* optional */
+  /* Optional, both or neither: the PC's own port, not caught. */
+  uint8_t (*port_in)(void *ctx, uint16_t port);
+  void (*port_out)(void *ctx, uint16_t port, uint8_t val);
+  /* Optional: uploads in the background, as in isa8888_host. */
+  int (*job_start)(void *ctx, void (*fn)(void *arg), void *arg);
+  int (*job_done)(void *ctx, int wait);
+} isa8888_dosfront_env;
+
+typedef struct isa8888_dosfront_stats {
+  uint32_t ins, outs;     /* accesses caught */
+  uint32_t dma_accesses;  /* of them, to the 8237 */
+  uint32_t ticks, busy_ticks;
+  uint32_t irqs;          /* handler calls */
+  uint32_t irq_waits;     /* ticks on which an interrupt could not be given */
+  uint32_t reentered;     /* accesses that came during another one: refused (must be 0) */
+} isa8888_dosfront_stats;
+
+/* cfg as for isa8888_create; its ranges are the ports to catch.  NULL when
+   the bridge refuses or the memory is not there. */
+isa8888_dosfront *isa8888_dosfront_create(const isa8888_config *cfg, const isa8888_backend *be,
+                                          const isa8888_dosfront_env *env);
+/* The card silenced and let go of. */
+void isa8888_dosfront_destroy(isa8888_dosfront *f);
+
+/* 1 = this port must be caught (card or 8237). */
+int isa8888_dosfront_owns(const isa8888_dosfront *f, uint16_t port);
+
+/* A caught access, width 1, 2 or 4. */
+uint32_t isa8888_dosfront_in(isa8888_dosfront *f, uint16_t port, unsigned width);
+void isa8888_dosfront_out(isa8888_dosfront *f, uint16_t port, unsigned width, uint32_t val);
+
+/* About every millisecond, from a timer interrupt already acknowledged at
+   the PIC.  Runs the bridge's tick and gives the game its interrupt. */
+void isa8888_dosfront_tick(isa8888_dosfront *f);
+
+isa8888_bridge *isa8888_dosfront_bridge(isa8888_dosfront *f);
+void isa8888_dosfront_get_stats(const isa8888_dosfront *f, isa8888_dosfront_stats *st);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

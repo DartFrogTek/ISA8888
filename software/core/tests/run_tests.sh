@@ -49,6 +49,9 @@ ${CC:-cc} $cflags \
   "$core/hw/it8888_cfg.c" -o "$out/test_find"
 ${CC:-cc} $cflags \
   "$here/test_recover.c" "$core/hw/recover.c" -o "$out/test_recover"
+${CC:-cc} $cflags \
+  "$here/test_dosfront.c" "$core/cards/isa8888_dosfront.c" "$core/cards/isa8888_bridge.c" "$core/hw/vdma8237.c" \
+  -o "$out/test_dosfront"
 "$out/test_bridge"
 "$out/test_vdma8237"
 "$out/test_fdc"
@@ -68,3 +71,4 @@ ${CC:-cc} $cflags \
 "$out/test_setup"
 "$out/test_find"
 "$out/test_recover"
+"$out/test_dosfront"
