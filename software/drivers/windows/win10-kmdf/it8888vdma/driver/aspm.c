@@ -42,7 +42,7 @@ static ULONG AspmNowMs(VOID)
   return (ULONG)(KeQueryInterruptTime() / 10000ULL);
 }
 
-static BOOLEAN AspmCfg(UCHAR bus, UCHAR dev, UCHAR fn, USHORT off, PVOID buf, ULONG len, BOOLEAN write)
+static BOOLEAN AspmCfg(UCHAR bus, UCHAR dev, UCHAR fn, USHORT off, PVOID buf, ULONG len)
 {
   PCI_SLOT_NUMBER slot;
   ULONG done;
@@ -52,8 +52,7 @@ static BOOLEAN AspmCfg(UCHAR bus, UCHAR dev, UCHAR fn, USHORT off, PVOID buf, UL
   It8888CardsLock();   /* another card's CF8h/CFCh access may be under way (cards.c) */
 #pragma warning(push)
 #pragma warning(disable:4996)
-  done = write ? HalSetBusDataByOffset(PCIConfiguration, bus, slot.u.AsULONG, buf, off, len)
-               : HalGetBusDataByOffset(PCIConfiguration, bus, slot.u.AsULONG, buf, off, len);
+  done = HalGetBusDataByOffset(PCIConfiguration, bus, slot.u.AsULONG, buf, off, len);
 #pragma warning(pop)
   It8888CardsUnlock();
   return done == len;
@@ -64,7 +63,7 @@ static int AspmCfgRead32(void *unused, uint8_t bus, uint8_t dev, uint8_t fn, uin
 {
   ULONG v = 0xFFFFFFFFu;
   UNREFERENCED_PARAMETER(unused);
-  if (!AspmCfg(bus, dev, fn, off, &v, sizeof(v), FALSE))
+  if (!AspmCfg(bus, dev, fn, off, &v, sizeof(v)))
     v = 0xFFFFFFFFu;
   *value = v;
   return 1;
@@ -73,7 +72,7 @@ static int AspmCfgRead32(void *unused, uint8_t bus, uint8_t dev, uint8_t fn, uin
 static BOOLEAN AspmReadControl(PDEVICE_CONTEXT ctx, PUSHORT value)
 {
   IT8888_ASPM_STATE *s = &ctx->Aspm;
-  return AspmCfg(s->Bus, s->Dev, s->Fn, (USHORT)(s->Cap + PCIE_LINK_CONTROL), value, sizeof(*value), FALSE) &&
+  return AspmCfg(s->Bus, s->Dev, s->Fn, (USHORT)(s->Cap + PCIE_LINK_CONTROL), value, sizeof(*value)) &&
          *value != 0xFFFFu;
 }
 
@@ -87,9 +86,11 @@ static BOOLEAN AspmWriteBits(PDEVICE_CONTEXT ctx, USHORT bits)
   if (ok) {
     want = (USHORT)((before & ~ASPM_BITS) | bits);
     after = before;
-    if (want != before)
-      ok = AspmCfg(s->Bus, s->Dev, s->Fn, (USHORT)(s->Cap + PCIE_LINK_CONTROL), &want, sizeof(want), TRUE) &&
-           AspmReadControl(ctx, &after) && (after & ASPM_BITS) == bits;
+    if (want != before) {
+      /* not HalSetBusData: it drops writes to a bridge */
+      It8888BridgeWrite(s->Bus, s->Dev, s->Fn, (UCHAR)(s->Cap + PCIE_LINK_CONTROL), 2, want);
+      ok = AspmReadControl(ctx, &after) && (after & ASPM_BITS) == bits;
+    }
   }
   us = (KeQueryPerformanceCounter(NULL).QuadPart - t0) * 1000000LL / ctx->QpcFreq;
   s->LastSwitchUs = (ULONG)us;

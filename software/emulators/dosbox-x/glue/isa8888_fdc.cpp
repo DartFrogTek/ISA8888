@@ -504,10 +504,24 @@ void ISA8888_FDC_Refuse(const char *why) {
     fdc.start_err = why;
 }
 
+/* Does one of the IT8888's six I/O windows (cfg58-6C) cover these ports?
+   values gets what they hold.  Config reads only: be is the driver itself, and
+   no DMA channel may be armed. */
+bool ISA8888_WindowOpen(const isa8888_backend *be, unsigned port, unsigned len, std::string *values) {
+    char m[32];
+    values->clear();
+    for (uint8_t reg = 0x58; reg <= 0x6C; reg += 4) {
+        uint32_t c = 0;
+        if (isa8888_win32_cfg_read(be, reg, &c) != 0) c = 0;
+        else if (isa8888_cfg_pos_covers(c, (uint16_t)port, len)) return true;
+        sprintf(m, "%scfg%02X=%08X", reg == 0x58 ? "" : " ", reg, (unsigned)c);
+        *values += m;
+    }
+    return false;
+}
+
 /* The FDC's real base port, if a window of the IT8888 opens it; 0 and the
-   reason in why if not.  The setup scripts set the window once per boot: cfg60
-   for the floppy controller alone (dev_fdc_readid.ps1), cfg64 next to a
-   PicoGUS, which has cfg60.  Config reads only. */
+   reason in why if not.  The setup scripts set the windows once per boot. */
 unsigned ISA8888_FDC_Window(Section_prop *section, const isa8888_backend *be, std::string &why) {
     unsigned base = (unsigned)section->Get_hex("fdc base");
     if (base == 0) {
@@ -519,13 +533,11 @@ unsigned ISA8888_FDC_Window(Section_prop *section, const isa8888_backend *be, st
         }
         base = alias + 0x7F0u;
     }
-    uint32_t c60 = 0, c64 = 0;
-    if (isa8888_win32_cfg_read(be, 0x60, &c60) == 0 && isa8888_cfg_pos_matches(c60, (uint16_t)base, 3)) return base;
-    if (isa8888_win32_cfg_read(be, 0x64, &c64) == 0 && isa8888_cfg_pos_matches(c64, (uint16_t)base, 3)) return base;
-    char m[200];
-    sprintf(m, "the FDC window is not open (cfg60 = %08X, cfg64 = %08X, neither is E300%04X): set the card up once this boot",
-            (unsigned)c60, (unsigned)c64, base);
-    why = m;
+    std::string values;
+    if (ISA8888_WindowOpen(be, base, 8, &values)) return base;
+    char m[80];
+    sprintf(m, "the FDC window %04X-%04X is not open (", base, base + 7u);
+    why = m + values + "): set the card up once this boot";
     return 0;
 }
 

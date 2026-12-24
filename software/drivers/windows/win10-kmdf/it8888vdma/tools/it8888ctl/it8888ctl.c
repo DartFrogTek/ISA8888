@@ -23,6 +23,10 @@
 /* GF1 and PicoGUS register access, DRAM peek/poke: core cards/isa8888_gf1.c,
    on the port IOCTLs of this tool's handle (gb below). */
 #include "../../../../../../core/cards/isa8888_gf1.c"
+/* One setup per boot for every card, and which cards answer (cmd_setup): shared with DOS. */
+#include "../../../../../../core/hw/setup.c"
+#include "../../../../../../core/hw/recover.c"
+#include "../../../../../../core/cards/isa8888_find.c"
 /* 8xxx = the selected card's port block (several cards) */
 #include "card_ports.h"
 
@@ -238,6 +242,9 @@ static const char *drv_err_hint(DWORD e) {
     return "the driver measured a slow access (20 ms or more by default) and stopped all card access, or this "
            "arm/finish's first config read was slow; nothing more was sent. Treat it as a wedge: power off at the wall "
            "before the next card use (`it8888ctl safety` shows what was slow)";
+  case ERROR_DEVICE_NOT_CONNECTED:  /* 1167: STATUS_DEVICE_NOT_CONNECTED, power lost */
+    return "the PC slept, hibernated or started with Windows Fast Startup since the card setup, so the card has lost it; "
+           "nothing reached the bus. After sleep run testbed\\recover.ps1; otherwise shut down and power off at the wall";
   default:
     return NULL;
   }
@@ -266,7 +273,10 @@ static int drv_state(HANDLE h, IT8888_STATE *st) {
   return 0;
 }
 /* 1 = another program owns the driver (message printed: exit 4, nothing sent).
-   2 = the driver latched a slow access (Part E): exit 6, nothing sent. */
+   2 = the driver latched a slow access (Part E): exit 6, nothing sent.
+   3 = the slot lost its power (sleep, Fast Startup): exit 7, nothing sent. */
+#define POWER_LOST_TEXT "the PC slept, hibernated or started with Windows Fast Startup, so the card setup of this boot is gone. " \
+  "After sleep run testbed\\recover.ps1; otherwise  shutdown /s /t 0 , power off at the wall for 30 s, and boot"
 static int drv_busy(HANDLE h) {
   IT8888_STATE st;
   if (drv_state(h, &st) != 0)
@@ -276,6 +286,11 @@ static int drv_busy(HANDLE h) {
            "STOPPED: treat it as a wedge: power off at the wall before the next card use (`it8888ctl safety` shows what was slow).\n");
     fflush(stdout);
     return 2;
+  }
+  if (st.Flags & IT8888_STATE_POWER_LOST) {
+    printf("POWER LOST: %s. Nothing was sent.\n", POWER_LOST_TEXT);
+    fflush(stdout);
+    return 3;
   }
   if ((st.Flags & IT8888_STATE_OWNED) && !(st.Flags & IT8888_STATE_CALLER_IS_OWNER)) {
     printf("BUSY: the it8888vdma driver is in use by another program (pid %u). Nothing was sent to the bus.\n"
@@ -294,7 +309,8 @@ static int drv_safety(HANDLE h, IT8888_SAFETY *s);
 static void print_safety(const IT8888_SAFETY *s);
 /* state (2026-12-14): GET_FEATURES + GET_STATE (+ GET_SAFETY) only, no bus
    cycle.  Exit 0 free or owned by nobody else, 4 another program owns the
-   driver, 6 the driver's slow stop is latched (Part E), 5 an abandoned arm is
+   driver, 6 the driver's slow stop is latched (Part E), 7 the slot lost its
+   power (sleep, Fast Startup), 5 an abandoned arm is
    recorded, 1 older driver. */
 /* Driver version and IOCTL contract (GET_VERSION, no bus cycle).  Exit 0
    when the driver speaks a contract this tool was built for, 1 otherwise. */
@@ -341,9 +357,17 @@ static int cmd_state(HANDLE h) {
     printf("BUSY: in use by another program (pid %u); not a wedge\n", (unsigned)st.OwnerProcessId);
     return 4;
   }
+  if (st.Features & IT8888_FEATURE_POWER_WATCH)
+    printf("state: power lost %s (%u since the driver started, %u call(s) refused); recoveries that worked %u\n",
+           (st.Flags & IT8888_STATE_POWER_LOST) ? "YES" : "no", (unsigned)st.PowerLostCount, (unsigned)st.RefusedPowerLost,
+           (unsigned)st.RecoverCount);
   if (st.Flags & IT8888_STATE_SLOW_LATCHED) {
     printf("SLOW STOP: the driver latched a slow access and refuses all card access: power off at the wall before the next card use\n");
     return 6;
+  }
+  if (st.Flags & IT8888_STATE_POWER_LOST) {
+    printf("POWER LOST: %s\n", POWER_LOST_TEXT);
+    return 7;
   }
   if (st.Flags & IT8888_STATE_ABANDONED) {
     printf("ABANDONED ARM: a program exited with DMA channel %u armed: power off at the wall before the next card use\n",
@@ -518,12 +542,17 @@ static int cmd_cfgread(HANDLE h, int ac, char **av) {
 }
 static int cmd_cfgwrite(HANDLE h, int ac, char **av) {
   if (ac < 5) {
-    puts("cfgwrite <off> <width> <value>");
+    puts("cfgwrite <off> <width> <value> [fast]   fast: keep a fast window behind an ASM1083 (recovery test only: the next\n"
+         "                                          config read after a card access through it times out)");
     return 2;
   }
   IT8888_CFG_ACCESS a = {(uint16_t)u32(av[2]), (uint8_t)u32(av[3]), 0,
                          u32(av[4])};
   DWORD r;
+  if (ac > 5) {
+    if (strcmp(av[5], "fast")) { fprintf(stderr, "cfgwrite: what is '%s'?\n", av[5]); return 2; }
+    a.Reserved = IT8888_CFG_FLAG_KEEP_SPEED;
+  }
   cfg_settle(h);
   if (!ioctl(h, IOCTL_IT8888_CFG_WRITE, &a, sizeof(a), NULL, 0, &r))
     return 1;
@@ -540,7 +569,7 @@ static int cmd_window(HANDLE h, int ac, char **av) {
   uint8_t sz = 0, speed = ISA8888_POS_IO_SPEED_FAST;
   char *w[5], val[16];
   if (ac < 5) {
-    puts("window <reg 58|5C|60|64|68|6C> <base> <bytes 1-32768, power of 2> [fast|medium|slow]");
+    puts("window <reg 58|5C|60|64|68|6C> <base> <bytes 1-128, power of 2> [fast|medium|slow]");
     puts("example: window 0x60 0x87F0 8   (FDC 3F0h-3F7h at 87F0h: cfgwrite 0x60 4 0xE30087F0)");
     return 2;
   }
@@ -552,9 +581,9 @@ static int cmd_window(HANDLE h, int ac, char **av) {
     else { fprintf(stderr, "speed must be fast, medium or slow, got '%s'\n", av[5]); return 2; }
   }
   while (sz < 16 && (1ul << sz) < bytes) sz++;
-  if (reg < 0x58 || reg > 0x6C || (reg & 3) || base > 0xFFFF || bytes == 0 || bytes > 32768 ||
+  if (reg < 0x58 || reg > 0x6C || (reg & 3) || base > 0xFFFF || bytes == 0 || bytes > 128 ||
       (1ul << sz) != bytes || (base & (bytes - 1))) {
-    fprintf(stderr, "window: reg must be 58h-6Ch (dword), bytes a power of 2 up to 32768, base a multiple of bytes\n");
+    fprintf(stderr, "window: reg must be 58h-6Ch (dword), bytes a power of 2 up to 128, base a multiple of bytes\n");
     return 2;
   }
   word = isa8888_cfg_pos_decode((uint16_t)base, sz, speed, 0);
@@ -4426,9 +4455,8 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
           inf.Cfg4C != 0x83F383E3u || inf.Cfg50 != 0x01FFF023u || inf.Cfg54 != 0x8C003F3Fu) {
         ddst_say("preflight: FAIL - cfg40-54 differ from what init writes (83918381 83B183A1 83D30000 83F383E3 01FFF023 8C003F3F)"); ok = 0; }
       /* any decode speed: behind an ASM1083 the driver stores fast windows as slow (A...) */
-      if (!isa8888_cfg_pos_matches((uint32_t)c5c.Value, 0x8340, 3) ||
-          (!isa8888_cfg_pos_matches((uint32_t)c60.Value, 0x8240, 4) && !isa8888_cfg_pos_matches((uint32_t)c60.Value, 0x8240, 2))) {
-        ddst_say("preflight: FAIL - the I/O windows differ from the card setup (5C=E3008340, 60=E4008240 or E2008240; A... behind an ASM1083)"); ok = 0; }
+      if (!isa8888_cfg_pos_covers((uint32_t)c5c.Value, 0x8340, 8) || !isa8888_cfg_pos_covers((uint32_t)c60.Value, 0x8240, 4)) {
+        ddst_say("preflight: FAIL - cfg5C and cfg60 do not have the GUS's ports (8340-8347, 8240-8243): run the card setup (`it8888ctl setup`)"); ok = 0; }
       if (inf.DdmaBase[ch] != (ch == 1 ? 0x8390 : 0x83B0)) { ddst_say("preflight: FAIL - unexpected DDMA base for ch%u", ch); ok = 0; }
       if (!inf.Started) { ddst_say("preflight: FAIL - driver not started"); ok = 0; }
     }
@@ -5693,9 +5721,12 @@ static int sbst_preflight(HANDLE h, unsigned ch, int need_dma, unsigned force, u
   if (inf.Cfg40 != 0x83918381u || inf.Cfg44 != 0x83B183A1u || inf.Cfg48 != 0x83D30000u ||
       inf.Cfg4C != 0x83F383E3u || inf.Cfg50 != 0x01FFF023u || inf.Cfg54 != 0x8C003F3Fu) {
     ddst_say("preflight: FAIL - cfg40-54 differ from what init writes (83918381 83B183A1 83D30000 83F383E3 01FFF023 8C003F3F)"); ok = 0; }
-  if ((uint32_t)c58.Value != 0xE4008220u && (uint32_t)c5c.Value != 0xE4008220u && (uint32_t)c60.Value != 0xE4008220u) {
-    ddst_say("preflight: FAIL - no window maps SB 220h-22Fh at 8220h (none of cfg58/5C/60 is E4008220): run dev_sb_setup.ps1 once this boot"); ok = 0; }
-  else ddst_say("preflight: 8220-822F mapped by cfg%s = E4008220", (uint32_t)c58.Value == 0xE4008220u ? "58" : (uint32_t)c5c.Value == 0xE4008220u ? "5C" : "60");
+  {
+    int w58 = isa8888_cfg_pos_covers((uint32_t)c58.Value, 0x8220, 16), w5c = isa8888_cfg_pos_covers((uint32_t)c5c.Value, 0x8220, 16);
+    if (!w58 && !w5c && !isa8888_cfg_pos_covers((uint32_t)c60.Value, 0x8220, 16)) {
+      ddst_say("preflight: FAIL - no window has SB 220h-22Fh at 8220h (cfg58, 5C, 60): run dev_sb_setup.ps1 once this boot"); ok = 0; }
+    else ddst_say("preflight: 8220-822F mapped by cfg%s", w58 ? "58" : w5c ? "5C" : "60");
+  }
   if (!inf.Started) { ddst_say("preflight: FAIL - driver not started"); ok = 0; }
   if (need_dma) {
     IT8888_DMA_INFO di;
@@ -5750,9 +5781,9 @@ static int cmd_pgus_check(HANDLE h, int ac, char **av) {
   for (a = 2; a < ac; ++a) {
     if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
     else if (!strncmp(av[a], "ctrl=", 5)) ctrl = (uint16_t)u32(av[a] + 5);
-    else { fprintf(stderr, "pgus-check [ctrl=0x81D0] [log=path]\n"); return 2; }
+    else { fprintf(stderr, "pgus-check [ctrl=0x81D0|0x85D0] [log=path]\n"); return 2; }
   }
-  if (ctrl != 0x81D0) { fprintf(stderr, "ctrl must be 0x81D0 (cfg60 = E20081D0)\n"); return 2; }
+  if (ctrl != 0x81D0 && ctrl != 0x85D0) { fprintf(stderr, "ctrl must be 0x85D0 (after `it8888ctl setup`) or 0x81D0 (cfg60 = E20081D0)\n"); return 2; }
   if (!logpath[0]) {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -5769,7 +5800,7 @@ static int cmd_pgus_check(HANDLE h, int ac, char **av) {
   ddst_say("pgus-check: read-only PicoGUS control port check at %04X (log %s, flushed before every step)", ctrl, logpath);
   memset(fw, 0, sizeof(fw));
   if (pgck_sel(h, ctrl, 0x01, "protocol") || pgck_rd(h, (uint16_t)(ctrl + 2), &proto, "protocol")) goto out;
-  if (proto == 0xFF) { ddst_say("protocol reads FF: no PicoGUS answers at %04X (cfg60 not E20081D0?)", ctrl); rc = 4; goto out; }
+  if (proto == 0xFF) { ddst_say("protocol reads FF: no PicoGUS answers at %04X (is its window open?)", ctrl); rc = 4; goto out; }
   if (pgck_sel(h, ctrl, 0x02, "firmware string")) goto out;
   for (i = 0; i < sizeof(fw) - 1; ++i) {
     if (pgck_rd(h, (uint16_t)(ctrl + 2), &c, "firmware string byte")) goto out;
@@ -8428,6 +8459,53 @@ static int cmd_bridge_reset(HANDLE h, int ac, char **av) {
   return 0;
 }
 
+/* recover (2026-12-24): back to a clean card without a power-off.  The driver
+   does it (IOCTL_IT8888_RECOVER, core hw/recover.c), because after a timed-out
+   access every other bus access can freeze the PC.  Works while the driver
+   refuses everything else.  Last line for the scripts: "RECOVER: ...". */
+static int cmd_recover(HANDLE h, int ac, char **av) {
+  IT8888_RECOVER v;
+  DWORD r = 0;
+  int go = ac == 3 && !strcmp(av[2], "yes");
+  if (ac > 2 && !go) { puts("recover [yes]   reset the slot, the bridge, the IT8888 and the ISA cards; without yes: only say whether it is possible\n"
+                            "  Exit 0 = the card answers (run setup again) or possible, 2 = not possible, nothing sent, 3 = power off at the wall for 30 s"); return 2; }
+  memset(&v, 0, sizeof(v));
+  v.Version = IT8888_RECOVER_VERSION;
+  v.Flags = go ? IT8888_RECOVER_GO : 0;
+  if (go) { puts("recover: resetting the slot, the bridge and the ISA bus (3 to 20 seconds)"); fflush(stdout); }
+  if (!DeviceIoControl(h, IOCTL_IT8888_RECOVER, &v, sizeof(v), &v, sizeof(v), &r, NULL)) {
+    DWORD e = GetLastError();
+    if (e == ERROR_INVALID_FUNCTION) puts("RECOVER: UNSUPPORTED this driver is older than 0.6: build and install the current one");
+    else printf("RECOVER: REFUSED error %lu%s%s\n", e, drv_err_hint(e) ? ": " : "", drv_err_hint(e) ? drv_err_hint(e) : "");
+    return 2;
+  }
+  if (v.Result == IT8888_RECOVER_UNSUPPORTED) {
+    puts("RECOVER: UNSUPPORTED the bridge is not right below a PCIe root port, or it was not healthy when the driver started. Nothing was sent");
+    return 2;
+  }
+  if (!go) {
+    puts("recover: this resets the IT8888 and every ISA card on it. Close DOSBox-X first, then: it8888ctl recover yes");
+    puts("RECOVER: POSSIBLE nothing was sent");
+    return 0;
+  }
+  printf("recover: %u tr%s, %u ms, last step: %s; bridge %08X, IT8888 %08X\n", (unsigned)v.Rounds, v.Rounds == 1 ? "y" : "ies",
+         (unsigned)v.TimeMs, isa8888_recover_step_name((int)v.Step), (unsigned)v.BridgeId, (unsigned)v.CardId);
+  if (v.Result == IT8888_RECOVER_OK) {
+    puts("RECOVER: OK the IT8888 answers and is at power-on values. Run setup before using a card");
+    return 0;
+  }
+  if (v.Result == IT8888_RECOVER_NOT_RESET) {
+    puts(v.Step == ISA8888_REC_HOT_RESET
+         ? "RECOVER: FAILED the PCIe link reset had no effect: the bridge kept its registers. Nothing was changed"
+         : "RECOVER: FAILED the bus reset had no effect: the IT8888 kept its registers. The driver now refuses all card access. Save your work, shut down, "
+           "power off at the wall for 30 s");
+    return 3;
+  }
+  printf("RECOVER: FAILED the %s does not answer after three resets. The driver now refuses all card access. Save your work, shut down, "
+         "power off at the wall for 30 s\n", v.Result == IT8888_RECOVER_NO_BRIDGE ? "bridge" : "IT8888");
+  return 3;
+}
+
 static int cmd_bridge_open(HANDLE h, int ac, char **av) {
   isa8888_pci_node nd[ISA8888_PATH_MAX];
   unsigned n = 0, k, writes = 0;
@@ -8698,6 +8776,208 @@ out:
   if (rc) PC_SAY("mem-open FAILED");
   bp_log_close(logpath);
   return rc;
+}
+/* ---- setup (2026-12-24): the whole card setup of a boot in one command ----
+   Order, windows and checks: core hw/setup.c; card detection: core
+   cards/isa8888_find.c.  Here only what each step does on Windows.  Everything
+   goes through this one handle: the driver has one owner at a time.  Lines for
+   the scripts: "SETUP: <DONE|ALREADY|REFUSED|FAILED> ..." and "FITTED: ...". */
+typedef struct su_ctx { HANDLE h; uint32_t slow0; int have_safety; } su_ctx;
+static int cmd_alive(HANDLE h);
+static int su_rd(void *c, uint8_t off, uint32_t *v) {
+  IT8888_CFG_ACCESS a;
+  DWORD r = 0;
+  memset(&a, 0, sizeof(a)); a.Offset = off; a.Width = 4;
+  if (!ioctl(((su_ctx *)c)->h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r)) return 1;
+  *v = a.Value;
+  return 0;
+}
+static int su_wr(void *c, uint8_t off, uint32_t v) {
+  IT8888_CFG_ACCESS a;
+  DWORD r = 0;
+  memset(&a, 0, sizeof(a)); a.Offset = off; a.Width = 4; a.Value = v;
+  return ioctl(((su_ctx *)c)->h, IOCTL_IT8888_CFG_WRITE, &a, sizeof(a), NULL, 0, &r) ? 0 : 1;
+}
+static int su_init(void *c) { return cmd_init(((su_ctx *)c)->h); }
+static int su_stopped(void *c) {
+  su_ctx *x = (su_ctx *)c;
+  IT8888_SAFETY s;
+  if (!x->have_safety) return 0;
+  return drv_safety(x->h, &s) != 0 || s.SlowCount != x->slow0 || (s.Flags & IT8888_SAFETY_F_LATCHED);
+}
+static int su_dma(void *c) {
+  static char *a[] = {"it8888ctl", "dma-alloc-low", "65536"};
+  IT8888_DMA_INFO d;
+  DWORD r = 0;
+  memset(&d, 0, sizeof(d));
+  if (DeviceIoControl(((su_ctx *)c)->h, IOCTL_IT8888_DMA_INFO, NULL, 0, &d, sizeof(d), &r, NULL) && d.Size >= 65536 &&
+      d.LogicalAddress && d.LogicalAddress < 0x01000000ULL) return 0;
+  return cmd_dma_alloc_low(((su_ctx *)c)->h, 3, a);
+}
+#ifdef IT8888CTL_FAKE
+static int su_bridges(void *c) { (void)c; return 0; }   /* the simulated card has no bridges */
+#else
+static int su_bridges(void *c) {
+  static char *a[] = {"it8888ctl", "bridge-open"};
+  return cmd_bridge_open(((su_ctx *)c)->h, 2, a);
+}
+static int su_memory(void *c) {
+  static char *a[] = {"it8888ctl", "mem-open"};
+  return cmd_mem_open(((su_ctx *)c)->h, 2, a);
+}
+#endif
+static int su_aspm(void *c) {
+  static char *a[] = {"it8888ctl", "aspm", "off"};
+  return cmd_aspm(((su_ctx *)c)->h, 3, a);
+}
+static void su_say(void *c, int step, int res) {
+  (void)c;
+  if (res < 0) printf("-- %s\n", isa8888_setup_step_name(step));
+  else if (res) printf("-- %s: %s\n", isa8888_setup_step_name(step), res == 2 ? "left out" : "FAILED");
+  fflush(stdout);
+}
+/* the service contract for the card detection */
+static int su_mem_read(void *c, uint32_t addr, unsigned width, uint8_t *data, uint32_t n) {
+  while (n) {
+    IT8888_MEM_ACCESS a;
+    DWORD r = 0;
+    memset(&a, 0, sizeof(a));
+    a.Address = addr; a.Count = n < IT8888_MEM_MAX ? n : IT8888_MEM_MAX; a.Width = (uint8_t)width;
+    if (!ioctl((HANDLE)c, IOCTL_IT8888_MEM_READ, &a, sizeof(a), data, a.Count, &r)) return -1;
+    addr += a.Count; data += a.Count; n -= a.Count;
+  }
+  return 0;
+}
+static uint64_t su_now_us(void *c) {
+  LARGE_INTEGER t, f;
+  (void)c;
+  QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f);
+  return (uint64_t)((double)t.QuadPart * 1e6 / (double)f.QuadPart);
+}
+static void su_print_cards(const isa8888_found *f) {
+  static const char *const vk[] = {"", "VGA", "CGA, Tandy or EGA type", "MDA or Hercules type"};
+  char list[80] = "";
+  int i;
+  if (f->fdc) { printf("floppy controller: answers at 3F0h (status %02X)\n", f->fdc_msr); strcat(list, " fdc"); }
+  if (f->pgus) printf("PicoGUS: %s, protocol %u, %s mode\n", f->pgus_fw, f->pgus_protocol, isa8888_pgus_mode_name(f->pgus_mode));
+  if (f->gus) { printf("Gravis Ultrasound: answers at 240h (status %02X)\n", f->gus_status); strcat(list, " gus"); }
+  if (f->sb) {
+    if (f->pgus) puts("Sound Blaster: the PicoGUS, at 220h");
+    else printf("Sound Blaster: answers at 220h, DSP %u.%02u\n", f->sb_major, f->sb_minor);
+    strcat(list, " sb");
+  }
+  if (f->ne2k) { printf("NE2000: answers at 300h (command register %02X)\n", f->ne2k_cr); strcat(list, " ne2k"); }
+  if (f->picomem) { puts("PicoMEM: answers at 2A0h"); strcat(list, " picomem"); }
+  if (f->video) {
+    printf("video card: %s%s%s\n", vk[f->video & 3], f->video_woken ? ", switched on now" : "",
+           f->video_bios ? ", BIOS at C0000" : ", no BIOS at C0000");
+    strcat(list, " video");
+  }
+  for (i = 0; i < f->n_areas; ++i) {
+    if (f->area[i].kind == ISA8888_MEM_EMPTY) continue;
+    printf("memory %05X-%05X: ", (unsigned)f->area[i].first, (unsigned)f->area[i].last);
+    if (f->area[i].kind == ISA8888_MEM_ROM)
+      printf("card BIOS, %u bytes, checksum %s\n", (unsigned)f->area[i].rom_bytes, f->area[i].rom_sum_ok ? "OK" : "WRONG");
+    else puts("something answers");
+  }
+  printf("FITTED:%s\n", list[0] ? list : " none");
+}
+static int cmd_setup(HANDLE h, int ac, char **av) {
+  static isa8888_found f;
+  isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
+  isa8888_setup_ops o;
+  isa8888_setup_report rep;
+  isa8888_backend be;
+  IT8888_SAFETY s;
+  IT8888_MEM_MAP m;
+  su_ctx x;
+  uint32_t alias = 0x8000;
+  int i, rc, plan = 0, fifth = ISA8888_SETUP_VGA, usage = 0;
+  for (i = 2; i < ac; ++i) {
+    if (!strcmp(av[i], "plan")) plan = 1;
+    else if (!strcmp(av[i], "pgus")) fifth = ISA8888_SETUP_PGUS;
+    else usage = 1;
+  }
+  if (usage) {
+    puts("setup [plan] [pgus]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer\n"
+         "  Once per boot, before any card access.  Run again in the same boot it writes nothing and lists the cards again.\n"
+         "  plan: print the windows, touch nothing.\n"
+         "  pgus: open the PicoGUS control port (1D0h) and not the VGA port 102h, to change the PicoGUS's mode.\n"
+         "  Exit 0 = ready, 2 = refused (nothing written), 3 = failed (power off at the wall for 30 s)");
+    return 2;
+  }
+  setvbuf(stdout, NULL, _IONBF, 0);
+  (void)alias_get(h, &alias);
+  if (plan) {
+    isa8888_setup_windows((uint16_t)alias, fifth, w);
+    for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i)
+      printf("window %02X: %04X-%04X\n", w[i].reg, w[i].base, w[i].base + (1u << w[i].size_log2) - 1u);
+    puts("SETUP: PLAN");
+    return 0;
+  }
+  memset(&x, 0, sizeof(x));
+  x.h = h;
+  x.have_safety = drv_safety(h, &s) == 0;
+  if (x.have_safety) {
+    x.slow0 = s.SlowCount;
+    if (s.SlowCount && (s.Reserved[0] & IT8888_CFGLOCK_ASM108X)) {
+      printf("SETUP: REFUSED slow (the driver has seen %u slow card access(es) since it started; behind the ASM1083 the next one can "
+             "freeze the PC). Nothing was sent. Power off at the wall for 30 s\n", (unsigned)s.SlowCount);
+      return 3;
+    }
+    /* the first slow access stops everything after it */
+    if ((s.Reserved[0] & IT8888_CFGLOCK_ASM108X) && s.SlowMode != IT8888_SLOW_LATCH) {
+      DWORD r = 0;
+      memset(&s, 0, sizeof(s));
+      s.Version = IT8888_SAFETY_VERSION; s.Flags = IT8888_SAFETY_SET_SLOW_MODE; s.SlowMode = IT8888_SLOW_LATCH;
+      if (!ioctl(h, IOCTL_IT8888_SET_SAFETY, &s, sizeof(s), &s, sizeof(s), &r)) return 1;
+    }
+  }
+  if ((rc = cmd_alive(h)) != 0) {
+    puts(rc == 5 ? "SETUP: REFUSED locked (the driver's config lock is closed). Nothing was written" :
+         rc == 4 ? "SETUP: REFUSED busy" : "SETUP: REFUSED silent (the IT8888 does not answer). Power off at the wall for 30 s");
+    return rc == 3 ? 3 : 2;
+  }
+  if (alias_auto(h, 1) < 0) { puts("SETUP: REFUSED slot (no free port block here). Nothing was written"); return 2; }
+  (void)alias_get(h, &alias);
+  memset(&o, 0, sizeof(o));
+  o.ctx = &x; o.fifth = fifth; o.cfg_read = su_rd; o.cfg_write = su_wr; o.init = su_init; o.bridges = su_bridges;
+#ifndef IT8888CTL_FAKE
+  if (mo_map(h, 0, 0, &m) == 0) o.memory = su_memory;   /* a driver before 0.5 has none */
+#endif
+  o.aspm = su_aspm; o.dma = su_dma; o.stopped = su_stopped; o.say = su_say;
+  rc = isa8888_setup_run(&o, (uint16_t)alias, &rep);
+  if (rc == ISA8888_SETUP_REFUSED) {
+    if (rep.state == ISA8888_SETUP_READY) {
+      puts("SETUP: REFUSED pgus (this boot's setup has no PicoGUS control port). Nothing was written. "
+           "Power off at the wall for 30 s, then `setup pgus` first");
+      return 2;
+    }
+    if (rep.state == ISA8888_SETUP_PARTIAL) {
+      puts("SETUP: REFUSED partial (this boot's setup was done by an older script or by hand, and some windows are missing). "
+           "Nothing was written. Power off at the wall for 30 s to change it");
+      return 2;
+    }
+    puts("SETUP: REFUSED silent (the IT8888 does not answer). Power off at the wall for 30 s");
+    return 3;
+  }
+  if (rc == ISA8888_SETUP_FAILED) {
+    if (rep.bad_reg)
+      printf("-- window %02X: wrote %08X (slow behind an ASM1083), read back %08X\n", rep.bad_reg, (unsigned)rep.wrote, (unsigned)rep.read);
+    printf("SETUP: FAILED at %s. Nothing more was sent. Power off at the wall for 30 s\n", isa8888_setup_step_name(rep.step));
+    return 3;
+  }
+  memset(&be, 0, sizeof(be));
+  be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us;
+  if (mo_map(h, 0, 0, &m) == 0 && m.HostBase) be.mem_read = su_mem_read;
+  puts("-- cards");
+  if (isa8888_find_cards(&be, (uint16_t)alias, rep.fifth, &f) != 0 || su_stopped(&x)) {
+    puts("SETUP: FAILED at cards (an access was refused or slow). Nothing more was sent. Power off at the wall for 30 s");
+    return 3;
+  }
+  su_print_cards(&f);
+  printf("SETUP: %s memory=%s dma=%s\n", rc == ISA8888_SETUP_ALREADY ? "ALREADY" : "DONE", be.mem_read ? "open" : "no", rep.dma ? "ok" : "no");
+  return 0;
 }
 /* the core on the driver, with memory; 0 = open */
 static int mem_core(isa8888_backend *be) {
@@ -10326,13 +10606,13 @@ static int cmd_fdc_gus_image(HANDLE h, int ac, char **av) {
      an ASM1083 the driver stores fast windows as slow).  Read on the core's
      handle: it owns the driver now, h would be refused. */
   {
-    static const struct { uint16_t reg, port; uint8_t sz; } w[3] = {{0x5C, 0x8340, 3}, {0x60, 0x8240, 4}, {0x64, 0x87F0, 3}};
+    static const struct { uint16_t reg, port, len; } w[3] = {{0x5C, 0x8340, 8}, {0x60, 0x8240, 16}, {0x64, 0x87F0, 8}};
     int miss = 0;
     for (i = 0; i < 3; ++i) {
       uint32_t v = 0;
       if (ctl_core_cfg_read(&r.be, w[i].reg, &v) != 0) { ddst_say("refusing: cannot read cfg%02X", w[i].reg); goto out; }
       ddst_say("preflight: cfg%02X = %08X", w[i].reg, (unsigned)v);
-      if (!isa8888_cfg_pos_matches(v, xl_real(w[i].port), w[i].sz)) { ddst_say("cfg%02X should be a window at %04X, %u bytes", w[i].reg, xl_real(w[i].port), 1u << w[i].sz); miss = 1; }
+      if (!isa8888_cfg_pos_covers(v, xl_real(w[i].port), w[i].len)) { ddst_say("cfg%02X should have the ports %04X-%04X", w[i].reg, xl_real(w[i].port), xl_real(w[i].port) + w[i].len - 1u); miss = 1; }
     }
     if (miss) { ddst_say("refusing: the card setup for both cards was not run in this boot (software\\testbed\\one_card.ps1). Nothing was sent to the cards."); goto out; }
   }
@@ -10562,6 +10842,8 @@ out:
 
 static void usage(void) {
   puts("it8888ctl commands:\n"
+       " setup (the whole card setup of a boot in one go, and which cards are fitted; setup plan prints it)\n"
+       " recover (reset the slot, the IT8888 and the ISA cards without a power-off; recover yes does it)\n"
        " fdc-read (one floppy sector)  fdc-image (a whole floppy into an image file)\n"
        " fdc-gus-image (the same while a PicoGUS on the same ISA8888 is used)\n"
        " fdc-write-test (format + write + read back ONE scratch track)  fdc-write-image (an image file back onto a disk)\n"
@@ -10657,8 +10939,8 @@ static int cmd_channels(HANDLE h, int ac, char **av) {
 }
 /* commands that show the driver's answers as they are; every other one compares with 8xxx values */
 static int is_raw_cmd(const char *c) {
-  static const char *const raw[] = {"info", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
-    "bridge-path", "bridge-open", "bridge-iowin", "bridge-reset", "ddma-precheck", "pci-dumpcfg", "pci-cfgread", "pci-cfgwrite",
+  static const char *const raw[] = {"info", "setup", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
+    "bridge-path", "bridge-open", "bridge-iowin", "bridge-reset", "recover", "ddma-precheck", "pci-dumpcfg", "pci-cfgread", "pci-cfgwrite",
     "ddma-arm", "ddma-start", "ddma-poll", "ddma-status", "ddma-finish", "ddma-r8", "ddma-w8", "ddma-clear", "trace", "trace-clear",
     "channels", "irq-status", "irq-ack", "wait-irq", "panic-reset", "clear-errors", "version", "state", "safety"};
   unsigned i;
@@ -10701,12 +10983,16 @@ int main(int ac, char **av) {
     return cmd_safety(h, ac, av);   /* driver checks only, no bus cycle */
   if (IS("aspm") && ac > 2 && strcmp(av[2], "auto") == 0)
     return cmd_aspm_auto(h, ac, av);   /* show works while another program owns the card */
+  if (IS("recover"))
+    return cmd_recover(h, ac, av);   /* for when drv_busy says stop; another owner gets REFUSED */
   {
     int b = drv_busy(h);
     if (b == 1)
       return 4;   /* nothing sent; the handle closes at exit */
     if (b == 2)
       return 6;   /* Part E: the driver's slow stop is latched */
+    if (b == 3)
+      return 7;   /* the slot lost its power */
   }
   if (IS("info"))
     rc = cmd_info(h);
@@ -10722,6 +11008,8 @@ int main(int ac, char **av) {
     rc = cmd_alias(h, ac, av);
   else if (IS("channels"))
     rc = cmd_channels(h, ac, av);
+  else if (IS("setup"))
+    rc = cmd_setup(h, ac, av);
   else if (IS("mem-open"))
     rc = cmd_mem_open(h, ac, av);
   else if (IS("mem-scan"))

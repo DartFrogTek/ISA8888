@@ -202,13 +202,27 @@ NTSTATUS It8888EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
   It8888Trace(ctx, IT8888_TRACE_INFO, 0x101,
               ((ULONGLONG)ctx->DeviceId << 16) | ctx->VendorId,
               ctx->RevisionId);
+  It8888RecoverPrepare(ctx);  /* reads only: the bridge while it is healthy */
+  ctx->LeftD0 = FALSE;
   return STATUS_SUCCESS;
 }
 
 NTSTATUS It8888EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
-  UNREFERENCED_PARAMETER(PreviousState);
-  It8888AspmPowerUp(DeviceGetContext(Device));
+  PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
+  /* Back from sleep, hibernation or a Fast Startup shutdown: PrepareHardware
+     does not run again, and the slot has been without power.  The IT8888 is at
+     power-on values and the bridges have lost the port and memory windows, but
+     every program and script believes in the setup of this boot.  No bus cycle
+     here: the IOCTLs refuse until a recovery or a real restart. */
+  if (ctx->LeftD0) {
+    ctx->LeftD0 = FALSE;
+    ctx->PowerLost = TRUE;
+    ctx->PowerLostCount++;
+    ctx->Ddma.Armed = 0;      /* a channel that was live went with the power */
+    It8888Trace(ctx, IT8888_TRACE_ERROR, 0x90E10057u, PreviousState, ctx->PowerLostCount);
+  }
+  It8888AspmPowerUp(ctx);
   return STATUS_SUCCESS;
 }
 
@@ -218,6 +232,7 @@ NTSTATUS It8888EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState
 NTSTATUS It8888EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
   UNREFERENCED_PARAMETER(TargetState);
+  DeviceGetContext(Device)->LeftD0 = TRUE;
   It8888AspmPowerDown(DeviceGetContext(Device));
   It8888CfgLockBusReset(DeviceGetContext(Device));
   return STATUS_SUCCESS;
@@ -402,6 +417,11 @@ VOID It8888GetState(PDEVICE_CONTEXT ctx, WDFFILEOBJECT caller, PIT8888_STATE st)
   st->RefusedNotOwner = ctx->RefusedNotOwner;
   st->RefusedChannel = ctx->RefusedChannel;
   st->RefusedFreeArmed = ctx->RefusedFreeArmed;
+  if (ctx->PowerLost)
+    st->Flags |= IT8888_STATE_POWER_LOST;
+  st->PowerLostCount = ctx->PowerLostCount;
+  st->RefusedPowerLost = ctx->PowerRefused;
+  st->RecoverCount = ctx->RecoverCount;
   WdfSpinLockRelease(ctx->OwnerLock);
 }
 

@@ -254,6 +254,10 @@ typedef struct IT8888_INFO
    config access, because the first config cycle after I/O is lost; older
    drivers ignore this byte).  For diagnostics only. */
 #define IT8888_CFG_FLAG_RAW 0x01u
+/* CFG_WRITE only, contract 5: behind an ASM1083 write a fast window as it is,
+   not as slow.  For the recovery test (testbed/recover.ps1 -Test): the next
+   card access through it makes the config read after that time out. */
+#define IT8888_CFG_FLAG_KEEP_SPEED 0x02u
 
 /* IOCTL_IT8888_GET_FEATURES (added 2026-12-12): out = one uint32_t of
    IT8888_FEATURE_* bits, so a tool can tell which driver build is loaded.
@@ -282,6 +286,42 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_SET_CHANNELS    0x00010000u /* IOCTL_IT8888_SET_CHANNELS: the DMA channel allow mask is settable without a driver restart */
 
 #define IT8888_FEATURE_ISA_MEMORY      0x00020000u /* IOCTL_IT8888_MEM_MAP / MEM_READ / MEM_WRITE: memory on the ISA bus */
+
+#define IT8888_FEATURE_POWER_WATCH     0x00040000u /* after sleep or a Fast Startup the hardware IOCTLs fail (ERROR_DEVICE_NOT_CONNECTED, 1167): IT8888_STATE_POWER_LOST */
+#define IT8888_FEATURE_RECOVER         0x00080000u /* IOCTL_IT8888_RECOVER, and IT8888_CFG_FLAG_KEEP_SPEED */
+
+/* IOCTL_IT8888_RECOVER (contract 5, 2026-12-24): back to a clean card without
+   switching the PC off.  Resets the PCIe link of the slot from its root port,
+   gives the bridge its registers back, resets the PCI and ISA bus behind it and
+   reads the IT8888 once; no answer: twice more with longer resets.  3 to 20
+   seconds.  Works while the slow stop, POWER_LOST or an abandoned DMA arm is
+   recorded, and clears them when the IT8888 answers.  It is then at power-on
+   values and every ISA card has been reset: run the card setup again.
+   The owner only.  Without GO: only says whether it is possible (no bus cycle).
+   After a failure the slow stop stays latched: power off.
+   Proven only as far as docs/isa8888/asm1083.md says. */
+#define IOCTL_IT8888_RECOVER \
+  IT8888_IOCTL(0x89D, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_RECOVER_VERSION 1u
+#define IT8888_RECOVER_GO          0x00000001u
+#define IT8888_RECOVER_OK          0u /* with GO: the IT8888 answers again; without: possible */
+#define IT8888_RECOVER_UNSUPPORTED 1u /* no PCIe root port right above the bridge, or the bridge was not healthy when the driver started; nothing was sent */
+#define IT8888_RECOVER_NO_BRIDGE   2u /* the bridge did not come back */
+#define IT8888_RECOVER_NO_CARD     3u /* the IT8888 did not come back */
+#define IT8888_RECOVER_NOT_RESET   4u /* a reset had no effect; Step 1: nothing has changed */
+typedef struct IT8888_RECOVER
+{
+  uint32_t Version;       /* IT8888_RECOVER_VERSION */
+  uint32_t Flags;         /* in: IT8888_RECOVER_GO */
+  uint32_t Result;        /* IT8888_RECOVER_OK ... */
+  uint32_t Step;          /* the last step (core recover.h, ISA8888_REC_*) */
+  uint32_t Rounds;        /* tries used, up to 3 */
+  uint32_t BridgeId;      /* config 00h as last read */
+  uint32_t CardId;
+  uint32_t TimeMs;
+  uint32_t Count;         /* recoveries that worked since the driver started */
+  uint32_t Reserved[3];
+} IT8888_RECOVER, *PIT8888_RECOVER;
 
 /* IOCTL_IT8888_ALIAS (added 2026-12-18): the 4 KB block of host I/O the
    bridges forward to the IT8888 (the "high alias": card port + alias, and the
@@ -407,6 +447,7 @@ typedef struct IT8888_MEM_ACCESS
 #define IT8888_STATE_ABANDONED         0x00000008u /* an owner closed (exit, kill or crash) with a channel armed; cleared by DDMA_FINISH, DDMA_CLEAR or PANIC_RESET */
 #define IT8888_STATE_SLOW_LATCHED      0x00000010u /* IT8888_FEATURE_SLOW_LATCH: a slow access latched the stop: every hardware IOCTL fails (ERROR_SEM_TIMEOUT, 121) until SET_SAFETY clears it or the driver restarts */
 #define IT8888_STATE_RULE6_PENDING     0x00000020u /* IT8888_FEATURE_RULE6_WATCH: a card write not yet followed by a card read */
+#define IT8888_STATE_POWER_LOST        0x00000040u /* IT8888_FEATURE_POWER_WATCH: the PC slept or started with Fast Startup; the card setup is gone */
 typedef struct IT8888_STATE
 {
   uint32_t Version;            /* IT8888_STATE_VERSION */
@@ -424,7 +465,10 @@ typedef struct IT8888_STATE
   uint32_t RefusedNotOwner;    /* hardware IOCTLs refused because another handle owns them */
   uint32_t RefusedChannel;     /* unmask/START refused by the channel allow mask */
   uint32_t RefusedFreeArmed;   /* DMA_FREE/ALLOC refused while armed */
-  uint32_t Reserved[4];
+  uint32_t PowerLostCount;     /* contract 5: times the slot lost power since the driver started */
+  uint32_t RefusedPowerLost;   /* contract 5: hardware IOCTLs refused with POWER_LOST */
+  uint32_t RecoverCount;       /* contract 5: recoveries that worked */
+  uint32_t Reserved[1];
 } IT8888_STATE, *PIT8888_STATE;
 
 /* IOCTL_IT8888_GET_SAFETY / IOCTL_IT8888_SET_SAFETY (added 2026-12-14,
@@ -608,7 +652,7 @@ typedef struct IT8888_ASPM
 
    IT8888_VERSION never grows (callers pass exactly its size); new fields
    take the Reserved words. */
-#define IT8888_CONTRACT_VERSION 4u
+#define IT8888_CONTRACT_VERSION 5u
 #define IT8888_CONTRACT_OLDEST  1u
 #define IOCTL_IT8888_GET_VERSION \
   IT8888_IOCTL(0x894, METHOD_BUFFERED, FILE_ANY_ACCESS)

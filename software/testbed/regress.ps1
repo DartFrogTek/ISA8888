@@ -1,56 +1,56 @@
-# regress.ps1: one regression run on the real card (2026-12-22).
+# regress.ps1: one regression run on the real cards (2026-12-22).
 #
-# Runs a fixed set of tests for the fitted card, compares the results with
+# Runs a fixed set of tests for every fitted card, compares the results with
 # this PC's known-good ones and says PASS or FAIL.  Run it after every change
 # to the driver, it8888ctl or software\core.
 #
-#   .\regress.ps1 -Card fdc -DryRun            # print the steps, touch nothing
-#   .\regress.ps1 -Card fdc -Disk dos33        # floppy: READ ID, whole-disk image
-#   .\regress.ps1 -Card fdc -Disk scratch1 -WriteTest   # DESTROYS one track of the disk first
-#   .\regress.ps1 -Card gus                    # PicoGUS in GUS mode: DDMA uploads, verified
-#   .\regress.ps1 -Card ne2k                   # NE2000: PROM (MAC) and buffer RAM
+#   .\regress.ps1 -Disk dos33                  # every fitted card, in one boot (about 3 minutes)
+#   .\regress.ps1 -Disk scratch1 -WriteTest    # the same, and DESTROYS one track of the floppy first
+#   .\regress.ps1 -DryRun                      # print the steps, touch nothing
+#   .\regress.ps1 -Card fdc -Disk dos33        # floppy only: READ ID, whole-disk image
+#   .\regress.ps1 -Card gus                    # PicoGUS in GUS mode only: DDMA uploads, verified
+#   .\regress.ps1 -Card ne2k                   # NE2000 only: PROM (MAC) and buffer RAM
 #   ... -Slot it8893                           # which ISA8888, when there are several
 #   ... -Accept                                # save this run's values as known-good
 #
-# The script can't tell which card is fitted without writing to unknown ports,
-# so -Card is required.  Cards that aren't fitted are simply not run.
+# Without -Card it tests the cards that answer.  A card that answered at the last
+# -Accept and does not now is a failure.  -Card fdc,ne2k: these, and each has to answer.
 #
-# Several ISA8888 cards in the PC (2026-12-23): -Slot says which one this run
-# is for (number, root port or adapter, see `it8888ctl cards`); each has its own
-# card setup and its own known-good values.  two_cards.ps1 runs two at once.
+# Several ISA8888 in the PC (2026-12-23): -Slot says which one this run is for
+# (number, root port or adapter, see `it8888ctl cards`); each has its own card
+# setup and its own known-good values.  two_cards.ps1 runs two at once.
 #
-# Run it elevated, with DOSBox-X closed, on a boot after a full power-off (one
-# card setup per boot).  A second run in the same boot, same card, repeats the
-# card tests and skips the bridge-path check.
+# Run it elevated, with DOSBox-X closed, on a boot after a full power-off.  Other
+# card scripts may run before or after it in the same boot.
 #
 # What it runs, in this order:
 #   1. it8888ctl version and state: contract, driver free, no slow stop, no
-#      abandoned DMA, the channel this card needs is allowed.  No bus cycle.
-#   2. First run of a boot only: it8888ctl alive, then bridge-path (read-only),
-#      compared with the known-good path.  Before the card setup, because the
-#      windows look different after it.
-#   3. The card's own setup script and tests (below).
-#   4. it8888ctl state again: slow accesses, refusals, abandoned DMA since 1.
+#      abandoned DMA, the channels the cards need are allowed.  No bus cycle.
+#   2. First card script of a boot only: it8888ctl alive, then bridge-path
+#      (read-only), compared with the known-good path.  Before the card setup,
+#      because the windows look different after it.
+#   3. The card setup if this boot had none (it8888ctl setup: every card).
+#   4. Floppy, then PicoGUS, then both at once (one_card.ps1, needs a known-good
+#      image of the disk), then the network card.
+#   5. it8888ctl state again: slow accesses, refusals, abandoned DMA since 1.
 #
-# It never does card setup itself: dev_fdc_readid.ps1, dev_ne2k_prom.ps1 and
-# dev_gus_doom.ps1 -SetupOnly do, with their own once-per-boot checks.  After a
-# step that failed on the hardware, no later card step runs.
+# After a step that failed on the hardware, no later card step runs.
 #
 # Known-good values: regress\known-good\<computer>.json, and floppy images next
-# to it.  Logs: regress\runs\<time>-<card>\.  Neither is in git.
+# to it.  Logs: regress\runs\<time>-<cards>\.  Neither is in git.
 #
 # Exit code: 0 pass, 1 a test failed, 2 not run (wrong boot, busy, bad options).
 
 param(
-    [ValidateSet('fdc', 'gus', 'ne2k')][string]$Card,
+    [string[]]$Card = @(),            # fdc, gus, ne2k; none = every card that answers
     [string]$Slot = '',               # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
-    [string]$Disk = 'default',        # -Card fdc: a name for the disk in the drive; its image is compared under this name
+    [string]$Disk = 'default',        # floppy: a name for the disk in the drive; its image is compared under this name
     [ValidateSet('360k', '360k-250', '320k', '320k-250', '1200k')][string]$Geometry = '360k',
-    [switch]$NoImage,                 # -Card fdc: skip the whole-disk image (about 45 s for 360K)
-    [switch]$WriteTest,               # -Card fdc: format, write and read back one track.  DESTROYS that track
+    [switch]$NoImage,                 # floppy: skip the whole-disk image (about 45 s for 360K)
+    [switch]$WriteTest,               # floppy: format, write and read back one track.  DESTROYS that track
     [int]$Cylinder = 39,              # -WriteTest: which track
     [int]$Head = 1,
-    [int]$Base = 0x300,               # -Card ne2k: the card's I/O base
+    [int]$Base = 0x300,               # NE2000: the card's I/O base
     [switch]$Accept,                  # save this run's values as known-good (only if nothing failed)
     [switch]$DryRun
 )
@@ -59,18 +59,22 @@ $here  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $vdma  = Join-Path $here '..\drivers\windows\win10-kmdf\it8888vdma'
 $ctl   = Join-Path $vdma 'dist\Debug_x64\it8888ctl.exe'
 $tests = Join-Path $vdma 'tests'
-$gus   = Join-Path $here '..\emulators\dosbox-x\run\dev_gus_doom.ps1'
 $psExe = (Get-Process -Id $PID).Path
 $goodDir  = Join-Path $here 'regress\known-good'
 $goodFile = Join-Path $goodDir "$([Environment]::MachineName).json"
 
 function Quit([string]$why) { Write-Host $why; Write-Host 'NOT RUN'; exit 2 }
 
-if (-not $Card) { Quit 'Give -Card fdc, gus or ne2k: the card that is in the ISA8888 now.' }
+# "-Card fdc,gus" from powershell -File comes as one string
+$Card = @($Card | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ -and $_ -ne 'all' })
+$odd = @($Card | Where-Object { $_ -notin 'fdc', 'gus', 'ne2k' })
+if ($odd.Count) { Quit "-Card $($odd -join ','): fdc, gus and ne2k have tests here. Leave -Card out for every card that answers." }
+$all = -not $Card.Count
+$cardText = $(if ($all) { 'all' } else { $Card -join '+' })
 if ($Disk -notmatch '^[A-Za-z0-9_-]+$') { Quit '-Disk: letters, digits, - and _ only.' }
-if ($WriteTest -and $Card -ne 'fdc') { Quit '-WriteTest is for -Card fdc.' }
+if ($WriteTest -and -not $all -and $Card -notcontains 'fdc') { Quit '-WriteTest is for the floppy.' }
 if ($WriteTest -and -not $PSBoundParameters.ContainsKey('Disk')) { Quit '-WriteTest destroys a track: name the scratch disk with -Disk, so it is not mixed up with another disk''s image.' }
-foreach ($p in @($ctl, $tests, $gus)) { if (-not (Test-Path $p)) { Quit "MISSING: $p" } }
+foreach ($p in @($ctl, $tests)) { if (-not (Test-Path $p)) { Quit "MISSING: $p" } }
 . (Join-Path $tests 'card_pick.ps1')
 $isa = New-IsaCard
 
@@ -83,7 +87,7 @@ if (Test-Path $goodFile) {
     (Get-Content $goodFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $known[$_.Name] = $_.Value }
 }
 if (-not $DryRun) {
-    $runDir = Join-Path $here ("regress\runs\{0}-{1}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $Card)
+    $runDir = Join-Path $here ("regress\runs\{0}-{1}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $cardText)
     $null = New-Item -ItemType Directory -Force $runDir
     $runDir = (Resolve-Path $runDir).Path
 }
@@ -181,8 +185,9 @@ if ($known.ContainsKey('bridge-path')) {
 }
 
 # ---- before anything runs ----
-$need = @{ fdc = 2; gus = 1; ne2k = -1 }[$Card]
+$need = @{ fdc = 2; gus = 1 }
 $fresh = $true
+$boot = ''
 if (-not $DryRun) {
     $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Quit 'Run this in an elevated PowerShell (Run as administrator).' }
@@ -195,19 +200,15 @@ if (-not $DryRun) {
     $ev = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
     if ($ev) { $boot = $ev.TimeCreated.ToString('o'); $bootType = [int]$ev.Properties[0].Value }
     else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o'); $bootType = -1 }
-    if ($bootType -gt 0) { Quit "This power-on was a Windows Fast Startup resume. Run  shutdown /s /t 0 , switch off at the wall for 30 s, and boot." }
-    $what = (Get-IsaMark $isa $boot) -replace '^ne2k-.*', 'ne2k'     # dev_ne2k_prom.ps1 adds the card's base
-    if ($what) {
-        if ($what -ne $Card) { Quit "This boot was already set up for '$what'. One card setup per boot: shut down, power off fully, boot, then run this." }
-        $fresh = $false
-    }
+    $no = Test-IsaResume $ctl $isa $bootType; if ($no) { Quit $no }
+    $fresh = -not (Get-IsaMark $isa $boot)
 }
 
 # Bus numbers and channel masks differ once there is a second card, so those
 # values are kept apart from the one-card ones.
 $many = $(if ($isa.Count -gt 1) { ".$($isa.Count)cards" } else { '' })
 
-Log "=== ISA8888 regression run: card $Card$(if ($DryRun) { ' (DRY RUN)' }) $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
+Log "=== ISA8888 regression run: $(if ($all) { 'every fitted card' } else { "card $cardText" })$(if ($DryRun) { ' (DRY RUN)' }) $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
 if ($isa.Text) { Log $isa.Text }
 
 # ---- 1. driver ----
@@ -220,11 +221,8 @@ $s0 = Get-State 'before'
 if (-not $DryRun -and -not $script:stopped) {
     if ($s0.Exit -ne 0) { Fail-Card 'driver state' $s0 'the driver is not free or not clean' }
     elseif (-not $s0.Parsed) { $script:stopped = $true; Result 'driver state' 'FAIL' 'cannot read the counters from it8888ctl state' }
-    elseif ($need -ge 0 -and -not ($s0.Mask -band (1 -shl $need))) {
-        $script:stopped = $true
-        Result 'driver state' 'FAIL' ("DMA channel {0} is not allowed (mask {1:X2}). If the fitted card drives it: it8888ctl channels {0} save, or a list such as 1,2,3" -f $need, $s0.Mask)
-    }
-    else { Compare-Known 'channel mask' "mask.$Card$many" ('{0:X2}' -f $s0.Mask) ('mask {0:X2}' -f $s0.Mask) }
+    elseif ($all) { Compare-Known 'channel mask' "mask.all$many" ('{0:X2}' -f $s0.Mask) ('mask {0:X2}' -f $s0.Mask) }
+    else { Compare-Known 'channel mask' "mask.$cardText$many" ('{0:X2}' -f $s0.Mask) ('mask {0:X2}' -f $s0.Mask) }
 }
 
 # ---- 2. the path to the IT8888, before the card setup ----
@@ -244,7 +242,36 @@ if (-not $script:stopped) {
     }
 }
 
-# ---- 3. the card ----
+# ---- 3. the card setup, and which cards answer ----
+$run = $(if ($all) { @('fdc', 'gus', 'ne2k') } else { $Card })
+if (-not $script:stopped) {
+    $u = Use-IsaSetup $ctl $isa $boot $(if ($all) { @() } else { @($Card | ForEach-Object { $_ -replace '^ne2k$', ('ne2k-{0:x}' -f $Base) }) }) { param($x) Log $x } $runDir -DryRun:$DryRun
+    if (-not $u.Ok) { $script:stopped = $true; Result 'card setup' 'FAIL' $u.Why }
+    elseif (-not $DryRun -and $null -eq $u.Fitted) { $script:stopped = $true; Result 'card setup' 'FAIL' 'this boot was set up by an older script: shut down, power off at the wall for 30 s, boot, then run this first' }
+    elseif (-not $DryRun) {
+        $fit = @($u.Fitted)
+        $key = "fitted.$(if ($isa.Slot) { $isa.Slot } else { $isa.Number })"
+        $t = $(if ($fit.Count) { "$($fit -join ', ')" } else { 'none' })
+        if ($all) {
+            $gone = @(@($known[$key]) | Where-Object { $_ -and $fit -notcontains $_ })
+            if ($Accept) { $script:pending[$key] = $fit; Result 'cards that answer' 'NEW' "$t (to be saved as known-good)" }
+            elseif ($gone.Count) { Result 'cards that answer' 'FAIL' "$t. Missing: $($gone -join ', '). If you took it out, run with -Accept" }
+            elseif (@($known[$key]).Count -eq $fit.Count) { Result 'cards that answer' 'PASS' "$t, same as known-good" }
+            else { Result 'cards that answer' 'NEW' "$t. -Accept saves this" }
+            $run = @($run | Where-Object { $fit -contains $_ })
+            foreach ($x in $fit) { if ($x -notin 'fdc', 'gus', 'ne2k') { Result $x 'SKIP' 'answers; this run has no test for it' } }
+            if (-not $run.Count) { Result 'cards' 'FAIL' 'no card with a test answers' }
+        } else { Result 'cards that answer' 'PASS' $t }
+        foreach ($x in $run) {
+            if ($need.ContainsKey($x) -and -not ($s0.Mask -band (1 -shl $need[$x]))) {
+                $script:stopped = $true
+                Result 'DMA channels' 'FAIL' ("{0} needs channel {1}, which is not allowed (mask {2:X2}): it8888ctl channels 1,2 save" -f $x, $need[$x], $s0.Mask)
+            }
+        }
+    }
+}
+
+# ---- 4. the cards ----
 function Test-Fdc {
     $rate = @{ '360k' = 300; '320k' = 300; '360k-250' = 250; '320k-250' = 250; '1200k' = 500 }[$Geometry]
     $r = Script-Run (Join-Path $tests 'dev_fdc_readid.ps1') @()
@@ -282,10 +309,6 @@ function Test-Fdc {
     elseif ($known[$key] -eq $sha) { Remove-Item $img }      # identical to the known-good one
 }
 function Test-Gus {
-    $r = Script-Run $gus @('-SetupOnly')
-    if (-not $DryRun -and $r.Text -notmatch 'Card setup done \(-SetupOnly\)') { Fail-Card 'GUS setup' $r 'dev_gus_doom.ps1 -SetupOnly did not finish'; return }
-    $r = Ctl @('dma-alloc-low', '65536')
-    if (-not $DryRun -and $r.Exit -ne 0) { Fail-Card 'GUS DMA buffer' $r 'no DMA buffer below 16 MB'; return }
     foreach ($st in @(@{ N = '1'; What = 'one 8 KB upload' }, @{ N = '3'; What = '10 uploads of 512 bytes' })) {
         $r = Ctl @('ddma-step-test', $st.N)
         if ($DryRun) { continue }
@@ -304,11 +327,26 @@ function Test-Ne2k {
     if ($r.Exit -eq 0 -and $r.Text -match 'buffer RAM OK \((\d+) words') { Result 'NE2000 buffer RAM' 'PASS' "$($Matches[1]) words written and read back" }
     else { Fail-Card 'NE2000 buffer RAM' $r 'the buffer RAM test did not pass' }
 }
-if (-not $script:stopped) {
-    switch ($Card) { 'fdc' { Test-Fdc } 'gus' { Test-Gus } 'ne2k' { Test-Ne2k } }
+# Both at once: sound uploads and port accesses while the floppy reads.
+function Test-Both {
+    if ($NoImage) { Result 'floppy and GUS at once' 'SKIP' '-NoImage'; return }
+    if (-not $DryRun -and ($Accept -or $WriteTest -or -not $known.ContainsKey("image.$Disk.$Geometry"))) {
+        Result 'floppy and GUS at once' 'SKIP' "needs a known-good image of disk '$Disk', saved by an earlier run with -Accept, and no -WriteTest"; return
+    }
+    $a = @('-Disk', $Disk, '-Geometry', $Geometry)
+    if ($Slot) { $a += @('-Slot', $Slot) }
+    $r = Script-Run (Join-Path $here 'one_card.ps1') $a
+    if ($DryRun) { return }
+    if ($r.Exit -eq 0 -and $r.Text -match '(?m)^PASS\s+PicoGUS DMA uploads\s+(\d+)') { Result 'floppy and GUS at once' 'PASS' "$($Matches[1]) uploads during a whole disk, image same as known-good" }
+    else { Fail-Card 'floppy and GUS at once' $r 'one_card.ps1 did not pass' }
+}
+foreach ($t in @(@{ Cards = @('fdc'); Do = { Test-Fdc } }, @{ Cards = @('gus'); Do = { Test-Gus } },
+                 @{ Cards = @('fdc', 'gus'); Do = { Test-Both } }, @{ Cards = @('ne2k'); Do = { Test-Ne2k } })) {
+    if ($script:stopped -or @($t.Cards | Where-Object { $run -notcontains $_ }).Count) { continue }
+    & $t.Do
 }
 
-# ---- 4. driver counters since the start ----
+# ---- 5. driver counters since the start ----
 $s1 = Get-State 'after'
 if ($DryRun) { Write-Host '(dry run: nothing was run)'; exit 0 }
 if ($s0.Parsed -and $s1.Parsed) {

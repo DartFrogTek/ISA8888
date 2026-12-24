@@ -1,6 +1,5 @@
 # One-click SB Doom test: PicoGUS in Sound Blaster mode behind the IT8888 ->
-# DOSBox-X -> report.  The card setup is NOT done here: run dev_sb_setup.ps1
-# once after a full power-on first (it writes the boot marker "<boot> sb").
+# DOSBox-X -> report.  The card setup runs first if this boot had none
 #
 #   .\dev_sb.ps1                 # Doom, SB sound effects (220h, IRQ 5, DMA 1), no music
 #   .\dev_sb.ps1 -Music          # + music on DOSBox-X's emulated OPL at 388h (AdLib; muted on card runs)
@@ -211,13 +210,10 @@ Say ""
 if ($Emulated) {
     Say "EMULATED SB 2.0 (A/B reference): the bridge is off, the card is not touched."
 } else {
-    if ($bootType -gt 0) { Say "This power-on was a Windows Fast Startup resume (boot type $bootType): do a full shutdown and boot. (-Emulated still works.)"; Finish }
-    if ($markWhat -ne $cardP.SetupMarker) {
-        Say "This boot is not set up for SB (this boot: $boot, set up for: $(if ($markWhat) { $markWhat } else { 'nothing yet' }))."
-        Say "Run .\dev_sb_setup.ps1 once after a full power-on (card already in SB mode), then this. (-Emulated still works.)"
-        Finish
-    }
-    Say "Boot set up for SB by dev_sb_setup.ps1 ($boot)."
+    $no = Test-IsaResume $ctl $isa $bootType; if ($no) { Say "$no (-Emulated still works.)"; Finish }
+    $u = Use-IsaSetup $ctl $isa $boot @("sb") { param($x) Say $x } -DryRun:$DryRun
+    if (-not $u.Ok) { Say $u.Why; Say "(-Emulated still works.)"; Finish }
+    if (-not $u.Fresh) { Say "Card setup already ran this boot ($boot)." }
     # The card-state marker it8888ctl writes, also written by this script after a
     # card run whose bridge did not reach its ring exit (E_Exit, crash, kill).
     if (Test-Path $cardMark) {
@@ -306,7 +302,7 @@ foreach ($f in @($trace, $log)) {
     }
 }
 
-# The floppy on the other ISA8888 (its own once-per-boot setup: dev_fdc_readid.ps1).
+# The floppy on the other ISA8888 (its own once-per-boot setup).
 $floppyArgs = @()
 if ($FloppySlot) {
     if ($Emulated) { Say "-FloppySlot needs the bridge: leave out -Emulated (dev_floppy.ps1 runs the floppy alone)."; Finish }

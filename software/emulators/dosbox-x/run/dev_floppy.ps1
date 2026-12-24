@@ -12,12 +12,9 @@
 # image first, and plain DOSBox-X mounts that image (no card access in
 # DOSBox-X).  Sectors that stay bad are listed before DOSBox-X starts.
 #
-# Before the first run in a boot (DTK PII-101 fitted, channel 2 allowed with
-# it8888vdma\tests\set_channel_mask.ps1 -Mask 0x0E, then a full power-off):
-#   cd <repo>\software\drivers\windows\win10-kmdf\it8888vdma\tests
-#   .\dev_fdc_readid.ps1
-#
-# Then, elevated, from this folder:
+# On a boot after a full power-off, with channel 2 allowed (it8888ctl channels 1,2
+# save), elevated, from this folder (the card setup runs first if no other card
+# script did it in this boot):
 #   .\dev_floppy.ps1                    # live A: (geometry found by itself: 360K or 1.2 MB, 320K from the boot sector)
 #   .\dev_floppy.ps1 -Geom 360k-250     # live, a 360 KB drive (also 360k, 320k, 320k-250, 1200k)
 #   .\dev_floppy.ps1 -Snapshot          # read the whole disk to run\floppy\*.img first, then open the image
@@ -55,16 +52,12 @@ function Assert-Elevated($why) {
     }
 }
 
-# The floppy decode window must be set this boot (dev_fdc_readid.ps1 does it once).
+# The card setup, if no other card script did it in this boot.
 function Assert-FdcBoot {
     $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
     $boot = if ($bootEv) { $bootEv.TimeCreated.ToString("o") } else { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o") }
-    if ((Get-IsaMark $script:isa $boot) -ne "fdc") {
-        Write-Host "This boot is not set up for the floppy yet. Run this first (once per boot):"
-        Write-Host "  cd $repo\software\drivers\windows\win10-kmdf\it8888vdma\tests"
-        Write-Host "  .\dev_fdc_readid.ps1$(if ($Slot) { " -Slot $Slot" })"
-        exit 1
-    }
+    $u = Use-IsaSetup $ctl $script:isa $boot @("fdc")
+    if (-not $u.Ok) { Write-Host $u.Why; exit 1 }
 }
 
 # The card, before anything opens the driver.
@@ -118,7 +111,7 @@ if (-not $Snapshot -and -not $Image -and -not $Last) {
             if ($src -eq 5 -or $src -eq 6) {
                 # 5: a program exited with a channel armed; 6: the driver latched a slow access
                 Write-Host $st
-                Write-Host "The driver refuses card access until a power-off. Shut down from Start, switch off at the wall for 30 s, then run dev_fdc_readid.ps1 again."
+                Write-Host "The driver refuses card access until a power-off. Shut down from Start, switch off at the wall for 30 s, then run this again."
                 exit 1
             }
             if ($src -eq 4) { Write-Host $st; throw "the driver is in use by another program: close it first" }

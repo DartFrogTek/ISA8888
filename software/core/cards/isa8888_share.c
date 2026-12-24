@@ -11,6 +11,7 @@
 #define SH_GIVEUP_US 30000000u  /* a turn that never ends */
 #define SH_KEEP_US   50000u     /* the turn after a track is kept this long for an upload that waits */
 #define SH_MSR       4u
+#define SH_MEM_PIECE 16u        /* bytes; a multiple of every access width */
 
 enum { TURN_NONE, TURN_CARD, TURN_FDC };
 enum { LAST_NONE, LAST_CARD_RD, LAST_CARD_WR, LAST_FDC_RD, LAST_FDC_WR };
@@ -365,15 +366,36 @@ static int n_wr16(void *c, uint16_t p, uint16_t v)
   isa8888_share *s = (isa8888_share *)c;
   return net_enter(s) ? -1 : card_leave(s, s->raw.port_write16(s->raw.ctx, p, v), LAST_CARD_WR);
 }
+/* A video card's writes come up to 1 KB per call.  While a track comes in they
+   go out in pieces, so the bus is not taken for long. */
+static int n_mem(isa8888_share *s, uint32_t a, unsigned w, const uint8_t *in, uint8_t *out, uint32_t n)
+{
+  while (n) {
+    uint32_t k = n;
+    int rc;
+    if (net_enter(s))
+      return -1;
+    if (s->turn == TURN_FDC && k > SH_MEM_PIECE)
+      k = SH_MEM_PIECE;
+    rc = in ? s->raw.mem_write(s->raw.ctx, a, w, in, k) : s->raw.mem_read(s->raw.ctx, a, w, out, k);
+    card_leave(s, rc, in ? LAST_CARD_WR : LAST_CARD_RD);
+    if (rc != 0)
+      return rc;
+    a += k;
+    n -= k;
+    if (in) in += k; else out += k;
+  }
+  return 0;
+}
 static int n_mrd(void *c, uint32_t a, unsigned w, uint8_t *d, uint32_t n)
 {
   isa8888_share *s = (isa8888_share *)c;
-  return net_enter(s) ? -1 : card_leave(s, s->raw.mem_read(s->raw.ctx, a, w, d, n), LAST_CARD_RD);
+  return n_mem(s, a, w, NULL, d, n);
 }
 static int n_mwr(void *c, uint32_t a, unsigned w, const uint8_t *d, uint32_t n)
 {
   isa8888_share *s = (isa8888_share *)c;
-  return net_enter(s) ? -1 : card_leave(s, s->raw.mem_write(s->raw.ctx, a, w, d, n), LAST_CARD_WR);
+  return n_mem(s, a, w, d, NULL, n);
 }
 static int n_busy(void *c)
 {

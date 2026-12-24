@@ -40,6 +40,15 @@ static void test_decode(void)
   CHECK(isa8888_cfg_pos_matches(0xE3008340ul, 0x8340, 3) && isa8888_cfg_pos_matches(0xA3008340ul, 0x8340, 3));
   CHECK(isa8888_cfg_pos_matches(0xC4008220ul, 0x8220, 4) && !isa8888_cfg_pos_matches(0x84008220ul, 0x8220, 4));
   CHECK(!isa8888_cfg_pos_matches(0x63008340ul, 0x8340, 3) && !isa8888_cfg_pos_matches(0xE4008340ul, 0x8340, 3));
+  /* one window for several cards: 300h-37Fh, and 380h-3FFh at 8780h */
+  CHECK(isa8888_cfg_pos_decode(0x8200, 8, ISA8888_POS_IO_SPEED_FAST, 0) == 0);   /* 128 ports at most */
+  CHECK(isa8888_cfg_pos_decode(0x8300, 7, ISA8888_POS_IO_SPEED_FAST, 0) == 0xE7008300ul);
+  CHECK(isa8888_cfg_pos_covers(0xE7008300ul, 0x8300, 32) && isa8888_cfg_pos_covers(0xA7008300ul, 0x8340, 8));
+  CHECK(!isa8888_cfg_pos_covers(0xE7008300ul, 0x8380, 1) && !isa8888_cfg_pos_covers(0xE7008300ul, 0x8378, 16));
+  CHECK(isa8888_cfg_pos_covers(0xA7008780ul, 0x87F0, 8) && isa8888_cfg_pos_covers(0xA7008780ul, 0x87B0, 0x30));
+  CHECK(isa8888_cfg_pos_covers(0xE30087F0ul, 0x87F0, 8) && !isa8888_cfg_pos_covers(0xE30087F0ul, 0x87F0, 9));
+  CHECK(!isa8888_cfg_pos_covers(0x670087F0ul, 0x87F0, 8) && !isa8888_cfg_pos_covers(0x87008780ul, 0x87F0, 8) &&
+        !isa8888_cfg_pos_covers(0xF7008780ul, 0x87F0, 8) && !isa8888_cfg_pos_covers(0xFFFFFFFFul, 0xFFF0, 8));
   CHECK(!isa8888_cfg_pos_matches(0xF3008340ul, 0x8340, 3) && !isa8888_cfg_pos_matches(0xE3008348ul, 0x8340, 3));
 }
 

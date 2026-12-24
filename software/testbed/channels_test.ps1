@@ -9,8 +9,8 @@
 #   .\channels_test.ps1                # a few seconds
 #   .\channels_test.ps1 -DryRun        # print the steps, touch nothing
 #
-# Needs a boot already set up for the floppy controller: by one_card.ps1,
-# dev_gus_doom.ps1 with -FloppySlot, or dev_fdc_readid.ps1.  Any readable disk
+# Needs a floppy controller and a boot after a full power-off; it does the card
+# setup if no other script did in this boot.  Any readable disk
 # in the drive; nothing is written to it.  Elevated, DOSBox-X closed.
 # The channels are put back as they were at the end, also after a failure, and
 # the saved setting (channels ... save) is never changed.
@@ -42,10 +42,7 @@ if (-not $DryRun) {
     $ev = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
     if ($ev) { $boot = $ev.TimeCreated.ToString('o'); $bootType = [int]$ev.Properties[0].Value }
     else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o'); $bootType = -1 }
-    if ($bootType -gt 0) { Quit 'This power-on was a Windows Fast Startup resume. Run  shutdown /s /t 0 , switch off at the wall for 30 s, and boot.' }
-    $what = Get-IsaMark $isa $boot
-    if (-not $what) { Quit 'The card is not set up in this boot. Run one_card.ps1 first (after a full power-off), then this.' }
-    if ($what -ne 'fdc' -and $what -notlike 'fdc+gus*') { Quit "This boot was set up for '$what', without the floppy controller. One card setup per boot: shut down, power off at the wall for 30 s, boot, run one_card.ps1, then this." }
+    $no = Test-IsaResume $ctl $isa $bootType; if ($no) { Quit $no }
     $runDir = Join-Path $here ("regress\runs\{0}-channels" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $null = New-Item -ItemType Directory -Force $runDir
     $runDir = (Resolve-Path $runDir).Path
@@ -103,6 +100,8 @@ if ($DryRun) {
     Write-Host '(dry run: nothing was run; the last "channels" puts back what was allowed before)'; exit 0
 }
 if ($isa.Text) { Log $isa.Text }
+$u = Use-IsaSetup $ctl $isa $boot @('fdc') { param($s) Log $s } $runDir
+if (-not $u.Ok) { Log $u.Why; Log "logs: $runDir"; Log 'NOT RUN'; exit 2 }
 $s0 = Get-Counters
 if ($s0.Exit -ne 0 -or $s0.Mask -lt 0) { Log "The driver is not free or not clean (state exit $($s0.Exit)). Nothing was run."; Log 'NOT RUN'; exit 2 }
 if (-not ($s0.Mask -band 4)) { Log ("DMA channel 2 is not allowed (mask {0:X2}). With a floppy controller fitted, run  it8888ctl channels 1,2  and then this again." -f $s0.Mask); Log 'NOT RUN'; exit 2 }

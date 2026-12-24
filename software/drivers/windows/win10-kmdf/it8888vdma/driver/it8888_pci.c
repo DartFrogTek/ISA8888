@@ -8,6 +8,8 @@
 /* The bridge above the IT8888, ASM1083 detection and slow decode: core
    hw/pci_path.c, shared with it8888ctl and the DOS tool. */
 #include "../../../../../core/hw/pci_path.c"
+/* The recovery sequence: core hw/recover.c. */
+#include "../../../../../core/hw/recover.c"
 
 static NTSTATUS WidthToSize(UCHAR width, ULONG *size)
 {
@@ -58,13 +60,15 @@ static BOOLEAN CfgLockWanted(PDEVICE_CONTEXT ctx)
 static ULONG CfgSlowDecode(PDEVICE_CONTEXT ctx, ULONG offset, UCHAR width, ULONG value)
 {
   int changed = 0;
-  if (!ctx->CfgLock.Asm108x)
+  if (!ctx->CfgLock.Asm108x || ctx->CfgLock.KeepSpeed)
     return value;
   value = isa8888_path_slow_decode(offset, width, value, &changed);
   if (changed)
     ctx->CfgLock.SlowDecodeCount++;
   return value;
 }
+
+static VOID It8888PciCfgRawWrite(UCHAR bus, UCHAR device, UCHAR function, UCHAR offset, UCHAR width, ULONG value);
 
 BOOLEAN It8888CfgLocked(PDEVICE_CONTEXT ctx) { return ctx->CfgLock.Locked; }
 
@@ -157,6 +161,15 @@ VOID It8888CfgLockArm(PDEVICE_CONTEXT ctx)
   It8888Trace(ctx, IT8888_TRACE_INFO, 0xCF610002u, ctx->CfgLock.Shadow[0], ctx->CfgLock.ShadowValid);
 }
 
+/* Config write to a bridge above the IT8888, PASSIVE_LEVEL, with the card lock:
+   the CF8h/CFCh pair is not atomic. */
+VOID It8888BridgeWrite(UCHAR bus, UCHAR dev, UCHAR fn, UCHAR off, UCHAR width, ULONG value)
+{
+  It8888CardsLock();
+  It8888PciCfgRawWrite(bus, dev, fn, off, width, value);
+  It8888CardsUnlock();
+}
+
 /*
  * D0Exit (shutdown, sleep, disable, driver update), PASSIVE_LEVEL.  When the
  * lock is closed, Windows' own config cycles to the IT8888 on the way down
@@ -165,6 +178,8 @@ VOID It8888CfgLockArm(PDEVICE_CONTEXT ctx)
  * answered in 0.021 ms afterwards).  The two writes go to the bridge itself.
  * The IT8888 is at power-on values afterwards and the ISA card has restarted.
  * Never on a bus-0 bridge (a root port or the chipset's PCI bridge).
+ * Raw writes: HalSetBusData drops writes to a PCI bridge (Microsoft KB 197529;
+ * seen 2026-12-24 in the recovery below), so this reset did nothing before.
  */
 VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx)
 {
@@ -184,11 +199,11 @@ VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx)
   {
     bc &= (USHORT)~0x0400u;            /* bit 10 is write-1-to-clear */
     v = (USHORT)(bc | 0x0040u);        /* secondary bus reset on */
-    (VOID)HalSetBusDataByOffset(PCIConfiguration, ctx->CfgLock.PBus, slot.u.AsULONG, &v, 0x3E, 2);
+    It8888BridgeWrite(ctx->CfgLock.PBus, ctx->CfgLock.PDev, ctx->CfgLock.PFn, 0x3E, 2, v);
     d.QuadPart = -100 * 10000ll;       /* 100 ms */
     KeDelayExecutionThread(KernelMode, FALSE, &d);
     v = (USHORT)(bc & ~0x0040u);       /* and off */
-    (VOID)HalSetBusDataByOffset(PCIConfiguration, ctx->CfgLock.PBus, slot.u.AsULONG, &v, 0x3E, 2);
+    It8888BridgeWrite(ctx->CfgLock.PBus, ctx->CfgLock.PDev, ctx->CfgLock.PFn, 0x3E, 2, v);
   }
 #pragma warning(pop)
   if (bc == 0xFFFF)
@@ -201,6 +216,125 @@ VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx)
   ctx->CfgLock.Locked = FALSE;
   ctx->CfgLock.ShadowValid = FALSE;
   It8888Trace(ctx, IT8888_TRACE_INFO, 0xCF610004u, bc, 0);
+}
+
+/*
+ * Recovery without a power-off (core hw/recover.c).  Only the root port and the
+ * bridge below it are written.  Each config access takes the card lock by
+ * itself, so another card is not held up while this one waits.
+ */
+static int RecoverRead(void *unused, uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint32_t *value)
+{
+  UNREFERENCED_PARAMETER(unused);
+  It8888CardsLock();
+  *value = CfgHalRead32(bus, dev, fn, off);
+  It8888CardsUnlock();
+  return 1;
+}
+
+static void RecoverWrite(void *unused, uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint8_t width, uint32_t value)
+{
+  UNREFERENCED_PARAMETER(unused);
+  It8888BridgeWrite(bus, dev, fn, off, width, value);
+}
+
+static void RecoverDelay(void *unused, unsigned ms)
+{
+  LARGE_INTEGER d;
+  UNREFERENCED_PARAMETER(unused);
+  d.QuadPart = -(LONGLONG)ms * 10000ll;
+  KeDelayExecutionThread(KernelMode, FALSE, &d);
+}
+
+static void RecoverSay(void *c, int step, int round)
+{
+  It8888Trace((PDEVICE_CONTEXT)c, IT8888_TRACE_INFO, 0x4EC00000u | (ULONG)step, (ULONGLONG)round, 0);
+}
+
+/* PrepareHardware, after its other config reads: the bridge above as it is now. */
+VOID It8888RecoverPrepare(PDEVICE_CONTEXT ctx)
+{
+  isa8888_pci_node root, bridge;
+  ctx->Rescue.valid = 0;
+  if (!ctx->CfgLock.BdfValid || !ctx->CfgLock.ParentValid || !ctx->Aspm.Found || ctx->CfgLock.Locked)
+    return;
+  RtlZeroMemory(&root, sizeof(root));
+  RtlZeroMemory(&bridge, sizeof(bridge));
+  root.bus = ctx->Aspm.Bus; root.dev = ctx->Aspm.Dev; root.fn = ctx->Aspm.Fn;
+  bridge.bus = ctx->CfgLock.PBus; bridge.dev = ctx->CfgLock.PDev; bridge.fn = ctx->CfgLock.PFn;
+  (VOID)isa8888_recover_prepare(RecoverRead, NULL, &root, &bridge, ctx->CfgLock.Bus, ctx->CfgLock.Dev,
+                                ctx->CfgLock.Fn, &ctx->Rescue);
+  It8888Trace(ctx, IT8888_TRACE_INFO, 0x4EC10000u | ctx->Rescue.valid, ctx->Rescue.header[0], ctx->Rescue.header[6]);
+}
+
+/* IOCTL_IT8888_RECOVER: PASSIVE_LEVEL, from the sequential queue, so no other
+   IOCTL of this card runs.  What the driver remembers about the card is
+   cleared only when the IT8888 answers again. */
+VOID It8888Recover(PDEVICE_CONTEXT ctx, PIT8888_RECOVER io)
+{
+  isa8888_recover_ops ops;
+  isa8888_recover_report rep;
+  ULONGLONG t0;
+  int res;
+  BOOLEAN go = (io->Flags & IT8888_RECOVER_GO) != 0;
+
+  RtlZeroMemory(io, sizeof(*io));
+  io->Version = IT8888_RECOVER_VERSION;
+  io->Count = ctx->RecoverCount;
+  io->BridgeId = ctx->Rescue.header[0];
+  io->CardId = ctx->Rescue.it_id;
+  if (!ctx->Rescue.valid) {
+    io->Result = IT8888_RECOVER_UNSUPPORTED;
+    return;
+  }
+  if (!go)
+    return;
+
+  It8888AspmPowerDown(ctx);     /* its timer writes to the same root port */
+  ctx->Ddma.Armed = 0;          /* the interrupt DPC must not finish a channel now */
+  RtlZeroMemory(&ops, sizeof(ops));
+  ops.ctx = ctx;
+  ops.read32 = RecoverRead;
+  ops.write = RecoverWrite;
+  ops.delay_ms = RecoverDelay;
+  ops.say = RecoverSay;
+  t0 = KeQueryInterruptTime();
+  res = isa8888_recover_run(&ops, &ctx->Rescue, &rep);
+  io->TimeMs = (ULONG)((KeQueryInterruptTime() - t0) / 10000ull);
+  io->Result = (ULONG)res;
+  io->Step = (ULONG)rep.step;
+  io->Rounds = (ULONG)rep.rounds;
+  io->BridgeId = rep.bridge_id;
+  io->CardId = rep.it_id;
+
+  if (res == ISA8888_RECOVER_OK) {
+    SIZE_T off = FIELD_OFFSET(IT8888_SAFETY, Rule6Checks);
+    RtlZeroMemory((PUCHAR)&ctx->Safety + off, sizeof(ctx->Safety) - off);
+    isa8888_rule6_reset(&ctx->R6);
+    ctx->R6GapUntil = 0;
+    ctx->LastAccessUs = 0;
+    WdfSpinLockAcquire(ctx->OwnerLock);
+    ctx->Abandoned = FALSE;
+    ctx->ArmedBy = NULL;
+    WdfSpinLockRelease(ctx->OwnerLock);
+    Vdma8237Reset(ctx);
+    It8888MemUnmap(ctx);        /* mem-open maps it again */
+    ctx->CfgLock.Locked = FALSE;
+    ctx->CfgLock.ShadowValid = FALSE;
+    ctx->PowerLost = FALSE;
+    ctx->SlowLatched = FALSE;
+    It8888RefreshDdmaBases(ctx);
+    io->Count = ++ctx->RecoverCount;
+  } else if (res != ISA8888_RECOVER_UNSUPPORTED &&
+             !(res == ISA8888_RECOVER_NOT_RESET && rep.step == ISA8888_REC_HOT_RESET)) {   /* that one changed nothing */
+    ctx->SlowLatched = TRUE;    /* nothing more to the card in this boot */
+    ctx->Safety.LatchCount++;
+    if (!ctx->Safety.SlowCount)
+      ctx->Safety.SlowCount = 1;
+  }
+  It8888AspmPowerUp(ctx);
+  It8888Trace(ctx, res == ISA8888_RECOVER_OK ? IT8888_TRACE_INFO : IT8888_TRACE_ERROR, 0x4EC20000u | (ULONG)res,
+              ((ULONGLONG)rep.rounds << 32) | rep.it_id, io->TimeMs);
 }
 
 static NTSTATUS CfgLockRead(PDEVICE_CONTEXT ctx, ULONG offset, UCHAR width, PULONG value)

@@ -36,14 +36,17 @@ This builds `out/hdd.img`, a raw hard disk image (MBR and one FAT16 partition, 2
 
 `software/testbed/regress.ps1` runs a fixed set of tests on the fitted card, compares them with this PC's known-good results and says PASS or FAIL. Run it after every change to the driver, it8888ctl or `software/core`.
 
-Run it in an elevated Windows PowerShell with DOSBox-X closed, after a full power-off and boot. One card per boot.
+Run it in an elevated Windows PowerShell with DOSBox-X closed, after a full power-off and boot. Since 2026-12-24 one run tests every fitted card. That version has not run on the card yet.
 
 ```powershell
 cd software\testbed
-.\regress.ps1 -Card fdc -Disk dos33 -DryRun   # print the steps, touch nothing
-.\regress.ps1 -Card fdc -Disk dos33 -Accept   # first run: save the results as known-good
-.\regress.ps1 -Card fdc -Disk dos33           # later runs: compare
+.\regress.ps1 -Disk dos33 -DryRun         # print the steps, touch nothing
+.\regress.ps1 -Disk dos33 -Accept         # first run: save the results as known-good
+.\regress.ps1 -Disk dos33                 # later runs: compare
+.\regress.ps1 -Card fdc,gus -Disk dos33   # only these cards
 ```
+
+Without `-Card` it tests the cards that answer, and a card that answered at the last `-Accept` and does not now is a failure. With a floppy controller and a PicoGUS it also uses both at once (`one_card.ps1`).
 
 | `-Card` | Tests |
 | --- | --- |
@@ -56,6 +59,38 @@ Every run also checks the driver version and state, the bridges above the IT8888
 A result with no known-good value yet shows as NEW. Check it, then run again with `-Accept`. After a step that fails on the hardware, no later card step runs. Known-good values and logs are in `software/testbed/regress/`. The bridge path has one known-good value per adapter (IT8893 or ASM1083), so changing adapters is not a failure.
 
 The `gus` run leaves ASPM off on the root port, as `dev_gus_doom.ps1` does. A reboot or `it8888ctl aspm restore` puts it back.
+
+## One card setup per boot
+
+Since 2026-12-24 every card script uses the same setup, `it8888ctl setup`. The first script after a power-on runs it, and the others find it done, in any order. It opens the ports of all known card types, ISA memory and the DMA buffer, then lists the cards that answer:
+
+| ISA ports | Host ports | Cards |
+| --- | --- | --- |
+| 200h-27Fh | 8200h-827Fh | Sound Blaster, GUS |
+| 300h-37Fh | 8300h-837Fh | NE2000, GUS |
+| 380h-3FFh | 8780h-87FFh | AdLib, video, floppy controller |
+| 280h-2FFh, 46E8h | 8680h-86FFh | PicoMEM, VGA switch-on port |
+| 100h-107h | 8500h-8507h | VGA 102h |
+
+A port window of the IT8888 has at most 128 ports (data sheet, config 58h-6Ch), and five are used. So the PicoGUS control port (1D0h) and the VGA's 102h do not fit together. Only a change of the PicoGUS's mode needs the control port: `pgus_set_sb_mode_safe.ps1` runs `it8888ctl setup pgus`, which opens 1D0h at 85D0h in place of 102h. It needs its own power-on.
+
+`it8888ctl setup plan` prints the windows and touches nothing. Run a second time in one boot, `setup` writes nothing and lists the cards again. A boot set up by hand or by a script from before 2026-12-24 is refused.
+
+Passed on the M93p on 2026-12-24 behind the ASM1083: one setup, then `regress.ps1` twice with a floppy controller, a PicoGUS and an NE2000. Not tried yet: a video card, a PicoMEM and `setup pgus`.
+
+## Recovery without a power-off
+
+`recover.ps1` resets the slot, the IT8888 and the ISA bus, runs the card setup again and lists the cards. It is meant for three cases: after sleep or hibernation, after a slow access, and when a program ended with DMA still running. It needs driver 0.6. **It has not passed on the card yet:** the first run on 2026-12-24 reset nothing and said PASS all the same. That is fixed, and the resets are checked now. Until its test has passed on your PC, power off after a slow access.
+
+```powershell
+cd software\testbed
+.\recover.ps1 -DryRun          # print the steps, touch nothing
+.\recover.ps1 -Test -Part 1    # a healthy card, three times
+.\recover.ps1 -Test -Part 2    # make one access time out, then recover: CAN FREEZE THE PC
+.\recover.ps1                  # recover now
+```
+
+Part 2 asks before it starts. Save your work and close HWiNFO and similar tools first. If the PC freezes, hold the power button, switch off at the wall for 30 s, and look at the last line of `regress\runs\<time>-recover\run.log`: each line is on the disk before its step runs.
 
 ## Two ISA8888 cards in one PC
 
@@ -93,7 +128,7 @@ cd software\testbed
 .\one_card.ps1 -Disk dos33 -Pace 0,0,0,0   # leave the PicoGUS alone while a track comes in
 ```
 
-- It does its own card setup, with a window for each card: 340h in cfg5C, 240h in cfg60 and 3F0h in cfg64. The setups for one card both use cfg60, so a boot set up by `regress.ps1` or a run script is refused.
+- It uses the [card setup of the boot](#one-card-setup-per-boot), so it can run before or after the other card scripts.
 - Allow both channels first: `it8888ctl channels 1,2 save`. The two are never armed at the same time.
 - DOSBox-X can use both in the same boot: [both cards on one ISA8888](dosbox-x.md#both-cards-on-one-isa8888).
 
@@ -115,7 +150,7 @@ cd software\testbed
 ```
 
 - It reads one sector by DMA and takes channel 2 away. A floppy read and a direct DMA start must then both be refused before anything reaches the card. It then allows channel 2 again and reads the same sector.
-- It needs a boot already set up for the floppy controller, for example by `one_card.ps1`. DOSBox-X must be closed.
+- It uses the [card setup of the boot](#one-card-setup-per-boot). DOSBox-X must be closed.
 - The channels are put back at the end, also after a failure. The saved setting is not changed.
 
 `it8888ctl channels 1,2 save` also keeps the setting for later boots. On the M93p on 2026-12-23 it was still there after a power-off.
@@ -128,14 +163,14 @@ VGA cards, a PicoMEM and other cards with a BIOS or RAM answer to memory address
 cd software\testbed
 .\card_memory.ps1 -DryRun            # print the steps, touch nothing
 .\card_memory.ps1                    # look, save the BIOSes
-.\card_memory.ps1 -PicoMem           # also open the PicoMEM's ports, for DOSBox-X
-.\card_memory.ps1 -Vga               # also open the VGA ports, for DOSBox-X
+.\card_memory.ps1 -PicoMem           # fail if no PicoMEM answers
+.\card_memory.ps1 -Vga               # fail if no video card answers
 .\card_memory.ps1 -Test d2000-d3fff  # also test RAM there, and put it back as it was
 ```
 
-- Run it first after a full power-off. It does its own card setup, and a boot already set up by another script is refused.
-- With `-Vga` it also checks that the video card answers at 87B0h-87DFh, which [DOSBox-X needs](dosbox-x.md#a-vga-card): a VGA card, or a CGA, Hercules, MDA, Tandy or EGA type. For that it sets an index register (and a cursor register on the types without VGA registers), and if nothing answers it switches the card on through ports 46E8h, 102h and 3C3h, as a PC BIOS does.
-- Without `-Test` and `-Vga` it only reads. Some cards have registers in their memory area, so give `-Test` only an area you know is RAM.
+- It uses the [card setup of the boot](#one-card-setup-per-boot), which looks for a video card and a PicoMEM too.
+- The setup checks whether a video card answers at 87B0h-87DFh, which [DOSBox-X needs](dosbox-x.md#a-vga-card): a VGA card, or a CGA, Hercules, MDA, Tandy or EGA type. For that it sets an index register (and a cursor register on the types without VGA registers), and if nothing answers it switches the card on through ports 46E8h, 102h and 3C3h, as a PC BIOS does.
+- Without `-Test` the script itself only reads. Some cards have registers in their memory area, so give `-Test` only an area you know is RAM.
 - A floppy controller, a PicoGUS and an NE2000 without a boot ROM have no memory, so with only those fitted the scan should list everything as `nothing (FF)`.
 
 The steps by hand, in this order and before the first card access:

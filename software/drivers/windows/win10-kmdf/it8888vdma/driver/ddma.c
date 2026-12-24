@@ -52,6 +52,7 @@ ULONG It8888DdmaFeatures(VOID)
 #endif
          | IT8888_FEATURE_DDMA_AUTOINIT
          | IT8888_FEATURE_ALIAS
+         | IT8888_FEATURE_POWER_WATCH | IT8888_FEATURE_RECOVER
          | It8888SafeFeatures()   /* 2026-12-14 switches (device.c) */
       ;
 }

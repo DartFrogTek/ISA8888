@@ -81,11 +81,12 @@ uint8_t isa8888_cfg_ddma_reg(uint8_t channel);
      bits 30:29 speed (3 = fast, the value used everywhere so far)
      bit 28     alias: compare ignores A15:10, so the window also answers at
                 a high alias such as 83F0h for 3F0h
-     bits 27:24 size: 2^n bytes (3 = 8, 4 = 16, 5 = 32)
+     bits 26:24 size: 2^n ports, 128 (7) at most; bit 27 reads 0
      bits 15:0  base port */
 #define ISA8888_POS_IO_ENABLE    0x80000000ul
 #define ISA8888_POS_IO_SPEED_FAST 3u
 #define ISA8888_POS_IO_ALIAS     0x10000000ul
+/* 0 (window off) for a size the chip has not. */
 uint32_t isa8888_cfg_pos_decode(uint16_t base, uint8_t size_log2, uint8_t speed,
                                 int alias);
 
@@ -95,6 +96,9 @@ uint32_t isa8888_cfg_pos_decode(uint16_t base, uint8_t size_log2, uint8_t speed,
    not a positive window. */
 #define ISA8888_POS_IO_SPEED_MASK 0x60000000ul
 int isa8888_cfg_pos_matches(uint32_t value, uint16_t base, uint8_t size_log2);
+/* The same for a window that may be larger: 1 when it covers `len` ports from
+   `base` on. */
+int isa8888_cfg_pos_covers(uint32_t value, uint16_t base, uint32_t len);
 
 /* Positive memory decode window (70h-7Ch), for cards with memory or a BIOS on
    the ISA bus:

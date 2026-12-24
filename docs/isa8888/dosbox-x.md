@@ -75,7 +75,7 @@ A PicoGUS in GUS mode and the floppy controller can sit on one ISA8888, through 
 
 Passed on the M93p on 2026-12-23, behind the ASM1083: Doom with 6849 DMA uploads, and Scream Tracker playing through floppy reads (4180 PicoGUS accesses while the floppy's DMA ran), slowest access 29 us. Uploads during floppy reads passed too: `-App gusflop` added to the command above reads a 360K disk twice, the second time with DMA uploads from a timer interrupt. All 80 track sides were the same, 2043 uploads had no wrong byte in the 16 checked of each, and 80 of them waited for a floppy track (0.34 s on average, longest 0.4 s).
 
-- The script's card setup opens a window for each card. It needs channels 1 and 2 (`it8888ctl channels 1,2 save`). A boot set up for the PicoGUS or the floppy alone is refused.
+- The script's card setup opens a window for each card. It needs channels 1 and 2 (`it8888ctl channels 1,2 save`). Since 2026-12-24 the [setup](testbed.md#one-card-setup-per-boot) is the same for every card.
 - One DMA channel is armed at a time. A sound upload that comes during a floppy track waits for the end of the track, up to about 0.5 s. Since 2026-12-23 the game runs on meanwhile and sees the upload as still running. It waits too only when it does something that needs the upload: a write to GF1 register 41h, 42h or 4Ch, a new setup of the DMA channel, a read or write of the card memory the upload fills, or the start of a voice that plays from it. Sounds already in the card play on. Passed on the M93p on 2026-12-23 with the `gusflop -Net` test below: 80 uploads waited for a track (0.36 s on average, longest 0.48 s), the game waited for none of them, and DOSBox-X ran at 96% of real time, against 72% before. No byte was wrong, and 521 of 521 pings were answered, against 227 in the slower run. `-UploadWait` runs the old way.
 - The game's port accesses to the PicoGUS go on while a track comes in, at least 20 us apart, because port reads back to back during floppy DMA twice timed out behind the ASM1083.
 - A slow access on either card stops both. The DOSBox-X log ends with a line that counts the turns and the waits.
@@ -93,11 +93,11 @@ An NE2000 can join the PicoGUS and the floppy controller on the backplane, at 30
 
 Passed on the M93p on 2026-12-23, behind the ASM1083, with an Edimax EN-2000PXA in 8-bit mode. While the second read of a 360K disk ran, `gusflop` made 2049 DMA uploads and sent 227 pings of 1000 bytes. All 80 track sides were the same, every ping was answered with every byte right, and no upload had a wrong byte in the 16 checked of each. The network card was used 30456 times while the floppy's DMA ran. 80 uploads waited for a floppy track (0.34 s on average, longest 0.4 s). Doom with the packet driver loaded ran in the same boot, with 5360 uploads.
 
-- The card setup opens a third window, 300h-31Fh. A boot set up without it is refused, also one set up by `one_card.ps1`.
+- The [card setup](testbed.md#one-card-setup-per-boot) opens the network card's ports too, whichever script runs it.
 - `N:` in the guest is `software\testbed\hdd\net`: the packet driver (INT 60h) and mTCP. It needs `NE2000.COM` and `DHCP.EXE` there.
 - With `-Net`, `gusflop` first gets an address by DHCP. During the second read of the disk it also pings the gateway ten times a second with 1000 bytes and compares every byte that comes back.
 - Network accesses wait for the end of a PicoGUS upload, and are at least 20 us apart while a floppy track comes in.
-- In a conf file: `net = true`, with `net base` (default 300) and `net irq` (default 3), next to `card = gus` and `floppy = true`.
+- In a conf file: `net = true`, with `net base` (default 300) and `net irq` (default 3), next to `card = gus` and `floppy = true` (or `video = true`).
 
 ### A 16-bit NE2000 in an 8-bit slot
 
@@ -109,7 +109,7 @@ If DHCP stops at once with only its version text, look at `software\testbed\hdd\
 
 For cards with a BIOS or RAM between C8000 and EFFFF. A PicoMEM has its own setting, `card = picomem`, [below](#a-picomem). Tested in simulation only, not run on a card yet. It needs driver 0.5.
 
-1. After a full power-off, set the card up with its ports: for example `software\testbed\card_memory.ps1 -Port 300` for ports 300h-307h. The scan shows where the card's memory is.
+1. After a full power-off, set the card up: `software\testbed\card_memory.ps1`. The scan shows where the card's memory is.
 2. Put that area in `memory`, and keep DOS out of it:
 
 ```ini
@@ -170,7 +170,7 @@ A VGA card on the ISA8888 becomes the guest's video card: its own BIOS runs at s
 - **Graphics are slow.** Every byte crosses an 8-bit ISA bus. Writes at rising addresses go to the driver up to 1 KB at a time, but each read is a driver call of its own. Text and still pictures should be fine, fast games not.
 - In a conf file (`conf\vga-card.conf`): `machine = cga` in `[dosbox]`, so DOSBox-X brings no video BIOS of its own, and `umb = false`, `ems = false`, `private area in umb = false` in `[dos]`. If one is missing, the log says which.
 - The card's BIOS is read once and then run from a copy, as a PC does with shadow RAM.
-- Its interrupt is not connected, and `floppy = true` needs a second ISA8888.
+- Its interrupt is not connected. With `card = vga`, `floppy = true` needs a second ISA8888. Next to a PicoGUS it does not ([below](#video-sound-network-and-floppy-on-one-isa8888)).
 
 ### A card type for each game
 
@@ -185,6 +185,25 @@ The SerdaVision HDMI can be 13 different cards, one at a time, and its DOS progr
 - A CGA, Hercules, MDA or Tandy card has no BIOS. DOSBox-X's BIOS drives it, as a PC's does. That also works for a real card of that type: `-NoSwitch`.
 - In a conf file, `machine` says what the guest expects: `cga` for VGA, EGA and CGA types, else `hercules`, `mda` or `tandy`. The log warns when the card does not fit.
 - `-Sim none -Type cga` runs a simulated card and prints its text screen at the end.
+
+### Video, sound, network and floppy on one ISA8888
+
+A video card can join the PicoGUS on a backplane, with or without the NE2000 and the floppy controller. Tested in simulation only (2026-12-24): DMA uploads and floppy reads while a program draws and reads back what it drew, on simulated cards, with no wrong byte. The network card has no simulation. No video card tried yet.
+
+```powershell
+# in software\emulators\dosbox-x\run, after a full power-off, as administrator
+.\dev_gus_doom.ps1 -Video vga -Slot asm1083                                 # Doom, picture on the card, sound on the PicoGUS
+.\dev_gus_doom.ps1 -Video vga -Net -Slot asm1083 -FloppySlot asm1083        # the network card and the floppy too
+.\dev_gus_doom.ps1 -Video vga -App gusflop -Slot asm1083 -FloppySlot asm1083 # the test
+.\dev_vga.ps1 -Sim none -Type cga -GusFlop                                  # that test with simulated cards, no card needed
+```
+
+- The first script after a power-off sets all the cards up. In that boot `dev_vga.ps1` and `dev_gus_doom.ps1` without `-Video` work too.
+- `-Video` takes the card types above. With SVSET in `software\testbed\byo\serdavision` it switches a SerdaVision to that type first. Without it, or with `-NoSwitch`, the card is used as it is.
+- The IT8888 has six port windows, and this uses five: 300h-37Fh (NE2000 and PicoGUS), 240h-24Fh (PicoGUS), 780h-7FFh (video and floppy controller), 46E8h and 102h.
+- That setup passed on the M93p on 2026-12-24 behind the ASM1083 with the other three cards and no video card: `gusflop -Net` made 2099 DMA uploads, read all 80 track sides the same and had 533 of 533 pings answered, with no wrong byte and no slow access (slowest 32 us).
+- Video accesses wait for the end of a PicoGUS upload. While a floppy track comes in they go out in pieces of 16 bytes, at least 20 us apart, so drawing is slower then.
+- In a conf file: `video = true` next to `card = gus`, with the `machine` and `[dos]` settings of `conf\vga-card.conf`.
 
 ## PicoGUS uploads while the game runs
 

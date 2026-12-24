@@ -9,8 +9,8 @@
 #   .\two_cards.ps1 -Disk dos33 -FdcSlot it8893 -GusSlot asm1083
 #   .\two_cards.ps1 -DryRun                            # print the steps, touch nothing
 #
-# Run regress.ps1 for each card alone first, in the same boot: it does the card
-# setup, which this script never does.  Elevated, DOSBox-X closed.
+# It does the card setup of each ISA8888 if no other script did in this boot.
+# Elevated, DOSBox-X closed.
 # Logs: regress\runs\<time>-two\.
 #
 # Exit code: 0 pass, 1 a test failed, 2 not run.
@@ -44,10 +44,6 @@ if (-not $DryRun) {
     if ($fdc.Number -eq $gus.Number) { Quit '-FdcSlot and -GusSlot name the same card.' }
     $ev = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
     $boot = $(if ($ev) { $ev.TimeCreated.ToString('o') } else { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o') })
-    $todo = @()
-    if ((Get-IsaMark $fdc $boot) -ne 'fdc') { $todo += "  .\regress.ps1 -Card fdc -Slot $FdcSlot -Disk $Disk" }
-    if ((Get-IsaMark $gus $boot) -ne 'gus') { $todo += "  .\regress.ps1 -Card gus -Slot $GusSlot" }
-    if ($todo.Count) { Quit ("Not both cards passed their own setup in this boot. Run first:`r`n" + ($todo -join "`r`n")) }
     $good = $null
     if (Test-Path $goodFile) { $good = (Get-Content $goodFile -Raw | ConvertFrom-Json)."image.$Disk.$Geometry" }
     if (-not $good) { Quit "No known-good image of disk '$Disk' ($Geometry): run regress.ps1 -Card fdc -Slot $FdcSlot -Disk $Disk -Accept first." }
@@ -92,7 +88,13 @@ function Result([string]$test, [bool]$ok, [string]$detail) {
 }
 
 Log "=== two ISA8888 cards at once$(if ($DryRun) { ' (DRY RUN)' }) $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
-if (-not $DryRun) { Log "floppy:  $($fdc.Text)"; Log "PicoGUS: $($gus.Text)" }
+if (-not $DryRun) {
+    Log "floppy:  $($fdc.Text)"; Log "PicoGUS: $($gus.Text)"
+    foreach ($x in @(@{ C = $fdc; N = 'fdc' }, @{ C = $gus; N = 'gus' })) {
+        $u = Use-IsaSetup $ctl $x.C $boot @($x.N) { param($s) Log $s } $runDir
+        if (-not $u.Ok) { Log $u.Why; Log 'NOT RUN'; exit 2 }
+    }
+}
 $f0 = Get-Counters $FdcSlot
 $g0 = Get-Counters $GusSlot
 if (-not $DryRun -and ($f0.Exit -ne 0 -or $g0.Exit -ne 0)) { Log "A card's driver is not free or not clean (state exit $($f0.Exit) and $($g0.Exit)). Nothing was run."; Log 'NOT RUN'; exit 2 }

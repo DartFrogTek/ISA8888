@@ -22,11 +22,13 @@
 #include "../../../../../core/include/isa8888/aspm_auto.h"
 /* Config space values: core hw/it8888_cfg.c, compiled into it8888_pci.c. */
 #include "../../../../../core/include/isa8888/it8888_cfg.h"
+/* Recovery without a power-off: core hw/recover.c, compiled into it8888_pci.c. */
+#include "../../../../../core/include/isa8888/recover.h"
 
 /* Driver version, reported by IOCTL_IT8888_GET_VERSION.  Keep it the same
    as DriverVer in it8888vdma.inf. */
 #define IT8888_DRIVER_VERSION_MAJOR 0
-#define IT8888_DRIVER_VERSION_MINOR 5
+#define IT8888_DRIVER_VERSION_MINOR 6
 #define IT8888_DRIVER_VERSION_PATCH 0
 #define IT8888_DRIVER_VERSION_BUILD 0
 
@@ -77,6 +79,11 @@
  * IT8888_SAFE_SLOW_LATCH (Part E): time every IT8888 port/config access at
  *   DISPATCH_LEVEL; mode RECORD (default) counts, LATCH stops every handle at
  *   the first slow access and makes the arm/finish settle read a gate.
+ * Power lost (2026-12-24, no switch): after sleep, hibernation or a start with
+ *   Windows Fast Startup the driver is still running but the slot has been
+ *   without power, so the card setup is gone.  D0Entry after a D0Exit sets
+ *   PowerLost: every IOCTL that would reach the bus fails with
+ *   STATUS_DEVICE_NOT_CONNECTED until RECOVER worked or the driver restarts.
  * IT8888_ASPM_AUTO (2026-12-23, experiment): the driver can turn PCIe ASPM off
  *   on the root port while the card is in use and put it back when it is quiet
  *   (aspm.c).  Built in, but does nothing until IOCTL_IT8888_SET_ASPM.
@@ -226,6 +233,7 @@ typedef struct _IT8888_CFGLOCK_STATE
   ULONG Shadow[64];
   ULONG Served, Refused, Skipped;
   ULONG SlowDecodeCount;     /* fast I/O windows written as slow */
+  BOOLEAN KeepSpeed;         /* IT8888_CFG_FLAG_KEEP_SPEED: this one write only */
 } IT8888_CFGLOCK_STATE;
 
 typedef struct _DEVICE_CONTEXT
@@ -290,6 +298,13 @@ typedef struct _DEVICE_CONTEXT
   USHORT Alias;                 /* IOCTL_IT8888_ALIAS: this card's high alias block */
   IT8888_CFGLOCK_STATE CfgLock;
   IT8888_MEM_STATE Mem;
+  /* Power lost and recovery (IT8888_FEATURE_POWER_WATCH, IT8888_FEATURE_RECOVER) */
+  BOOLEAN LeftD0;               /* D0Exit ran since the driver started */
+  volatile BOOLEAN PowerLost;   /* and D0Entry after it: the card setup is gone */
+  ULONG PowerLostCount;
+  ULONG PowerRefused;           /* IOCTLs refused because of it */
+  ULONG RecoverCount;           /* recoveries that worked */
+  isa8888_recover_save Rescue;  /* the bridge above, as it was when the driver started */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
@@ -377,6 +392,8 @@ VOID It8888TraceGet(PDEVICE_CONTEXT ctx, PIT8888_TRACE_PACKET pkt);
 VOID It8888CfgLockDetect(PDEVICE_CONTEXT ctx);
 VOID It8888CfgLockArm(PDEVICE_CONTEXT ctx);
 VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx);
+VOID It8888RecoverPrepare(PDEVICE_CONTEXT ctx);
+VOID It8888Recover(PDEVICE_CONTEXT ctx, PIT8888_RECOVER io);
 EVT_WDF_DEVICE_D0_ENTRY It8888EvtD0Entry;
 EVT_WDF_DEVICE_D0_EXIT It8888EvtD0Exit;
 BOOLEAN It8888CfgLocked(PDEVICE_CONTEXT ctx);
@@ -387,6 +404,7 @@ NTSTATUS It8888ChannelsSet(PDEVICE_CONTEXT ctx, PIT8888_CHANNELS io);   /* devic
 /* several cards (cards.c).  The lock is a fast mutex: IRQL below DISPATCH_LEVEL,
    not recursive, and nobody who holds it takes another lock that waits. */
 VOID It8888CardsInit(VOID);
+VOID It8888BridgeWrite(UCHAR bus, UCHAR dev, UCHAR fn, UCHAR off, UCHAR width, ULONG value);   /* it8888_pci.c */
 VOID It8888CardsLock(VOID);
 VOID It8888CardsUnlock(VOID);
 NTSTATUS It8888CardAdd(PDEVICE_CONTEXT ctx);

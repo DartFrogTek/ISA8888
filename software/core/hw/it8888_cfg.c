@@ -65,10 +65,12 @@ uint16_t isa8888_cfg_ddma_base(uint32_t cfg_dword, uint8_t channel)
 uint32_t isa8888_cfg_pos_decode(uint16_t base, uint8_t size_log2, uint8_t speed,
                                 int alias)
 {
+  if (size_log2 > 7)
+    return 0;
   return ISA8888_POS_IO_ENABLE |
          ((uint32_t)(speed & 3u) << 29) |
          (alias ? ISA8888_POS_IO_ALIAS : 0ul) |
-         ((uint32_t)(size_log2 & 0xFu) << 24) |
+         ((uint32_t)size_log2 << 24) |
          (uint32_t)base;
 }
 
@@ -76,6 +78,13 @@ int isa8888_cfg_pos_matches(uint32_t value, uint16_t base, uint8_t size_log2)
 {
   return (value & ISA8888_POS_IO_SPEED_MASK) != 0 &&
          (value & ~ISA8888_POS_IO_SPEED_MASK) == isa8888_cfg_pos_decode(base, size_log2, 0, 0);
+}
+
+int isa8888_cfg_pos_covers(uint32_t value, uint16_t base, uint32_t len)
+{
+  uint32_t size = 1ul << ((value >> 24) & 7u), first = value & 0xFFFFul & ~(size - 1ul);
+  return value != 0xFFFFFFFFul && (value & ISA8888_POS_IO_ENABLE) != 0 && (value & ISA8888_POS_IO_SPEED_MASK) != 0 &&
+         (value & ISA8888_POS_IO_ALIAS) == 0 && base >= first && (uint32_t)base + len <= first + size;
 }
 
 uint32_t isa8888_cfg_mem_decode(uint32_t base, uint8_t size_log2, uint8_t speed)

@@ -142,7 +142,44 @@ static int fk_gate(void) {
   return 1;
 }
 
+/* IT8888_FAKE_CFG=<file>: config registers that start at their power-on values
+   and keep what is written, over processes too (the file); for `setup`. */
+static uint32_t *fk_regs(void) {
+  static uint32_t r[64];
+  static int have;
+  const char *fn = getenv("IT8888_FAKE_CFG");
+  if (!fn || !*fn) return NULL;
+  if (!have) {
+    FILE *f = fopen(fn, "rb");
+    have = 1;
+    if (!f || fread(r, sizeof(r), 1, f) != 1) { memset(r, 0, sizeof(r)); r[0] = 0x88881283u; r[1] = 0x02000000u; }
+    if (f) fclose(f);
+  }
+  return r;
+}
+static void fk_cfg_write(uint16_t off, uint32_t v) {
+  uint32_t *r = fk_regs();
+  FILE *f;
+  if (!r || off > 0xFC || (off & 3)) return;
+  if (off >= 0x58 && off <= 0x6C) v &= 0xF700FFFFu;   /* read-only bits: a window has 128 ports at most */
+  r[off >> 2] = v;
+  f = fopen(getenv("IT8888_FAKE_CFG"), "wb");
+  if (f) { fwrite(r, 256, 1, f); fclose(f); }
+}
+/* power lost (sleep): the file <IT8888_FAKE_CFG>.lost exists; a recovery deletes it */
+static int fk_lost(int clear) {
+  char fn[512];
+  FILE *f;
+  if (!getenv("IT8888_FAKE_CFG")) return 0;
+  snprintf(fn, sizeof(fn), "%s.lost", getenv("IT8888_FAKE_CFG"));
+  if (clear) return remove(fn);
+  f = fopen(fn, "rb");
+  if (f) fclose(f);
+  return f != NULL;
+}
 static uint32_t fk_cfg(uint16_t off) {
+  uint32_t *r = fk_regs();
+  if (r) return r[(off >> 2) & 63];
   switch (off) {
   case 0x00: return 0x88881283u;
   case 0x04: return 0x02000007u;
@@ -244,9 +281,31 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
         st->AbandonedChannel = 1; st->AbandonedFlags = 0x4005u; st->AbandonCount = 1;
         st->AbandonedProcessId = (uint32_t)atoi(getenv("ISA8888_FAKE_ABANDONED"));
       }
+      if (fk_lost(0)) st->Flags |= IT8888_STATE_POWER_LOST;
+      st->Features |= IT8888_FEATURE_POWER_WATCH | IT8888_FEATURE_RECOVER;
       if (g_latched) st->Flags |= IT8888_STATE_SLOW_LATCHED;
       if (g_r6_pend) st->Flags |= IT8888_STATE_RULE6_PENDING;
       n = sizeof(IT8888_STATE);
+    }
+    break;
+  case IOCTL_IT8888_RECOVER:   /* IT8888_FAKE_RECOVER=<result>, default 0 = it worked */
+    if (in && inb >= sizeof(IT8888_RECOVER) && outb >= sizeof(IT8888_RECOVER)) {
+      IT8888_RECOVER *o = (IT8888_RECOVER *)out;
+      int go = (((IT8888_RECOVER *)in)->Flags & IT8888_RECOVER_GO) != 0;
+      memset(o, 0, sizeof(*o));
+      o->Version = IT8888_RECOVER_VERSION;
+      o->Result = getenv("IT8888_FAKE_RECOVER") ? (uint32_t)atoi(getenv("IT8888_FAKE_RECOVER")) : 0u;
+      o->BridgeId = 0x10801B21u;
+      o->CardId = o->Result ? 0xFFFFFFFFu : 0x88881283u;
+      if (go && o->Result != IT8888_RECOVER_UNSUPPORTED) {
+        o->Step = o->Result ? 5u : 4u; o->Rounds = o->Result ? 3u : 1u; o->TimeMs = o->Result ? 20000u : 2200u;
+        if (!o->Result) {
+          uint16_t k;
+          (void)fk_lost(1);
+          for (k = 4; k < 0x100; k += 4) if (fk_regs()) fk_cfg_write(k, k == 4 ? 0x02000000u : 0);
+        } else g_latched = 1;
+      }
+      n = sizeof(*o);
     }
     break;
   case IOCTL_IT8888_GET_INFO:
@@ -276,6 +335,17 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       n = sizeof(a);
     }
     break;
+  case IOCTL_IT8888_CFG_WRITE:
+    if (in && inb >= sizeof(IT8888_CFG_ACCESS) && ((IT8888_CFG_ACCESS *)in)->Width == 4)
+      fk_cfg_write(((IT8888_CFG_ACCESS *)in)->Offset, ((IT8888_CFG_ACCESS *)in)->Value);
+    break;
+  case IOCTL_IT8888_INIT_DEFAULT: {
+    static const struct { uint16_t off; uint32_t v; } d[] = {{0x40, 0x83918381u}, {0x44, 0x83B183A1u}, {0x48, 0x83D30000u},
+                                                             {0x4C, 0x83F383E3u}, {0x50, 0x01FFF023u}, {0x54, 0x8C003F3Fu}};
+    int k;
+    for (k = 0; k < 6; ++k) fk_cfg_write(d[k].off, d[k].v);
+    break;
+  }
   case IOCTL_IT8888_DMA_INFO:
     if (outb >= sizeof(IT8888_DMA_INFO)) {
       IT8888_DMA_INFO *d = (IT8888_DMA_INFO *)out;

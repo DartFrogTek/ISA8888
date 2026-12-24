@@ -57,7 +57,7 @@ Most of the items below serve this goal. Each one says what exists today and wha
 
 Added 2026-12-20.
 
-**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Floppy passed on the card: 360K disk, two full reads with the same SHA-256, 0 retries. GUS passed on 2026-12-23 behind the IT8893: two runs, each one 8 KB and ten 512-byte DDMA uploads, 0 mismatches. On 2026-12-23 the first run of a new boot also matched the saved ASM1083 bridge path. Still to run on hardware: NE2000 and `-WriteTest`.
+**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Since 2026-12-24 one run tests every fitted card in one boot, and the floppy and the PicoGUS at the same time; passed twice in one boot on the M93p with all three cards. Floppy passed on the card: 360K disk, two full reads with the same SHA-256, 0 retries. GUS passed on 2026-12-23 behind the IT8893: two runs, each one 8 KB and ten 512-byte DDMA uploads, 0 mismatches. On 2026-12-23 the first run of a new boot also matched the saved ASM1083 bridge path. Still to run on hardware: the one-boot run with the NE2000 in it, and `-WriteTest`.
 
 **Why:** each core change on 2026-12-20 was checked on the card by hand: floppy READ ID, a write test, a full image, and a `bridge-path` diff against the old log.
 
@@ -153,6 +153,8 @@ Added 2026-12-20. **Status (2026-12-23):** the driver call (`it8888ctl channels 
 
 Added 2026-12-20.
 
+**Status, 2026-12-24:** the resume check is written (driver 0.6), not run on the card yet. When the driver goes back to work after sleep, hibernation or a Fast Startup it refuses every card access with error 1167 and `it8888ctl state` says POWER LOST. After any of the three, `software/testbed/recover.ps1` sets the card up again, and the other scripts then work. Fast Startup off is the recommended setting ([windows-driver.md](../isa8888/windows-driver.md#sleep-and-fast-startup)).
+
 **Why:** a Fast Startup resume already trips the "reinstalled after this power-on" preflight. After a resume, the IT8888 and the bridges may have lost their setup, or kept it, and neither the driver nor the tools know which.
 
 **To do:**
@@ -165,6 +167,10 @@ Added 2026-12-20.
 
 Added 2026-12-20.
 
+**Status, 2026-12-24:** written, not proven on the card yet. The first run reset nothing and still said PASS, because Windows drops a driver's `HalSetBusData` writes to a PCI bridge ([Microsoft KB 197529](https://ftp.zx.net.nz/pub/archive/ftp.microsoft.com/MISC/KB/en-us/197/529.HTM)); the resets are raw writes now and are checked. Core `hw/recover.c`, driver 0.6 (`IOCTL_IT8888_RECOVER`), `it8888ctl recover yes` and `software/testbed/recover.ps1`. It resets the PCIe link, puts the bridge's registers back, resets the PCI and ISA bus and reads the IT8888 once, up to three times with longer resets. On 2026-12-17 a hand-made version of this did not bring the IT8888 back after an access had timed out, so `recover.ps1 -Test` has to show what works. Until then every message after a slow access still says power off.
+
+**Then:** the driver could start the recovery by itself. Not before the test has passed many times.
+
 **Why:** today a wedge or a slow access ends in "power off before the next run". On the ASM1083, a hot reset from the root port (0:28.1 3Eh bit 6) brought the bridge back with default registers. After it, writing 18h and running `bridge-open` restored it (asm1083.md).
 
 **To do:** the driver, when it detects a wedge, resets the path, puts the bridges and the IT8888 back, and runs setup again without a reboot.
@@ -175,6 +181,8 @@ Added 2026-12-20.
 - What Windows does when a device under a bridge disappears and comes back.
 
 ## Full autoconfiguration without a reboot
+
+**Status, 2026-12-24:** first step done, passed on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: one setup per boot for every card. `it8888ctl setup` (core `hw/setup.c` and `cards/isa8888_find.c`) opens the ports of every card type at the start, so nothing has to change later, and then lists the cards that answer. All card scripts use it, in any order. The DOS tool can use the same two files. Next: resources from what was found (DMA channels, and the PicoGUS mode, whose control port has no room in the normal setup), then profiles.
 
 **Why:** every change of card, window or channel needs a power-off today. The rules behind that are real (a second default init froze the PC; an allowed channel whose DREQ floats froze the bus, rule 3), so autoconfiguration has to keep them, not skip them.
 
@@ -351,7 +359,8 @@ Added 2026-12-20.
 - Goal: DOSBox-X picks the SerdaVision's card type for each game, with PicoGUS music by DMA and a network game at the same time.
   - Written, simulation only (2026-12-24): `dev_vga.ps1 -Game` switches the card with SVSET and starts DOSBox-X to match, and `card = vga` also drives the types with no BIOS (CGA, Hercules, MDA, Tandy).
   - Open: whether the SerdaVision decodes 10 address bits, and whether SVSET finds it through DOSBox-X. Its manual says neither.
-  - Open: the video card next to the PicoGUS and the network card. The IT8888 has six port windows and `card = vga` uses four. One window 8780h-87FFh could replace two of them.
+  - Written, simulation only (2026-12-24): the video card next to the PicoGUS, the network card and the floppy, `dev_gus_doom.ps1 -Video` ([how to](../isa8888/dosbox-x.md#video-sound-network-and-floppy-on-one-isa8888)). Two wide windows (300h-37Fh, 780h-7FFh) leave one of the six free. That port setup passed on the M93p with the PicoGUS, the NE2000 and the floppy controller; no video card yet.
+  - Open: speed. Writes at rising addresses go out together, but a game that draws in columns, as Doom does, costs one driver call (about 6 us) per byte. A driver call that takes many scattered writes would remove most of that.
 - No card here has memory to test with yet. A SerdaVision HDMI, a TVGA8900 and a PicoMEM 2 are on the way.
 
 ## Card BIOS ROMs

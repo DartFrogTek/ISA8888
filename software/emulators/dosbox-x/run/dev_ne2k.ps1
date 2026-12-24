@@ -1,15 +1,13 @@
 # dev_ne2k.ps1: run DOSBox-X with the real NE2000 (EN-2000PXA) through the
 # ISA8888 bridge, card = ne2k (2026-12-14).
 #
-# The card setup (IT8888 window cfg64 for 300h-31Fh at 8300h) is done by
-# dev_ne2k_prom.ps1, once per boot.  This script checks that it ran this boot,
+# The card setup runs first if no other card script did it in this boot.  This
 # then starts DOSBox-X with hdd\ne2k.conf and drive C: =
 # hdd\net.  If NE2000.COM (Crynwr packet driver) is there it is
 # loaded at INT 60h, IRQ 3, 300h; with mTCP's DHCP.EXE and PING.EXE there too,
 # -Ping runs DHCP then pings the default gateway.
 #
 #   cd <repo>\software\emulatorsdosbox-xrun
-#   .\dev_ne2k_prom.ps1            # once per boot (after a full power-off)
 #   .\dev_ne2k.ps1                 # DOSBox-X, packet driver loaded, you type
 #   .\dev_ne2k.ps1 -Ping           # + DHCP and a ping of the gateway
 #   .\dev_ne2k.ps1 -Internet       # + DHCP, ping the gateway, ping 1.1.1.1 and google.com
@@ -59,13 +57,11 @@ if ($isa.Text) { Say $isa.Text }
 $no = Protect-IsaCard $ctl $isa
 if ($no) { Say $no; exit 1 }
 
-# the window must have been set up this boot by dev_ne2k_prom.ps1
+# the card setup, once per boot
 $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o") } else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o") }
-if ((Get-IsaMark $isa $boot) -notin @("ne2k-300", "fdc+gus+net")) {   # the second: dev_gus_doom.ps1 -Net
-    Say "The NE2000 window is not set up this boot. Run .\dev_ne2k_prom.ps1 first (after a full power-off and boot), then this again."
-    if (-not $DryRun) { exit 1 }
-}
+$u = Use-IsaSetup $ctl $isa $boot @("ne2k-300") { param($s) Say $s } -DryRun:$DryRun
+if (-not $u.Ok) { Say $u.Why; exit 1 }
 
 $haveDrv  = Test-Path (Join-Path $net "NE2000.COM")
 $haveDhcp = Test-Path (Join-Path $net "DHCP.EXE")

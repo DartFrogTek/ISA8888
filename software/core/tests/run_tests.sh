@@ -40,6 +40,13 @@ ${CC:-cc} $cflags -I"$core/cards" \
   "$here/test_card_select.c" -o "$out/test_card_select"
 ${CC:-cc} $cflags \
   "$here/test_mem.c" "$core/cards/isa8888_mem.c" "$core/hw/it8888_cfg.c" "$core/hw/pci_path.c" -o "$out/test_mem"
+${CC:-cc} $cflags \
+  "$here/test_setup.c" "$core/hw/setup.c" "$core/hw/it8888_cfg.c" -o "$out/test_setup"
+${CC:-cc} $cflags \
+  "$here/test_find.c" "$core/cards/isa8888_find.c" "$core/cards/isa8888_mem.c" "$core/cards/isa8888_gf1.c" "$core/hw/setup.c" \
+  "$core/hw/it8888_cfg.c" -o "$out/test_find"
+${CC:-cc} $cflags \
+  "$here/test_recover.c" "$core/hw/recover.c" -o "$out/test_recover"
 "$out/test_bridge"
 "$out/test_vdma8237"
 "$out/test_fdc"
@@ -55,3 +62,6 @@ ${CC:-cc} $cflags \
 "$out/test_service_hw"
 "$out/test_card_select"
 "$out/test_mem"
+"$out/test_setup"
+"$out/test_find"
+"$out/test_recover"

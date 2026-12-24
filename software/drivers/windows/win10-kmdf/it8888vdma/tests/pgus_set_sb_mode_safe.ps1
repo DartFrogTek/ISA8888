@@ -17,15 +17,17 @@
 # before it runs; 2 s of quiet after the save.  No restore_8888_8893_min.ps1:
 # the boot ends in a power-off.
 #
-# init, bridge-iowin and cfg60 run at most once per boot (shared boot marker,
-# %TEMP%\isa8888-setup-boot.txt, "<boot> pgus-mode").  Use, on a FRESH boot
-# with no other card setup and DOSBox-X closed, from software\drivers\windows\win10-kmdf\it8888vdma\tests:
+# Since 2026-12-24 the bridge side is the setup every card script shares
+# (it8888ctl setup pgus): the control port 1D0h is then at 85D0h.  Run it right
+# after a power-on: a boot that another script set up has no control port, and
+# this script stops there.  DOSBox-X closed, from
+# software\drivers\windows\win10-kmdf\it8888vdma\tests:
 #
 #   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -WhatIf
 #   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -CheckOnly
 #       (window setup + read-only check; nothing written to the card)
 #   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -WriteOnly
-#       (same boot: no window setup again; checks again, then the two writes)
+#       (checks again, then the two writes)
 #
 # Then shut down and power off at the wall or PSU switch for 30 s.  A run with
 # neither switch does all of it at once.  -BackToGus does the same towards GUS.
@@ -127,44 +129,24 @@ $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Micros
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o"); $bootType = [int]$bootEv.Properties[0].Value }
 else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o"); $bootType = -1 }
 if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
-$fastStartMsg = "This power-on was a Windows Fast Startup resume (boot type $bootType): the card and the IT8888 were powered off, but Windows and the it8888vdma driver kept their state from the boot at $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime). Card setup in that state is untested. Do a full shutdown instead: run  shutdown /s /t 0  then switch off at the wall or PSU switch for 30 s, and boot."
-if ($bootType -gt 0) { Stop-Here $fastStartMsg }
-$markWhat = Get-IsaMark $isa $boot
-if ($markWhat -and $markWhat -ne "pgus-mode") {
-    Stop-Here "this boot was already set up for '$markWhat'. The mode switch needs a fresh boot (a second init + bridge-iowin in one boot froze the PC on 2026-12-11). Shut down, power off, boot, and run this first."
-}
-$opened = ($markWhat -eq "pgus-mode")
-if ($WriteOnly -and -not $opened) { Stop-Here "-WriteOnly needs the -CheckOnly run of this same boot first (it opens the windows); none ran this boot." }
+if (-not $dry) { $no = Test-IsaResume $Ctl $isa $bootType; if ($no) { Stop-Here $no } }
 
-# --- 1. bridge side, once per boot: as recorded on 12-11 ---------------------
-if ($opened) {
-    Log "step 1-2: skipped: init, bridge-iowin and cfg60 already ran this boot (marker $boot pgus-mode)"
-} else {
-    Log "boot ${boot}: no card setup has run this boot"
-    if (-not $dry) { Set-IsaMark $isa $boot "pgus-mode" }
-    Log "marker: $boot pgus-mode (from here on no other setup runs this boot, and this script will not repeat steps 1-2)"
-    Log "step 1: init and the high bridge window, as on 12-11"
-    Ctl $Ctl @("init") | Out-Null
-    # 2026-12-17: bridge-open finds the bridges above the IT8888 (any root port, IT8893 or ASM1083)
-    # and opens 8000-8FFF where needed; an it8888ctl built before it falls back to the reference machine's addresses.
-    if (Select-String -Path $Ctl -SimpleMatch -Quiet "bridge-open") {
-        Ctl $Ctl @("bridge-open") | Out-Null
-    } else {
-        Ctl $Ctl @("bridge-iowin", "0", "28", "3", "0x8000", "0x8fff") | Out-Null
-        Ctl $Ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
-    }
-    Log "step 2: map the PicoGUS control port 1D0h at 81D0h (cfg60; nothing else uses cfg60 this boot)"
-    Ctl $Ctl @("window", "0x60", "0x81D0", "4") | Out-Null
-}
+# --- 1. bridge side, once per boot -------------------------------------------
+Log "step 1-2: the card setup of this boot (it8888ctl setup pgus), and the PicoGUS control port 1D0h at 85D0h"
+$u = Use-IsaSetup $Ctl $isa $boot @("pgus") { param($s) Log $s } $here -DryRun:$dry
+if (-not $u.Ok) { Stop-Here $u.Why }
+if (-not $u.Fresh) { Log "the card setup already ran this boot" }
+$ctrl = "0x85D0"
+if ((Get-IsaMark $isa $boot) -eq "pgus-mode") { $ctrl = "0x81D0" }      # a boot set up by this script before 2026-12-24
 
 # --- 2. read-only check -----------------------------------------------------
 Log "step 3: read-only check (timed; stops at the first access of 20 ms or more): protocol, firmware string, boot mode, SB settings"
 if ($CheckLogForTest) { $chk = Get-Content $CheckLogForTest -Raw }
 else {
-    Log "> it8888ctl_dev.exe pgus-check log=$chkLog"
+    Log "> it8888ctl_dev.exe pgus-check ctrl=$ctrl log=$chkLog"
     $chk = ""
     if (-not $WhatIf) {
-        $chk = Invoke-Native $CtlDev @("pgus-check", "log=$chkLog")
+        $chk = Invoke-Native $CtlDev @("pgus-check", "ctrl=$ctrl", "log=$chkLog")
         $rc = $LASTEXITCODE
         $chk -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Log "    $($_.Trim())" }
         if ($rc -ne 0) { Stop-Here "pgus-check exit $rc (1 = slow or refused access, 4 = no card answering). See $chkLog." }
@@ -202,14 +184,14 @@ if ($CheckOnly) {
 
 # --- 3. the two writes: as on 12-11 ------------------------------------------
 if ($SbType) {
-    Log "step 4: WRITE CMD_SBTYPE (31h) = $SbType ($($sbTypeNames[$SbType])): knock CCh and select 31h at 81D0h, then $SbType at 81D2h (live at once: only the DSP version reply changes)"
-    Ctl $Ctl @("pgus-write8", "0x31", ("0x{0:X2}" -f $SbType)) | Out-Null
+    Log "step 4: WRITE CMD_SBTYPE (31h) = $SbType ($($sbTypeNames[$SbType])): knock CCh and select 31h at 1D0h, then $SbType at 1D2h (live at once: only the DSP version reply changes)"
+    Ctl $Ctl @("pgus-write8", "0x31", ("0x{0:X2}" -f $SbType), $ctrl) | Out-Null
 } else {
-Log "step 4: WRITE CMD_BOOTMODE (03h) = $toMode ($toName): knock CCh and select 03h at 81D0h, then $toMode at 81D2h"
-Ctl $Ctl @("pgus-write8", "0x03", ("0x{0:X2}" -f $toMode)) | Out-Null
+Log "step 4: WRITE CMD_BOOTMODE (03h) = $toMode ($toName): knock CCh and select 03h at 1D0h, then $toMode at 1D2h"
+Ctl $Ctl @("pgus-write8", "0x03", ("0x{0:X2}" -f $toMode), $ctrl) | Out-Null
 }
 Log "step 5: WRITE CMD_SAVE (E1h) = FFh: the card stores its settings in flash"
-Ctl $Ctl @("pgus-write8", "0xE1", "0xFF") | Out-Null
+Ctl $Ctl @("pgus-write8", "0xE1", "0xFF", $ctrl) | Out-Null
 Log "step 6: 2 s with nothing on the bus (flash erase and write on the card); no CMD_REBOOT, no more card access"
 if (-not $dry) { Start-Sleep -Seconds 2 }
 Log "end: $(if ($SbType) { "SB type $SbType saved" } else { "boot mode $toName saved" }), no freeze. Now shut down Windows, switch the power off at the wall or PSU switch for 30 s, then boot."

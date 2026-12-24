@@ -7,13 +7,9 @@
 # matter: the 765 waits for the host between command and result bytes.
 #
 # What it does:
-#   1. Once per boot (the shared boot marker, same gates as dev_sb_setup.ps1):
-#      init, bridge-iowin 0/3 for 8000-8FFF, cfg5C = E3008340 (as GUS/SB, so
-#      the proven layout is unchanged), cfg60 = E30087F0 (FDC 3F0h-3F7h at
-#      87F0h: 8 ports, fast, alias off; the card decodes 10 address bits and
-#      87F0h & 3FFh = 3F0h), aspm off.  cfg58 is not written.
-#      87F0h, not the old 83F0h: 8380h-83FFh is the IT8888's own DDMA block
-#      under it8888vdma (channel 7 sits at 83F0h).
+#   1. The card setup, if no other script did it in this boot (it8888ctl setup, for
+#      every card).  The FDC's 3F0h-3F7h are at 87F0h: 8380h-83FFh is the
+#      IT8888's own DDMA block; the card decodes 10 address bits.
 #   2. FDC reset, SPECIFY (non-DMA), motor A on, RECALIBRATE twice,
 #      SENSE INTERRUPT after each (polled: the rev 00 board has no IRQ line).
 #   3. READ ID on head 0 and head 1 at 500, 300 and 250 kbps.
@@ -33,13 +29,13 @@
 #   .\dev_fdc_readid.ps1 -Cylinder 4    # READ ID away from track 0
 #   .\dev_fdc_readid.ps1 -DorGate      # DOR bit 3 on, as the September driver did
 #
-# Running it again in the same boot skips setup and repeats only the FDC test.
+# Other card scripts may run before or after it in the same boot.
 
 param(
     [int]$Cylinder = 0,        # physical cylinder for READ ID (after recal; 360K disk in a 1.2M drive: logical x2)
     [switch]$DorGate,          # DOR bit 3 on (1C/0C), as the September driver did; DREQ2 then idles low, ch2 stays masked
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
-    [switch]$KeepAspm,
+    [switch]$KeepAspm,         # accepted, no effect: the setup turns link power saving off
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -157,25 +153,12 @@ if ($isa.Text) { Say $isa.Text }
 $no = Protect-IsaCard $ctl $isa
 if ($no) { Say $no; Finish 1 }
 
-# ---- once-per-boot setup (same gates as dev_sb_setup.ps1) ----
+# ---- once-per-boot setup  ----
 $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o"); $bootType = [int]$bootEv.Properties[0].Value }
 else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o"); $bootType = -1 }
 if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
-if ($bootType -gt 0) {
-    Say "This power-on was a Windows Fast Startup resume (boot type $bootType). Do a full shutdown instead: run  shutdown /s /t 0  then switch off at the wall for 30 s, and boot."
-    Finish 1
-}
-$doSetup = $true
-$what = Get-IsaMark $isa $boot
-if ($what) {
-    if ($what -eq "fdc") { Say "FDC setup already ran this boot; repeating only the FDC test."; $doSetup = $false }
-    else {
-        Say "This boot was already set up for '$what'. A second init + bridge-iowin in one boot froze the PC (2026-12-11). Shut down, power off fully, boot, then run this first."
-        Finish 1
-    }
-}
-
+if (-not $DryRun) { $no = Test-IsaResume $ctl $isa $bootType; if ($no) { Say $no; Finish 1 } }
 Say "> $(Split-Path -Leaf $ctlDev) state"
 if (-not $DryRun) {
     $sr = Invoke-Native $ctlDev @("state"); $sc = $LASTEXITCODE
@@ -185,38 +168,9 @@ if (-not $DryRun) {
     if ($sc -eq 6) { Say "The driver's slow stop is latched. Power off at the wall for 30 s, boot, then run this again."; Finish 1 }
 }
 
-if ($doSetup) {
-    Say "> $(Split-Path -Leaf $ctlDev) alive"
-    if (-not $DryRun) {
-        $ar = Invoke-Native $ctlDev @("alive"); $ac = $LASTEXITCODE
-        if ($ar) { $ar -split "`r?`n" | ForEach-Object { Say "    $_" } }
-        if ($ac -ne 0) { Say "The IT8888 is not answering normally (alive exit $ac). Nothing else was sent. Power off at the wall for 30 s, boot, then run this again."; Finish 1 }
-    }
-    Say "Card setup (first run this boot):"
-    Ctl $ctl @("init") | Out-Null
-    # 2026-12-17: bridge-open finds the bridges above the IT8888 (any root port, IT8893 or ASM1083)
-    # and opens 8000-8FFF where needed; an it8888ctl built before it falls back to the reference machine's addresses.
-    if (Select-String -Path $ctl -SimpleMatch -Quiet "bridge-open") {
-        Ctl $ctl @("bridge-open") | Out-Null
-    } else {
-        Ctl $ctl @("bridge-iowin", "0", "28", "3", "0x8000", "0x8fff") | Out-Null
-        Ctl $ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
-    }
-    Say "Windows: cfg5C = E3008340 (unchanged from the GUS/SB layout), cfg60 = E30087F0 (FDC 3F0h-3F7h at 87F0h). cfg58 is not written."
-    Ctl $ctl @("window", "0x5C", "0x8340", "8") | Out-Null
-    Ctl $ctl @("window", "0x60", "0x87F0", "8") | Out-Null
-    Ctl $ctl @("cfgread", "0x60", "4") | Out-Null
-    if (-not $DryRun) { Set-IsaMark $isa $boot "fdc" }
-    Say "marker: $boot fdc"
-    if (-not $KeepAspm) {
-        Say "> it8888ctl_dev.exe aspm off"
-        if (-not $DryRun) {
-            $r = Invoke-Native $ctlDev @("aspm", "off")
-            $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot' } |
-                ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
-        }
-    }
-}
+$u = Use-IsaSetup $ctl $isa $boot @("fdc") { param($s) Say $s } -DryRun:$DryRun
+if (-not $u.Ok) { Say $u.Why; Finish 1 }
+if (-not $u.Fresh) { Say "Card setup already ran this boot; only the FDC test." }
 
 # ---- FDC test.  No config access from here on. ----
 Say ("--- FDC at 87F0h (DOR gate {0}) ---" -f $(if ($DorGate) {'on'} else {'off'}))
@@ -228,7 +182,7 @@ if ($m0 -eq 0xFF -and (Protect-IsaCard $ctl $isa)) {
     Say "Shut down and power off at the wall for 30 s before anything else."
     Finish 1
 }
-if ($m0 -eq 0xFF) { Say "Nothing answers at 87F4h. Check the card is seated and the window (cfg60) read back E30087F0. Stopping."; Finish 1 }
+if ($m0 -eq 0xFF) { Say "Nothing answers at 87F4h. Check that the card is seated. Stopping."; Finish 1 }
 
 Say "reset: DOR 00 (reset, motors off, DMA/IRQ gate off), CCR 00, DOR 04 (run, no motor, gate off)"
 OutB $DOR 0x00

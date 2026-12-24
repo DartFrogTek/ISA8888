@@ -37,6 +37,12 @@ Check it:
 .\dist\Debug_x64\it8888ctl.exe dumpcfg
 ```
 
+## Sleep and Fast Startup
+
+Turn Fast Startup off: Control Panel, Power Options, "Choose what the power buttons do". With it on, "Shut down" is a kind of hibernation, and the card scripts ask for `recover.ps1` or a complete shutdown (`shutdown /s /t 0`).
+
+In sleep and hibernation the slot loses its power, so the card setup is gone. From version 0.6 the driver notices, refuses every card access (error 1167, `it8888ctl state` says POWER LOST) and sends nothing to the bus. Run `software\testbed\recover.ps1` to set the card up again, or power off. Neither has been tried on the card yet (2026-12-24).
+
 ## Floppy driver
 
 `software/drivers/windows/win10-kmdf/dftfdc` is the separate floppy controller driver used during bring-up. It binds to the same PCI device, so only one of the two can be installed at a time. It is being replaced by a floppy function driver on top of it8888vdma that shows the drive as A: or B:. See its README.

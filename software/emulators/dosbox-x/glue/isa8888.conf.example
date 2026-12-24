@@ -114,3 +114,7 @@ gus = false
 # net           = true
 # net base      = 300
 # net irq       = 3
+#
+# A video card on that same ISA8888 too (dev_gus_doom.ps1 -Video), with the
+# machine and [dos] settings of the VGA card above:
+# video         = true

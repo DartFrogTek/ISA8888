@@ -35,6 +35,7 @@ static void note(uint16_t p)
 }
 /* a third card at 8300h: 32 bytes of memory, never touched while the card's DMA runs */
 static uint8_t nic[32];
+static int nic_wrote;               /* the last access was a write to it */
 static int card_armed;
 static unsigned nic_n, nic_bad;
 static int is_nic(uint16_t p) { return p >= 0x8300u && p < 0x8320u; }
@@ -47,6 +48,7 @@ static int r_rd(void *c, uint16_t p, uint8_t *v)
 {
   int rc;
   note(p);
+  nic_wrote = 0;
   if (is_nic(p)) { nic_note(); *v = nic[p & 31]; last_end = sim.now_us(c); return 0; }
   rc = sim.port_read(c, p, v);
   last_end = sim.now_us(c);
@@ -56,16 +58,20 @@ static int r_wr(void *c, uint16_t p, uint8_t v)
 {
   int rc;
   note(p);
+  nic_wrote = is_nic(p);
   if (is_nic(p)) { nic_note(); nic[p & 31] = v; last_end = sim.now_us(c); return 0; }
   rc = sim.port_write(c, p, v);
   last_end = sim.now_us(c);
   return rc;
 }
-static uint8_t card_mem[64]; /* its memory, at D0000h */
+static uint8_t card_mem[1024]; /* its memory, at D0000h */
+static unsigned big_during_fdc, wr_before_arm;
 static int r_mrd(void *c, uint32_t a, unsigned w, uint8_t *d, uint32_t n)
 {
   (void)w;
   nic_note();
+  nic_wrote = 0;
+  if (fdc_armed && n > 16u) ++big_during_fdc;
   memcpy(d, card_mem + (a - 0xD0000u), n);
   last_end = sim.now_us(c);
   return 0;
@@ -74,6 +80,8 @@ static int r_mwr(void *c, uint32_t a, unsigned w, const uint8_t *d, uint32_t n)
 {
   (void)w;
   nic_note();
+  nic_wrote = 1;
+  if (fdc_armed && n > 16u) ++big_during_fdc;
   memcpy(card_mem + (a - 0xD0000u), d, n);
   last_end = sim.now_us(c);
   return 0;
@@ -95,6 +103,7 @@ static int r_batch(void *c, const isa8888_port_op *o, unsigned n)
 static int r_arm(void *c, unsigned ch, uint32_t off, uint32_t n, uint64_t dl)
 {
   int rc = sim.ddma_arm_read(c, ch, off, n, dl);
+  wr_before_arm += (unsigned)nic_wrote;
   CHECK(off >= ISA8888_DMA_MAX - ISA8888_SHARE_FDC_BUF);
   fdc_armed = rc == 0;
   return rc;
@@ -102,6 +111,7 @@ static int r_arm(void *c, unsigned ch, uint32_t off, uint32_t n, uint64_t dl)
 static int r_arm_start(void *c, unsigned ch, uint32_t n, uint64_t dl)
 {
   int rc = sim.ddma_arm_start(c, ch, n, dl);
+  wr_before_arm += (unsigned)nic_wrote;
   if (rc == 0) __atomic_store_n(&card_armed, 1, __ATOMIC_SEQ_CST);
   return rc;
 }
@@ -142,7 +152,7 @@ static int open_all(int real_time, uint32_t slow_at)
   raw.ddma_arm_read = r_arm; raw.ddma_arm_start = r_arm_start; raw.ddma_finish = r_fin;
   raw.spin_us = real_time ? r_spin : NULL;
   last_end = 0; min_gap = 1000000; fdc_armed = 0; batches = wide = 0; fin_dead = 0;
-  card_armed = 0; nic_n = nic_bad = 0;
+  card_armed = 0; nic_n = nic_bad = 0; big_during_fdc = wr_before_arm = 0; nic_wrote = 0;
   memset(&o, 0, sizeof(o));
   o.fdc_base = 0x87F0; o.lock_ctx = &mx; o.lock = lock_; o.unlock = unlock_;
   if (isa8888_share_open(&sh, &raw, &o, &card, &fdc, err, sizeof(err))) { printf("  share: %s\n", err); ++fails; return -1; }
@@ -290,6 +300,14 @@ static void test_threads(int async)
           CHECK(net.mem_read(net.ctx, 0xD0000u + (uint32_t)(i & 31) * 2u, 2, b, 2) == 0 && memcmp(m, b, 2) == 0);
         }
         if (net.now_us(net.ctx) - t0 > 3000u) ++busy_long;
+        if (i == 5) {               /* a video card's: many bytes in one call */
+          static uint8_t m[800], b[800];
+          unsigned k;
+          for (k = 0; k < sizeof(m); ++k) m[k] = (uint8_t)(ups + k * 3u);
+          CHECK(net.mem_read(net.ctx, 0xD0040u, 4, b, sizeof(b)) == 0);
+          CHECK(net.mem_write(net.ctx, 0xD0040u, 4, m, sizeof(m)) == 0);
+          CHECK(memcmp(m, card_mem + 0x40, sizeof(m)) == 0);
+        }
       }
       raw.sleep_ms(raw.ctx, 1);
     }
@@ -313,6 +331,7 @@ static void test_threads(int async)
          ss.net_accesses, ss.net_during_fdc, ss.net_waits, busy, busy_long);
   CHECK(nic_n == ss.net_accesses && nic_bad == 0 && ss.net_during_fdc > 0);
   CHECK(!async || (ss.net_waits > 0 && busy > 0));
+  CHECK(big_during_fdc == 0 && wr_before_arm == 0);
   CHECK(busy_long * 20u <= ss.net_accesses);
   CHECK(fl_bad == 0 && bad == 0);
   CHECK(st.rule_breaks == 0 && st.accesses_after_stop == 0 && !st.stopped && !ss.stopped);

@@ -51,6 +51,7 @@
 #include "isa8888_vga_sim.h"
 #include "isa8888_picomem_sim.h"
 #include "isa8888core/include/isa8888/it8888_cfg.h" /* window words: core hw/it8888_cfg.c */
+#include "isa8888core/backends/sim/isa8888_fdc_sim.h"
 #include "isa8888core/cards/isa8888_share.h" /* the floppy on this card's ISA8888 */
 
 void Null_Init(Section *sec);
@@ -59,6 +60,7 @@ void Null_Init(Section *sec);
 void ISA8888_FDC_Start(Section_prop *section, const char *slot, const isa8888_backend *side = NULL, unsigned side_base = 0);
 unsigned ISA8888_FDC_Window(Section_prop *section, const isa8888_backend *be, std::string &why);
 void ISA8888_FDC_Refuse(const char *why);
+bool ISA8888_WindowOpen(const isa8888_backend *be, unsigned port, unsigned len, std::string *values);
 void ISA8888_FDC_Stop(void);
 void ISA8888_FDC_ShellReady(Section *);
 void ISA8888_FDC_AddConfig(Section_prop *secprop);
@@ -157,6 +159,7 @@ enum { PM_CONF_BOOT = 82 + 208 }; /* in its shared memory: the "PicoMEM boot" se
    BIOS, as by a PC's: it has the ports and the memory from the start, and
    machine= says which type the guest sees. */
 static struct {
+    isa8888_backend be;       /* the driver, or a view of the share (video = true) */
     std::vector<uint8_t> rom; /* the card's BIOS, read once: served from here, like shadow RAM */
     bool armed = false, on = false;
     bool live = false;        /* C0000-C7FFF is read from the card each time: its type may change while DOSBox-X runs */
@@ -168,6 +171,24 @@ static struct {
     unsigned long long calls = 0;
     unsigned retaken = 0;     /* times DOSBox-X's own video took A0000-BFFFF back */
 } isavga;
+
+/* video = true: a video card on the PicoGUS's ISA8888, next to it.  Its ports
+   have a bridge of their own on a view of the share, as the network card's;
+   the rest is isavga. */
+static struct {
+    isa8888_bridge *br = NULL;
+    isa8888_config cfg;
+    IO_ReadHandleObject rd[ISA8888_MAX_RANGES];
+    IO_WriteHandleObject wr[ISA8888_MAX_RANGES];
+} isavid;
+
+/* backend = sim with card = gus: a simulated PicoGUS and floppy controller
+   (isa8888_fdc_sim), and with video = true a simulated video card. */
+static struct {
+    bool on = false;
+    isa8888_backend cards, video; /* video.ctx NULL = none */
+    unsigned long long video_ports = 0, video_mem = 0;
+} isasim;
 static void isa8888_ram_flush(void);
 static void isa8888_vga_flush(void);
 
@@ -516,6 +537,25 @@ static void isa8888_net_write(Bitu port, Bitu val, Bitu iolen) {
     if (isa.trace_io) { sprintf(m, "NET out %03X w%u = %0*X ...", (unsigned)port, (unsigned)iolen, iolen == 2 ? 4 : 2, (unsigned)val); trace_line(m, false); }
     if (iolen == 2) isa8888_io_write16(isanet.br, (uint16_t)port, (uint16_t)val);
     else isa8888_io_write(isanet.br, (uint16_t)port, (uint8_t)val);
+}
+
+static Bitu isa8888_vid_read(Bitu port, Bitu iolen) {
+    if (!isavid.br) return iolen == 2 ? 0xFFFF : 0xFF;
+    isa8888_vga_flush();
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "VID in  %03X w%u ...", (unsigned)port, (unsigned)iolen); trace_line(m, false); }
+    const Bitu v = iolen == 2 ? (Bitu)isa8888_io_read16(isavid.br, (uint16_t)port) : (Bitu)isa8888_io_read(isavid.br, (uint16_t)port);
+    if (isa.trace_io) { sprintf(m, "VID in  %03X = %0*X", (unsigned)port, iolen == 2 ? 4 : 2, (unsigned)v); trace_line(m, false); }
+    return v;
+}
+
+static void isa8888_vid_write(Bitu port, Bitu val, Bitu iolen) {
+    if (!isavid.br) return;
+    isa8888_vga_flush();
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "VID out %03X w%u = %0*X ...", (unsigned)port, (unsigned)iolen, iolen == 2 ? 4 : 2, (unsigned)val); trace_line(m, false); }
+    if (iolen == 2) isa8888_io_write16(isavid.br, (uint16_t)port, (uint16_t)val);
+    else isa8888_io_write(isavid.br, (uint16_t)port, (uint8_t)val);
 }
 
 /* ---- the card's memory ---- */
@@ -928,11 +968,12 @@ static ISA8888VgaRomHandler isa8888_vga_rom;
 static void isa8888_vga_take(void) {
     isavga.armed = false;
     isavga.on = true;
-    for (int i = 0; i < isa.cfg.n_ranges; i++) {
-        const isa8888_port_range &r = isa.cfg.ranges[i];
+    const isa8888_config &cfg = isavid.br ? isavid.cfg : isa.cfg;
+    for (int i = 0; i < cfg.n_ranges; i++) {
+        const isa8888_port_range &r = cfg.ranges[i];
         const Bitu count = (Bitu)(r.guest_last - r.guest_first) + 1u;
-        isa.rd[i].Install(r.guest_first, isa8888_port_read, IO_MB | IO_MW, count);
-        isa.wr[i].Install(r.guest_first, isa8888_port_write, IO_MB | IO_MW, count);
+        (isavid.br ? isavid.rd : isa.rd)[i].Install(r.guest_first, isavid.br ? isa8888_vid_read : isa8888_port_read, IO_MB | IO_MW, count);
+        (isavid.br ? isavid.wr : isa.wr)[i].Install(r.guest_first, isavid.br ? isa8888_vid_write : isa8888_port_write, IO_MB | IO_MW, count);
     }
     MEM_SetPageHandler(0xA0, 32, &isa8888_vga_pages);
     PAGING_ClearTLB();
@@ -953,7 +994,7 @@ static void isa8888_vga_tick(void) {
 }
 
 static void isa8888_vga_map(void) {
-    isamem.be = isa.be;
+    isamem.be = isavga.be;
     isamem.reads = isamem.writes = isamem.failed = 0;
     isamem.on = true;
     isavga.wn = 0;
@@ -971,20 +1012,44 @@ static bool isa8888_vga_crtc(uint16_t alias, uint16_t index) {
     const uint16_t p = (uint16_t)(alias + 0x400u + index);
     bool ok = true;
     uint8_t old = 0;
-    if (isa.be.port_write(isa.be.ctx, p, 0x0F) != 0 || isa.be.port_read(isa.be.ctx, (uint16_t)(p + 1u), &old) != 0) return false;
+    if (isavga.be.port_write(isavga.be.ctx, p, 0x0F) != 0 || isavga.be.port_read(isavga.be.ctx, (uint16_t)(p + 1u), &old) != 0) return false;
     for (int i = 0; i < 2 && ok; ++i) {
         const uint8_t b = i ? 0x2A : 0x15;
         uint8_t got = 0xFF;
-        ok = isa.be.port_write(isa.be.ctx, (uint16_t)(p + 1u), b) == 0 && isa.be.port_read(isa.be.ctx, (uint16_t)(p + 1u), &got) == 0 && got == b;
+        ok = isavga.be.port_write(isavga.be.ctx, (uint16_t)(p + 1u), b) == 0 && isavga.be.port_read(isavga.be.ctx, (uint16_t)(p + 1u), &got) == 0 && got == b;
     }
-    isa.be.port_write(isa.be.ctx, (uint16_t)(p + 1u), old);
+    isavga.be.port_write(isavga.be.ctx, (uint16_t)(p + 1u), old);
     return ok;
+}
+
+/* The card's ports in the port block.  Real 3B0-3DF + alias is in the IT8888's
+   DMA registers (8380-83FF).  A card that decodes 10 address bits also answers
+   400h higher, as the floppy controller does at 87F0.  46E8 and 102: the VGA's
+   enable ports, by their low 10 bits. */
+static std::string isa8888_vga_ports(uint16_t alias) {
+    char tmp[80];
+    sprintf(tmp, "3b0-3bb:%x,3bf:%x,3c0-3df:%x,46e8:%x,102:%x", (unsigned)alias + 0x7B0u, (unsigned)alias + 0x7BFu, (unsigned)alias + 0x7C0u,
+            (unsigned)alias + 0x6E8u, (unsigned)alias + 0x502u);
+    return tmp;
+}
+
+/* Are the windows for them open?  Config reads through the driver itself. */
+static bool isa8888_vga_windows(uint16_t alias, const char *setup, std::string &why) {
+    static const struct { uint16_t port, len; } need[4] = { { 0x7B0, 16 }, { 0x7C0, 32 }, { 0x6E8, 8 }, { 0x500, 8 } };
+    std::string values;
+    for (int i = 0; i < 4 && !isa.sim; ++i)
+        if (!ISA8888_WindowOpen(&isa.be, alias + need[i].port, need[i].len, &values)) {
+            char m[80];
+            sprintf(m, "the port window %04X-%04X is not open (", (unsigned)alias + need[i].port, (unsigned)alias + need[i].port + need[i].len - 1u);
+            why = m + values + "): run " + setup + " after a full power-off";
+            return false;
+        }
+    return true;
 }
 
 /* Reads and checks the card's BIOS.  false: why says what is wrong, and the
    guest keeps DOSBox-X's own video. */
-static bool isa8888_vga_start(uint16_t alias, bool copy, std::string &why) {
-    static const struct { uint8_t reg, log2; uint16_t port; } win[4] = { { 0x5C, 4, 0x7B0 }, { 0x60, 5, 0x7C0 }, { 0x64, 3, 0x6E8 }, { 0x68, 3, 0x500 } };
+static bool isa8888_vga_start(uint16_t alias, bool copy, const char *setup, std::string &why) {
     char m[260];
     uint8_t h[4] = { 0, 0, 0, 0 };
     const bool mono = machine == MCH_HERC || machine == MCH_MDA;
@@ -992,23 +1057,14 @@ static bool isa8888_vga_start(uint16_t alias, bool copy, std::string &why) {
         why = "set machine in [dosbox]: cga for a VGA, EGA or CGA card, or hercules, mda or tandy";
         return false;
     }
-    if (isa.be.mem_read == NULL || isa.be.mem_write == NULL) {
-        why = "ISA memory is not open: run software\\testbed\\card_memory.ps1 -Vga after a full power-off (needs driver 0.5)";
+    if (isavga.be.mem_read == NULL || isavga.be.mem_write == NULL) {
+        why = std::string("ISA memory is not open: run ") + setup + " after a full power-off (needs driver 0.5)";
         return false;
-    }
-    for (int i = 0; i < 4 && !isa.sim; ++i) {
-        uint32_t c = 0;
-        if (isa8888_win32_cfg_read(&isa.be, win[i].reg, &c) != 0 ||
-            !isa8888_cfg_pos_matches(c, (uint16_t)(alias + win[i].port), win[i].log2)) {
-            sprintf(m, "the port windows are not open (cfg%02X = %08X): run software\\testbed\\card_memory.ps1 -Vga after a full power-off", win[i].reg, (unsigned)c);
-            why = m;
-            return false;
-        }
     }
     std::vector<uint8_t> pages;
     for (unsigned p = 0xC0; p < 0xC8; ++p) pages.push_back((uint8_t)p);
     if (!isa8888_mem_dos_clear(pages, why)) return false;
-    if (isa.be.mem_read(isa.be.ctx, 0xC0000u, 1, h, 4) != 0) {
+    if (isavga.be.mem_read(isavga.be.ctx, 0xC0000u, 1, h, 4) != 0) {
         why = "the card's memory could not be read";
         return false;
     }
@@ -1034,7 +1090,7 @@ static bool isa8888_vga_start(uint16_t alias, bool copy, std::string &why) {
     if (machine != MCH_CGA) LOG_MSG("ISA8888: WARNING: the card has a BIOS, so it is a VGA or EGA type, not what machine = asks for. Change its type first (dev_vga.ps1 -Type)");
     isavga.rom.assign(len, 0xFF);
     uint8_t sum = 0;
-    if (isa.be.mem_read(isa.be.ctx, 0xC0000u, 1, isavga.rom.data(), len) != 0) {
+    if (isavga.be.mem_read(isavga.be.ctx, 0xC0000u, 1, isavga.rom.data(), len) != 0) {
         why = "the card's BIOS could not be read";
         return false;
     }
@@ -1049,7 +1105,7 @@ static bool isa8888_vga_start(uint16_t alias, bool copy, std::string &why) {
     for (uint8_t i = 2; i <= 4 && !color && !gray; i += 2) { /* an EGA's index does not read back, but its CRTC does */
         uint8_t got = 0xFF;
         const uint16_t p = (uint16_t)(alias + 0x7C4u);
-        if (isa.be.port_write(isa.be.ctx, p, i) != 0 || isa.be.port_read(isa.be.ctx, p, &got) != 0 || got == 0xFF || (got & 7) != i) {
+        if (isavga.be.port_write(isavga.be.ctx, p, i) != 0 || isavga.be.port_read(isavga.be.ctx, p, &got) != 0 || got == 0xFF || (got & 7) != i) {
             sprintf(m, "the card does not answer its ports at %04X-%04X (wrote %02X, read %02X): it decodes all 16 address bits, or it is switched off (card_memory.ps1 -Vga switches it on)",
                     (unsigned)alias + 0x7B0u, (unsigned)alias + 0x7DFu, i, got);
             why = m;
@@ -1182,6 +1238,7 @@ static void isa8888_tick_handler(void) {
     isa8888_pm_tick();
     isa8888_tick(isa.br);
     if (isanet.br) isa8888_tick(isanet.br);
+    if (isavid.br) isa8888_tick(isavid.br);
     if (!isa.dead_reported && isa8888_is_dead(isa.br)) {
         isa.dead_reported = true;
         LOG_MSG("ISA8888: bridge disabled. Close DOSBox-X and reboot before using the card again.");
@@ -1207,6 +1264,10 @@ static void isa8888_stop(void) {
     isanet.rd.Uninstall();
     isanet.wr.Uninstall();
     isa8888_mem_stop();
+    for (int i = 0; i < ISA8888_MAX_RANGES; i++) {
+        isavid.rd[i].Uninstall();
+        isavid.wr[i].Uninstall();
+    }
     if (isa.tick_added) {
         TIMER_DelTickHandler(isa8888_tick_handler);
         isa.tick_added = false;
@@ -1250,6 +1311,14 @@ static void isa8888_close_bridge(void) {
         isa8888_net_report(isanet.br, st);
         isa8888_destroy(isanet.br); /* stops the NIC */
         isanet.br = NULL;
+    }
+    if (isavid.br) {
+        isa8888_stats st;
+        isa8888_get_stats(isavid.br, &st);
+        LOG_MSG("ISA8888: video card: %llu port reads, %llu port writes, slowest %u us",
+                (unsigned long long)st.port_reads, (unsigned long long)st.port_writes, (unsigned)st.io_us_max);
+        isa8888_destroy(isavid.br);
+        isavid.br = NULL;
     }
     if (isa.share) ISA8888_FDC_Stop(); /* from atexit it can still be open: it uses isa.be */
     if (isa.br) {
@@ -1399,12 +1468,23 @@ static void isa8888_close_bridge(void) {
                 (unsigned)hs.card_wait_max_ms, (unsigned)hs.fdc_waits, (unsigned)hs.card_during_fdc, (unsigned)hs.paced,
                 (unsigned)hs.guard_reads, hs.stopped ? "; CARD ACCESS STOPPED" : "");
         if (hs.net_accesses)
-            LOG_MSG("ISA8888: the network card on the same ISA8888: %u port accesses, %u network accesses while the floppy's DMA ran, %u waited for a PicoGUS upload",
+            LOG_MSG("ISA8888: the network or video card on the same ISA8888: %u accesses, %u of them while the floppy's DMA ran, %u waited for a PicoGUS upload",
                     (unsigned)hs.net_accesses, (unsigned)hs.net_during_fdc, (unsigned)hs.net_waits);
         isa8888_share_close(isa.share);
         isa.share = NULL;
         delete isa.share_mx;
         isa.share_mx = NULL;
+    }
+    if (isa.backend_open && isasim.on) {
+        isa8888_fdc_sim_stats fs;
+        isa8888_fdc_sim_get_stats(&isasim.cards, &fs);
+        LOG_MSG("ISA8888: SIM PicoGUS and floppy: %u uploads, %u PicoGUS accesses (%u while the floppy's DMA ran), %u sectors read; video card: %llu port and %llu memory calls; %u rule breaks%s%s",
+                (unsigned)fs.gus_uploads, (unsigned)fs.gus_accesses, (unsigned)fs.gus_while_fdc, (unsigned)fs.sectors_moved,
+                isasim.video_ports, isasim.video_mem, (unsigned)fs.rule_breaks, fs.rule_breaks ? ": " : "", fs.first_break);
+        isa8888_fdc_sim_close(&isasim.cards);
+        if (isasim.video.ctx) isa8888_vga_sim_close(&isasim.video);
+        isasim.on = false;
+        isa.backend_open = false;
     }
     if (isa.backend_open && isa.sim && isa.cfg.card == ISA8888_CARD_VGA) {
         isa8888_vga_sim_close(&isa.be);
@@ -1496,6 +1576,7 @@ static void isa8888_atexit(void) {
    session keeps its DMA channel armed from start to end, and an NE2000 must
    have no config cycle, which every floppy DMA needs. */
 static bool isa8888_start_floppy_too(Section_prop *section, int kind, const std::string &slot, const std::string &fdc_slot) {
+    if (kind == ISA8888_CARD_GUS && std::string(section->Get_string("backend")) == "sim") return true; /* on the simulated card's ISA8888 */
 #ifndef ISA8888_NO_DRIVER
     if (std::string(section->Get_string("backend")) != "sim") {
         isa8888_card_id main_id, fdc_id;
@@ -1524,15 +1605,80 @@ static bool isa8888_start_floppy_too(Section_prop *section, int kind, const std:
 static void share_lock(void *m) { ((std::mutex *)m)->lock(); }
 static void share_unlock(void *m) { ((std::mutex *)m)->unlock(); }
 
+/* ---- backend = sim, card = gus ---- */
+
+static bool sim_is_video(uint16_t p) {
+    const unsigned q = p & 0x3FFu;
+    return isasim.video.ctx && ((q >= 0x3B0u && q < 0x3E0u) || (q & ~7u) == 0x2E8u || (q & ~7u) == 0x100u);
+}
+static int sim_rd(void *, uint16_t p, uint8_t *v) {
+    if (!sim_is_video(p)) return isasim.cards.port_read(isasim.cards.ctx, p, v);
+    ++isasim.video_ports;
+    return isasim.video.port_read(isasim.video.ctx, p, v);
+}
+static int sim_wr(void *, uint16_t p, uint8_t v) {
+    if (!sim_is_video(p)) return isasim.cards.port_write(isasim.cards.ctx, p, v);
+    ++isasim.video_ports;
+    return isasim.video.port_write(isasim.video.ctx, p, v);
+}
+static int sim_rd16(void *c, uint16_t p, uint16_t *v) {
+    uint8_t a = 0, b = 0;
+    if (sim_rd(c, p, &a) != 0 || sim_rd(c, (uint16_t)(p + 1u), &b) != 0) return -1;
+    *v = (uint16_t)(a | b << 8);
+    return 0;
+}
+static int sim_wr16(void *c, uint16_t p, uint16_t v) {
+    return sim_wr(c, p, (uint8_t)v) != 0 || sim_wr(c, (uint16_t)(p + 1u), (uint8_t)(v >> 8)) != 0 ? -1 : 0;
+}
+static int sim_mrd(void *, uint32_t a, unsigned w, uint8_t *d, uint32_t n) { ++isasim.video_mem; return isasim.video.mem_read(isasim.video.ctx, a, w, d, n); }
+static int sim_mwr(void *, uint32_t a, unsigned w, const uint8_t *d, uint32_t n) { ++isasim.video_mem; return isasim.video.mem_write(isasim.video.ctx, a, w, d, n); }
+static void sim_spin(void *c, uint32_t us) {
+    const uint64_t t = isa.be.now_us(c);
+    while (isa.be.now_us(c) - t < us) {}
+}
+
+/* The simulated PicoGUS and floppy controller, and the video card if asked. */
+static bool isa8888_sim_cards_open(Section_prop *section, uint16_t gus_base, const isa8888_vga_sim_opts *vo) {
+    char err[200] = "";
+    isa8888_fdc_sim_opts so;
+    memset(&so, 0, sizeof(so));
+    const std::string image = section->Get_string("fdc image");
+    const std::vector<uint8_t> blank(368640, 0);
+    if (!image.empty()) so.image = image.c_str();
+    else { so.data = blank.data(); so.data_len = (uint32_t)blank.size(); }
+    so.gus_base = gus_base;
+    so.real_time = 1;
+    if (isa8888_fdc_sim_open(&isasim.cards, &so, err, sizeof(err)) != 0) {
+        LOG_MSG("ISA8888: %s", err);
+        return false;
+    }
+    memset(&isasim.video, 0, sizeof(isasim.video));
+    if (vo && isa8888_vga_sim_open(&isasim.video, vo) != 0) isasim.video.ctx = NULL;
+    isasim.video_ports = isasim.video_mem = 0;
+    isasim.on = true;
+    isa.be = isasim.cards;
+    isa.be.port_read = sim_rd;
+    isa.be.port_write = sim_wr;
+    isa.be.port_read16 = sim_rd16;
+    isa.be.port_write16 = sim_wr16;
+    isa.be.spin_us = sim_spin;
+    if (isasim.video.ctx) { isa.be.mem_read = sim_mrd; isa.be.mem_write = sim_mwr; }
+    return true;
+}
+
 /* The floppy controller on the card's own ISA8888: splits the open driver in
    two, one side for the bridge (card) and one for the floppy reader.  false:
-   no floppy (ISAFLOP says why), and the card has the driver to itself. */
-static bool isa8888_share_start(Section_prop *section, isa8888_backend *card) {
+   no floppy (ISAFLOP says why), and the card has the driver to itself.
+   floppy = false: for the video card alone.  The module's reads of the floppy
+   controller's status port are harmless with none there, and the setup for the
+   video card has the window open. */
+static bool isa8888_share_start(Section_prop *section, isa8888_backend *card, uint16_t alias, bool floppy) {
     std::string why;
     char err[200] = "";
     isa8888_backend side;
     isa8888_share_opts o;
-    const unsigned base = ISA8888_FDC_Window(section, &isa.be, why);
+    unsigned base = alias + 0x7F0u;
+    if (floppy && !isa.sim) base = ISA8888_FDC_Window(section, &isa.be, why);
     if (base == 0) {
         ISA8888_FDC_Refuse(why.c_str());
         return false;
@@ -1543,11 +1689,13 @@ static bool isa8888_share_start(Section_prop *section, isa8888_backend *card) {
     o.lock = share_lock;
     o.unlock = share_unlock;
     if (isa8888_share_open(&isa.share, &isa.be, &o, card, &side, err, sizeof(err)) != 0) {
-        ISA8888_FDC_Refuse(err);
+        if (floppy) ISA8888_FDC_Refuse(err);
+        else LOG_MSG("ISA8888: %s", err);
         delete isa.share_mx;
         isa.share_mx = NULL;
         return false;
     }
+    if (!floppy) return true;
     trace_line("the floppy controller shares this ISA8888: DMA in turn");
     LOG_MSG("ISA8888: the PicoGUS and the floppy controller share this ISA8888: their DMA runs in turn");
     ISA8888_FDC_Start(section, "", &side, base);
@@ -1560,10 +1708,10 @@ static uint16_t isa8888_net_port(Section_prop *section, const char *name, unsign
 }
 
 /* net = true, after isa8888_share_start: the NE2000 through the share's third
-   view.  Its window is cfg68.  Without one the other two run on. */
+   view.  Without its window the others run on. */
 static void isa8888_net_start(Section_prop *section, uint16_t alias, const isa8888_host &host) {
     char ports[32];
-    uint32_t c68 = 0;
+    std::string values;
     isa8888_backend be;
     isa8888_config_defaults(&isanet.cfg, ISA8888_CARD_NE2K);
     isanet.cfg.base = isa8888_net_port(section, "net base", 0x300);
@@ -1576,10 +1724,13 @@ static void isa8888_net_start(Section_prop *section, uint16_t alias, const isa88
         LOG_MSG("ISA8888: net irq and irq are both %d: each card needs its own. No network card.", isanet.cfg.irq);
         return;
     }
-    if (isa8888_win32_cfg_read(&isa.be, 0x68, &c68) != 0 ||
-        !isa8888_cfg_pos_matches(c68, (uint16_t)(alias + isanet.cfg.base), 5)) {
-        LOG_MSG("ISA8888: the network card's window is not open (cfg68 = %08X, not E500%04X): set all three cards up once this boot "
-                "(dev_gus_doom.ps1 -Net). No network card.", (unsigned)c68, (unsigned)(alias + isanet.cfg.base));
+    if (isa.sim) {
+        LOG_MSG("ISA8888: backend=sim has no simulated network card");
+        return;
+    }
+    if (!ISA8888_WindowOpen(&isa.be, alias + isanet.cfg.base, 32, &values)) {
+        LOG_MSG("ISA8888: the network card's window %04X is not open (%s): set all the cards up once this boot "
+                "(dev_gus_doom.ps1 -Net). No network card.", (unsigned)(alias + isanet.cfg.base), values.c_str());
         return;
     }
     sprintf(ports, "%x-%x", (unsigned)isanet.cfg.base, (unsigned)isanet.cfg.base + 0x1Fu);
@@ -1606,6 +1757,31 @@ static void isa8888_net_start(Section_prop *section, uint16_t alias, const isa88
             (unsigned)(alias + isanet.cfg.base), (unsigned)(alias + isanet.cfg.base) + 0x1Fu);
 }
 
+/* video = true, after isa8888_share_start and before DOSBox-X's BIOS looks for
+   a video BIOS.  Without it DOSBox-X's own video stays and the rest runs on. */
+static void isa8888_video_start(Section_prop *section, uint16_t alias, const isa8888_host &host) {
+    std::string why;
+    isa8888_config_defaults(&isavid.cfg, ISA8888_CARD_VGA);
+    isavid.cfg.irq = isavid.cfg.dma = -1;
+    isa8888_share_net(isa.share, &isavga.be);
+    if (isa8888_config_parse_ports(&isavid.cfg, isa8888_vga_ports(alias).c_str(), alias) != 0) why = "bad port list";
+    else if (isa8888_vga_start(alias, section->Get_bool("bios copy"), "dev_gus_doom.ps1 -Video", why)) {
+        isavid.br = isa8888_create(&isavid.cfg, &isavga.be, &host);
+        if (isavid.br == NULL) {
+            why = "could not create its bridge";
+            isamem.on = false;
+            isa8888_vga_stop();
+        }
+    }
+    if (!why.empty()) {
+        LOG_MSG("ISA8888: video card not used: %s. DOSBox-X's own video stays.", why.c_str());
+        trace_line("video: not used, DOSBox-X's own video stays");
+        return;
+    }
+    if (isavga.no_bios) isa8888_vga_take();
+    LOG_MSG("ISA8888: video card on the same ISA8888: guest ports 3B0-3DF -> real %04X-%04X", (unsigned)alias + 0x7B0u, (unsigned)alias + 0x7DFu);
+}
+
 static void isa8888_start(Section *sec) {
     Section_prop *section = static_cast<Section_prop *>(sec);
     if (!section->Get_bool("enabled")) return;
@@ -1625,6 +1801,11 @@ static void isa8888_start(Section *sec) {
     else if (card == "vga") kind = ISA8888_CARD_VGA;
     else if (card != "generic" && card != "picomem") LOG_MSG("ISA8888: unknown card '%s', using generic", card.c_str());
     const bool share = section->Get_bool("floppy") && isa8888_start_floppy_too(section, kind, slot, fdc_slot);
+    bool video = section->Get_bool("video");
+    if (video && kind != ISA8888_CARD_GUS) {
+        if (kind != ISA8888_CARD_VGA) LOG_MSG("ISA8888: video = true needs card = gus (a video card alone: card = vga). DOSBox-X's own video stays.");
+        video = false;
+    }
 
     isa8888_config_defaults(&isa.cfg, kind);
     const unsigned base = (unsigned)section->Get_hex("base");
@@ -1730,10 +1911,8 @@ static void isa8888_start(Section *sec) {
         else if (kind == ISA8888_CARD_NE2K)
             /* registers 00-0F, data port 10-17, reset port 18-1F */
             sprintf(tmp, "%x-%x", isa.cfg.base, isa.cfg.base + 0x1F);
-        else if (isapm.on)
-            strcpy(tmp, "2a0-2af,300-31f"); /* its commands, its EMS registers (2A8h) and its network card */
         else
-            tmp[0] = 0; /* vga: below, it needs the alias */
+            tmp[0] = 0; /* vga, picomem: below, they need the alias */
         ports = tmp;
     }
     char err[400];   /* 2026-12-14: room for the busy / abandoned-arm messages */
@@ -1770,9 +1949,12 @@ static void isa8888_start(Section *sec) {
         po.floppy = pflop.c_str();
         const std::string pcfg = section->Get_string("sim picomem config");
         po.config = pcfg.c_str();
-        if (isapm.on ? isa8888_picomem_sim_open(&isa.be, &po) != 0 : kind == ISA8888_CARD_VGA ? isa8888_vga_sim_open(&isa.be, &vo) != 0 :
+        /* the sim's alias is 8000h unless set */
+        const unsigned long sim_alias = alias_auto ? 0x8000ul : strtoul(alias_s.c_str(), NULL, 16);
+        if (kind == ISA8888_CARD_GUS ? !isa8888_sim_cards_open(section, (uint16_t)(sim_alias + isa.cfg.base), video ? &vo : NULL) :
+            isapm.on ? isa8888_picomem_sim_open(&isa.be, &po) != 0 : kind == ISA8888_CARD_VGA ? isa8888_vga_sim_open(&isa.be, &vo) != 0 :
             kind != ISA8888_CARD_SB || isa8888_sim_open(&isa.be, &so) != 0) {
-            LOG_MSG("ISA8888: backend=sim is for card=sb, vga and picomem only. Bridge not started.");
+            LOG_MSG("ISA8888: backend=sim is for card=gus, sb, vga and picomem only. Bridge not started.");
             return;
         }
         isa.backend_open = true;
@@ -1811,22 +1993,24 @@ static void isa8888_start(Section *sec) {
             ok = isa8888_win32_alias(&isa.be, &alias) == 0 && ISA8888_ALIAS_VALID(alias);
             if (!ok) LOG_MSG("ISA8888: alias=auto: could not ask the driver for its alias block. Set alias=<hex>. Bridge not started.");
         }
-        /* Real 3B0-3DF + alias is in the IT8888's DMA registers (8380-83FF).  A
-           card that decodes 10 address bits also answers 400h higher, as the
-           floppy controller does at 87F0.  46E8 and 102: the VGA's enable ports,
-           by their low 10 bits. */
-        if (ok && kind == ISA8888_CARD_VGA && ports.empty()) {
-            char tmp[80];
-            sprintf(tmp, "3b0-3bb:%x,3bf:%x,3c0-3df:%x,46e8:%x,102:%x", (unsigned)alias + 0x7B0u, (unsigned)alias + 0x7BFu, (unsigned)alias + 0x7C0u,
-                    (unsigned)alias + 0x6E8u, (unsigned)alias + 0x502u);
+        if (ok && isapm.on && ports.empty()) {
+            /* its commands and EMS registers (2A8h), 400h higher in the setup's window (core setup.h), and its network card */
+            char tmp[40];
+            sprintf(tmp, "2a0-2af:%x,300-31f", (unsigned)alias + 0x6A0u);
             ports = tmp;
         }
+        if (ok && kind == ISA8888_CARD_VGA && ports.empty()) ports = isa8888_vga_ports(alias);
         if (ok && isa8888_config_parse_ports(&isa.cfg, ports.c_str(), alias) != 0) ok = false;
         if (ok && isa.cfg.n_ranges == 0) ok = false;
         if (!ok) {
             LOG_MSG("ISA8888: bad or empty port list '%s' (alias %04X), bridge not started", ports.c_str(), (unsigned)alias);
             if (isa.backend_open) {
-                if (isa.sim && isapm.on) isa8888_picomem_sim_close(&isa.be);
+                if (isasim.on) {
+                    isa8888_fdc_sim_close(&isasim.cards);
+                    if (isasim.video.ctx) isa8888_vga_sim_close(&isasim.video);
+                    isasim.on = false;
+                }
+                else if (isa.sim && isapm.on) isa8888_picomem_sim_close(&isa.be);
                 else if (isa.sim && kind == ISA8888_CARD_VGA) isa8888_vga_sim_close(&isa.be);
                 else if (isa.sim) isa8888_sim_close(&isa.be);
                 else isa8888_win32_close(&isa.be);
@@ -1880,10 +2064,12 @@ static void isa8888_start(Section *sec) {
            works there.  Speed 0 (subtractive) is not a positive window: refused. */
         /* 2026-12-18: the windows sit in the alias block (8000h unless init moved it).
            The window values and the match: core it8888_cfg (isa8888_cfg_pos_*). */
+        /* 2026-12-24: `it8888ctl setup` opens both ranges in larger windows for the other
+           cards too, still in cfg5C and cfg60 with cfg58 as it was. */
         const uint16_t b5c = (uint16_t)(alias + 0x340u), b60 = (uint16_t)(alias + 0x220u);
-        if (!rd || c58 == 0xFFFFFFFFu || !isa8888_cfg_pos_matches(c5c, b5c, 3) || !isa8888_cfg_pos_matches(c60, b60, 4) ||
+        if (!rd || c58 == 0xFFFFFFFFu || !isa8888_cfg_pos_covers(c5c, b5c, 8) || !isa8888_cfg_pos_covers(c60, b60, 16) ||
             ((c58 & ISA8888_POS_IO_ENABLE) && (c58 & ~ISA8888_POS_IO_SPEED_MASK) == isa8888_cfg_pos_decode(b60, 4, 0, 0))) {
-            LOG_MSG("ISA8888: %s is not the proven SB layout (cfg5C E3008340, cfg60 E4008220 or their slow forms A3.., A4.., 8220h not in cfg58). "
+            LOG_MSG("ISA8888: %s is not the proven SB layout (cfg5C E3008340, cfg60 E4008220, larger windows with these ports or their slow forms, 8220h not in cfg58). "
                     "Run dev_sb_setup.ps1 once after a full power-on. Bridge not started: no SB in this session.", msg + 4);
             trace_line("SB: window layout refused, bridge not started");
             isa8888_win32_close(&isa.be);
@@ -1929,7 +2115,10 @@ static void isa8888_start(Section *sec) {
     }
 
     std::string vga_why;
-    if (kind == ISA8888_CARD_VGA && !isa8888_vga_start(alias, section->Get_bool("bios copy"), vga_why)) {
+    const char *const vga_setup = "software\\testbed\\card_memory.ps1 -Vga";
+    if (kind == ISA8888_CARD_VGA) isavga.be = isa.be;
+    if (kind == ISA8888_CARD_VGA && (!isa8888_vga_windows(alias, vga_setup, vga_why) ||
+                                     !isa8888_vga_start(alias, section->Get_bool("bios copy"), vga_setup, vga_why))) {
         LOG_MSG("ISA8888: VGA card not used: %s. DOSBox-X's own video stays.", vga_why.c_str());
         trace_line("VGA: not used, DOSBox-X's own video stays");
         isa8888_stop();
@@ -1949,7 +2138,12 @@ static void isa8888_start(Section *sec) {
     if (kind == ISA8888_CARD_GUS && isa.cfg.gus_async && isa.cfg.gus_upload_ddma && isa.cfg.dma >= 0) upl_start();
 
     isa8888_backend be = isa.be;
-    const bool shared = share && isa8888_share_start(section, &be);
+    /* the config reads come before the floppy can start */
+    if (video && !isa8888_vga_windows(alias, "dev_gus_doom.ps1 -Video", vga_why)) {
+        LOG_MSG("ISA8888: video card not used: %s. DOSBox-X's own video stays.", vga_why.c_str());
+        video = false;
+    }
+    const bool shared = (share || video) && isa8888_share_start(section, &be, alias, share);
     trace_line("creating the bridge (allocates the DMA buffer if DMA is on)");
     isa.br = isa8888_create(&isa.cfg, &be, &host);
     if (isa.br == NULL) {
@@ -1992,10 +2186,11 @@ static void isa8888_start(Section *sec) {
     }
     if (section->Get_bool("net")) {
         if (shared) isa8888_net_start(section, alias, host);
-        else LOG_MSG("ISA8888: net = true needs card=gus with floppy = true and all three cards on one ISA8888. No network card.");
+        else LOG_MSG("ISA8888: net = true needs card=gus with floppy = true or video = true, and all of them on one ISA8888. No network card.");
     }
-    if (kind != ISA8888_CARD_VGA) isa8888_mem_start(section, kind, shared);
-    else if (*section->Get_string("memory")) LOG_MSG("ISA8888: memory = is not used with card = vga: its memory and BIOS are always A0000-C7FFF");
+    if (video && shared) isa8888_video_start(section, alias, host);
+    if (kind != ISA8888_CARD_VGA && !video) isa8888_mem_start(section, kind, shared);
+    else if (*section->Get_string("memory")) LOG_MSG("ISA8888: memory = is not used with a video card: its memory and BIOS are always A0000-C7FFF");
     if (isapm.on) LOG_MSG("ISA8888: PicoMEM at 2A0h, IRQ %d%s", isapm.irq, isapm.irr && isamem.on ? "" : " (not in use)");
     else LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
             kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ?
@@ -2064,8 +2259,13 @@ void ISA8888_AddConfigSection(void) {
                     "(both on one backplane). The fdc ... settings apply.");
 
     Pbool = secprop->Add_bool("net", Property::Changeable::OnlyAtStart, false);
-    Pbool->Set_help("With card=gus and the floppy on one ISA8888: also an NE2000 network card on the same\n"
-                    "backplane. Its IT8888 window must be set up (dev_gus_doom.ps1 -Net does it).");
+    Pbool->Set_help("With card=gus and the floppy or a video card on one ISA8888: also an NE2000 network\n"
+                    "card on the same backplane. Its IT8888 window must be set up (dev_gus_doom.ps1 -Net does it).");
+    Pbool = secprop->Add_bool("video", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("With card=gus: also a video card on the same ISA8888 (a backplane), as with card=vga: the\n"
+                    "picture is on its own monitor. Needs machine=cga for a VGA, EGA or CGA card (else hercules,\n"
+                    "mda or tandy), and umb=false, ems=false and private area in umb=false in [dos]. Its windows\n"
+                    "must be set up (dev_gus_doom.ps1 -Video does it).");
     Phex = secprop->Add_hex("net base", Property::Changeable::OnlyAtStart, 0);
     Phex->Set_help("net = true: the network card's base port (0 = 300).");
     Pint = secprop->Add_int("net irq", Property::Changeable::OnlyAtStart, 3);
@@ -2136,6 +2336,8 @@ void ISA8888_AddConfigSection(void) {
                           "sim     a simulated SB card (card=sb only): the driver is never opened and no\n"
                           "        port is touched. For testing the bridge with a game, no hardware.\n"
                           "        With card=vga: a simulated VGA card that draws nothing.\n"
+                          "        With card=gus: a PicoGUS that takes uploads and plays nothing, a floppy controller with\n"
+                          "        fdc image as its disk, and with video=true the simulated video card.\n"
                           "        With card=picomem: a simulated PicoMEM with a floppy image.\n"
                           "        With card=fdc: a simulated FDC and drive holding 'fdc image'.");
     }

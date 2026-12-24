@@ -7,13 +7,8 @@
 # DMA).  It only uses it8888ctl `in` / `out`.
 #
 # What it does:
-#   1. Once per boot (the shared boot marker, same gates as dev_fdc_readid.ps1):
-#      init, bridge-iowin 0/3 for 8000-8FFF, cfg5C = E3008340 and
-#      cfg60 = E30087F0 (unchanged from the FDC layout, so the DTK card keeps
-#      working if it is still in), and the new window
-#      cfg64 = E5008xxx: NE2000 base..base+1Fh (32 ports, fast, alias off).
-#      The card decodes 10 address bits, so 8300h & 3FFh = 300h.
-#      cfg58 is not written.  aspm off.
+#   1. The card setup, if no other script did it in this boot (it8888ctl setup, for
+#      every card).  The card decodes 10 address bits, so 8300h & 3FFh = 300h.
 #   2. Read-only look at page 0 registers 00-0F (no data port, no reset port).
 #   3. The Linux ne.c probe: CR=21h, page 1 MAR5 write/restore, CNTR0 clear.
 #   4. Reset (read base+1Fh, write it back), wait for ISR bit 7.
@@ -31,7 +26,7 @@
 #   cd <repo>\software\emulatorsdosbox-xrun
 #   .\dev_ne2k_prom.ps1 -DryRun
 #   .\dev_ne2k_prom.ps1
-#   .\dev_ne2k_prom.ps1 -Base 0x280    # other base (one base per boot)
+#   .\dev_ne2k_prom.ps1 -Base 0x280    # other base
 #   .\dev_ne2k_prom.ps1 -Ram           # PROM, then word-mode buffer RAM test
 #   .\dev_ne2k_prom.ps1 -Rx            # PROM, then listen on the cable 20 s (no transmit)
 #   .\dev_ne2k_prom.ps1 -Arp           # PROM, then one ARP probe for the default gateway + reply
@@ -42,7 +37,7 @@
 # First card run, 2026-12-14 11:34: base 300h, MAC 00:00:B4:B2:5E:48, PROM
 # bytes doubled (16-bit card), signature 57 57, reset done in 9 ms.
 #
-# Running it again in the same boot (same base) skips setup and repeats the test.
+# Other card scripts may run before or after it in the same boot.
 
 param(
     [int]$Base = 0x300,        # card I/O base as the card sees it (200h-3C0h, 20h steps)
@@ -54,7 +49,7 @@ param(
     [switch]$Arp,              # after the PROM: send ONE ARP probe on the cable and wait for the reply
     [string]$Target = "",      # with -Arp: IPv4 to ask for (default: this PC's default gateway)        # with -Rx: how long to listen             # after the PROM: one 60-byte frame in internal loopback (TCR 02h), polled
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
-    [switch]$KeepAspm,
+    [switch]$KeepAspm,         # accepted, no effect: the setup turns link power saving off
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -73,7 +68,6 @@ if ($Base -in @(0x340, 0x380, 0x3A0, 0x3C0, 0x3E0)) {
     Write-Host ("-Base {0:X}h overlaps a window or the IT8888 DDMA block (8340h GUS/SB, 8380h-83FFh DDMA, 87F0h FDC). Pick 300h, 320h, 360h, 280h, 2A0h, 2C0h, 2E0h, 200h, 220h, 240h or 260h." -f $Base); exit 1
 }
 $B    = 0x8000 -bor $Base  # NE2000 base as the CPU sees it
-$cfg64 = 0xE5000000 -bor $B
 $CR   = $B + 0x00
 $RSAR0 = $B + 0x08; $RSAR1 = $B + 0x09
 $RBCR0 = $B + 0x0A; $RBCR1 = $B + 0x0B
@@ -509,21 +503,7 @@ $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Micros
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o"); $bootType = [int]$bootEv.Properties[0].Value }
 else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o"); $bootType = -1 }
 if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
-if ($bootType -gt 0) {
-    Say "This power-on was a Windows Fast Startup resume (boot type $bootType). Do a full shutdown instead: run  shutdown /s /t 0  then switch off at the wall for 30 s, and boot."
-    Finish 1
-}
-$tag = "ne2k-{0:x}" -f $Base
-$doSetup = $true
-$what = Get-IsaMark $isa $boot
-if ($what) {
-    if ($what -eq $tag) { Say "NE2000 setup for this base already ran this boot; repeating only the test."; $doSetup = $false }
-    else {
-        Say "This boot was already set up for '$what'. A second init + bridge-iowin in one boot froze the PC (2026-12-11), and a window change after card access is a config cycle after card I/O. Shut down, power off fully, boot, then run this first."
-        Finish 1
-    }
-}
-
+if (-not $DryRun) { $no = Test-IsaResume $ctl $isa $bootType; if ($no) { Say $no; Finish 1 } }
 Say "> $(Split-Path -Leaf $ctlDev) state"
 if (-not $DryRun) {
     $sr = Invoke-Native $ctlDev @("state"); $sc = $LASTEXITCODE
@@ -533,39 +513,9 @@ if (-not $DryRun) {
     if ($sc -eq 6) { Say "The driver's slow stop is latched. Power off at the wall for 30 s, boot, then run this again."; Finish 1 }
 }
 
-if ($doSetup) {
-    Say "> $(Split-Path -Leaf $ctlDev) alive"
-    if (-not $DryRun) {
-        $ar = Invoke-Native $ctlDev @("alive"); $ac = $LASTEXITCODE
-        if ($ar) { $ar -split "`r?`n" | ForEach-Object { Say "    $_" } }
-        if ($ac -ne 0) { Say "The IT8888 is not answering normally (alive exit $ac). Nothing else was sent. Power off at the wall for 30 s, boot, then run this again."; Finish 1 }
-    }
-    Say "Card setup (first run this boot):"
-    Ctl $ctl @("init") | Out-Null
-    # 2026-12-17: bridge-open finds the bridges above the IT8888 (any root port, IT8893 or ASM1083)
-    # and opens 8000-8FFF where needed; an it8888ctl built before it falls back to the reference machine's addresses.
-    if (Select-String -Path $ctl -SimpleMatch -Quiet "bridge-open") {
-        Ctl $ctl @("bridge-open") | Out-Null
-    } else {
-        Ctl $ctl @("bridge-iowin", "0", "28", "3", "0x8000", "0x8fff") | Out-Null
-        Ctl $ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
-    }
-    Say ("Windows: cfg5C = E3008340, cfg60 = E30087F0 (unchanged), cfg64 = {0:X8} (NE2000 {1:X}h-{2:X}h at {3:X4}h, 32 ports). cfg58 is not written." -f $cfg64, $Base, ($Base + 0x1F), $B)
-    Ctl $ctl @("window", "0x5C", "0x8340", "8") | Out-Null
-    Ctl $ctl @("window", "0x60", "0x87F0", "8") | Out-Null
-    Ctl $ctl @("cfgwrite", "0x64", "4", ("0x{0:x8}" -f $cfg64)) | Out-Null
-    Ctl $ctl @("cfgread", "0x64", "4") | Out-Null
-    if (-not $DryRun) { Set-IsaMark $isa $boot "$tag" }
-    Say "marker: $boot $tag"
-    if (-not $KeepAspm) {
-        Say "> it8888ctl_dev.exe aspm off"
-        if (-not $DryRun) {
-            $r = Invoke-Native $ctlDev @("aspm", "off")
-            $r -split "`r?`n" | Where-Object { $_ -match 'link control|writing|read back|already|refus|fail|cannot' } |
-                ForEach-Object { Say ($_ -replace '^\s*[0-9.]+ ms\s+', '  ') }
-        }
-    }
-}
+$u = Use-IsaSetup $ctl $isa $boot @("ne2k-{0:x}" -f $Base) { param($s) Say $s } -DryRun:$DryRun
+if (-not $u.Ok) { Say $u.Why; Finish 1 }
+if (-not $u.Fresh) { Say "Card setup already ran this boot; only the test." }
 
 # ---- NE2000 test.  No config access from here on. ----
 Say "--- step 1: read-only look at 00h-0Fh (current page, no data port, no reset port) ---"
@@ -573,7 +523,7 @@ $regs = @(); for ($i = 0; $i -lt 16; $i++) { $regs += (InB ($B + $i)) }
 Say ("  {0:X}h-{1:X}h: {2}" -f $Base, ($Base + 0xF), (Hex $regs))
 if (-not $DryRun) {
     if (($regs | Where-Object { $_ -ne 0xFF }).Count -eq 0) {
-        Say "Every register reads FF: nothing answers at this base. Check the card's base setting (jumpers or its setup utility, and that PnP/jumperless mode is not on), that it is seated, and the cfg64 read-back above. Stopping."
+        Say "Every register reads FF: nothing answers at this base. Check the card's base setting (jumpers or its setup utility, and that PnP/jumperless mode is not on), and that it is seated. Stopping."
         Finish 1
     }
     if ($regs[0] -eq 0xFF) { Say "CR (base+0) reads FF: not an 8390 here. Stopping."; Finish 1 }

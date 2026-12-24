@@ -70,32 +70,39 @@ function Get-IsaMarkFile($Card) {
     Join-Path $env:TEMP $(if ($k) { "isa8888-setup-boot-$k.txt" } else { "isa8888-setup-boot.txt" })
 }
 
-# What this card was set up for in the boot $Boot: "gus", "sb", "fdc",
-# "ne2k-300", "pgus-mode"; "" = no setup yet.
+# What this card was set up for in the boot $Boot: "all" (it8888ctl setup), "failed",
+# or from the scripts before 2026-12-24 "gus", "sb", "fdc", "ne2k-300", ...; "" = no setup yet.
 function Get-IsaMark($Card, [string]$Boot) {
     $k = Get-IsaCardKey $Card
     foreach ($f in @((Get-IsaMarkFile $Card), (Join-Path $env:TEMP "isa8888-setup-boot.txt"))) {
         if (-not (Test-Path $f)) { continue }
         $w = @("$(Get-Content $f -Raw)".Trim() -split '\s+')
         if ($w[0] -ne $Boot) { continue }
-        if ($w.Count -gt 2 -and $k -and $w[2] -ne $k) { continue }      # another card's
+        if ($w.Count -gt 2 -and $k -and $w[2] -notin $k, "-") { continue }      # another card's
         return $(if ($w.Count -gt 1) { $w[1] } else { "gus" })          # no word: an old GUS marker
     }
     return ""
 }
-function Set-IsaMark($Card, [string]$Boot, [string]$What) {
-    $line = "$Boot $What $(Get-IsaCardKey $Card)".Trim()
+function Set-IsaMark($Card, [string]$Boot, [string]$What, [string]$More = "") {
+    $k = Get-IsaCardKey $Card
+    if ($More -and -not $k) { $k = "-" }
+    $line = "$Boot $What $k $More".Trim()
     $line | Set-Content (Get-IsaMarkFile $Card)
     if ($Card.Count -le 1) { $line | Set-Content (Join-Path $env:TEMP "isa8888-setup-boot.txt") }
+}
+
+function Remove-IsaMark($Card) {
+    foreach ($f in @((Get-IsaMarkFile $Card), $(if ($Card.Count -le 1) { Join-Path $env:TEMP "isa8888-setup-boot.txt" }))) {
+        if ($f -and (Test-Path $f)) { Remove-Item $f -Force }
+    }
 }
 
 # The real floppy as A: next to another card in one DOSBox-X (-FloppySlot of the
 # dev_ scripts): the ISA8888 with the floppy controller, checked, and what
 # DOSBox-X needs to be told.  $Main is the card from Select-IsaCard; it stays
 # the one in $env:IT8888_CARD.  .Args are DOSBox-X arguments.  -Share: the two
-# may be on one ISA8888 (a backplane; PicoGUS in GUS mode only), set up for both
-# this boot (marker "fdc+gus", or "fdc+gus+net" with an NE2000
-# there too); .Shared says so.
+# may be on one ISA8888 (a backplane; PicoGUS in GUS mode only); .Shared says so.
+# The floppy's ISA8888 gets its card setup here if it had none in this boot.
 function Select-IsaFloppy([string]$Ctl, [string]$FloppySlot, $Main, [string]$Boot, [switch]$Share) {
     $r = [pscustomobject]@{ Ok = $false; Why = ""; Text = ""; Card = $null; Shared = $false; Args = @() }
     $keep = $env:IT8888_CARD, $env:ISA8888_PICKED_IN
@@ -107,15 +114,10 @@ function Select-IsaFloppy([string]$Ctl, [string]$FloppySlot, $Main, [string]$Boo
     $no = Protect-IsaCard $Ctl $f
     if ($no) { $r.Why = $no; return $r }
     $fs = $(if ($f.Slot) { $f.Slot } else { "$($f.Number)" })
-    $what = Get-IsaMark $f $Boot
-    if ($r.Shared -and $what -notlike "fdc+gus*") {
-        $r.Why = "This boot's card setup has no window for the floppy controller next to the PicoGUS$(if ($what) { " (it was set up for '$what')" }). One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this again."
-        return $r
-    }
-    if (-not $r.Shared -and $what -ne "fdc" -and $what -notlike "fdc+gus*") {
-        $r.Why = "The floppy's ISA8888 is not set up this boot. Run this first (once per boot):`r`n  $PSScriptRoot\dev_fdc_readid.ps1 -Slot $fs"
-        return $r
-    }
+    $env:IT8888_CARD = $fs
+    $u = Use-IsaSetup $Ctl $f $Boot @("fdc")
+    $env:IT8888_CARD, $env:ISA8888_PICKED_IN = $keep
+    if (-not $u.Ok) { $r.Why = "-FloppySlot: $($u.Why)"; return $r }
     $r.Ok = $true; $r.Card = $f; $r.Text = "floppy A: $(if ($r.Shared) { 'on the same ISA8888' } else { $f.Text })"
     $r.Args = @("-set", "isa8888 slot=$(if ($Main.Slot) { $Main.Slot } else { $Main.Number })",
                 "-set", "isa8888 floppy=true", "-set", "isa8888 fdc slot=$fs", "-set", "isa8888 fdc automount=true")
@@ -169,4 +171,116 @@ function Protect-IsaCard([string]$Ctl, $Card) {
     $slow = $(if ($t -match 'slowest [^)]*\), slow (\d+)') { [int]$Matches[1] } else { 0 })
     if ($slow -gt 0) { return "The driver has seen $slow card access(es) that timed out since it started (last lines of: it8888ctl card=$which state). Behind the ASM1083 the next access can freeze the PC. Nothing was sent. Shut down, power off at the wall for 30 s, boot, then run this again." }
     return ""
+}
+
+# Can the card be used after this kind of start?  $BootType: Kernel-Boot event 27,
+# 0 = a full boot, 1 = Fast Startup, 2 = back from hibernation.  After the last two
+# only once recover.ps1 has worked; the driver knows (0.6).  "" = yes, else why
+# not.  Driver state only, no bus cycle.
+function Test-IsaResume([string]$Ctl, $Card, [int]$BootType) {
+    $ErrorActionPreference = "Continue"
+    if ($BootType -le 0) { return "" }
+    $which = $(if ($Card.Slot) { $Card.Slot } else { "$($Card.Number)" })
+    $t = (@(& $Ctl "card=$which" state 2>&1 | ForEach-Object { "$_" }) -join "`n")
+    if ($t -match 'power lost YES') { return "Windows came back from hibernation or a Fast Startup, and the card setup went with the power. Run software\testbed\recover.ps1 first." }
+    if ($t -match 'power lost no \([1-9]' -and $t -match 'recoveries that worked [1-9]') { return "" }
+    return "This start was a Windows Fast Startup or a return from hibernation, and the driver did not see the power go. Run  shutdown /s /t 0 , switch off at the wall for 30 s, and boot."
+}
+
+# ---- one card setup per boot, for every card (2026-12-24) ----
+# `it8888ctl setup` opens the ports of all cards the project knows, ISA memory and
+# the DMA buffer, and says which cards answer.  Every script that needs a card
+# calls Use-IsaSetup: the first one in a boot runs it, the others find it done.
+# Mark "all", or "all+pgus" with the PicoGUS control port in place of the VGA port 102h
+# (an IT8888 port window has 128 ports at most, so there is room for one of them); the fitted cards are its fourth word ("fitted=fdc,gus,ne2k").
+
+# Did the setup $What open the ports of $Need (fdc, gus, sb, ne2k-<base>, video,
+# picomem, memory, pgus)?  The other names are the setups before 2026-12-24.
+function Test-IsaMark([string]$What, [string]$Need) {
+    if ($What -eq "all") { return ($Need -ne "pgus") }
+    if ($What -eq "all+pgus") { return ($Need -ne "video") }
+    $has = @(switch -Wildcard ($What) {
+        "fdc"            { "fdc" }
+        "fdc+gus"        { "fdc", "gus" }
+        "fdc+gus+net"    { "fdc", "gus", "ne2k-300" }
+        "fdc+gus+net+vga" { "fdc", "gus", "ne2k-300", "video", "memory" }
+        "gus"            { "gus" }
+        "sb"             { "sb" }
+        "ne2k-*"         { $What }
+        "pgus-mode"      { "pgus" }
+        "memory"         { "memory" }
+        "memory+vga"     { "memory", "video" }
+        "memory+picomem" { "memory", "picomem", "ne2k-300" }
+    })
+    return ($has -contains $Need)
+}
+# The cards that answered at this boot's setup; $null = not known.
+function Get-IsaFitted($Card, [string]$Boot) {
+    $f = Get-IsaMarkFile $Card
+    if (-not (Test-Path $f)) { return $null }
+    $w = @("$(Get-Content $f -Raw)".Trim() -split '\s+')
+    if ($w.Count -lt 4 -or $w[0] -ne $Boot -or $w[3] -notlike "fitted=*") { return $null }
+    return , @(($w[3] -replace '^fitted=', '') -split ',' | Where-Object { $_ })
+}
+$IsaCardNames = @{ fdc = "a floppy controller"; gus = "a PicoGUS in GUS mode (or a Gravis Ultrasound)"; sb = "a Sound Blaster (or a PicoGUS in that mode)"
+                   ne2k = "an NE2000"; video = "a video card"; picomem = "a PicoMEM" }
+
+# Runs the setup if this boot had none, and checks that the ports of every card
+# in $Need are open and the card answers.  $Say gets each line for the log.  $Dir: where
+# it8888ctl puts its logs.  .Ok, .Why (what to tell the user), .Fresh (it ran now),
+# .Fitted (cards that answer, $null = not known).
+function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(), [scriptblock]$Say = { param($s) Write-Host $s }, [string]$Dir = $env:TEMP, [switch]$DryRun) {
+    $ErrorActionPreference = "Continue"
+    $r = [pscustomobject]@{ Ok = $false; Why = ""; Fresh = $false; Fitted = $null }
+    if ($DryRun) { $null = & $Say "> it8888ctl setup     (only if it did not run in this boot yet)"; $r.Ok = $true; $r.Fresh = $true; return $r }
+    $off = "Shut down, power off at the wall for 30 s, boot, then run this again."
+    $which = $(if ($Card.Slot) { $Card.Slot } else { "$($Card.Number)" })
+    # after sleep the boot is the same, but the card setup is gone: the driver knows (0.6)
+    $st = (@(& $Ctl "card=$which" state 2>&1 | ForEach-Object { "$_" }) -match '^POWER LOST: ') | Select-Object -Last 1
+    if ($st) { $r.Why = "$st." -replace '^POWER LOST: the', 'The'; return $r }
+    $what = Get-IsaMark $Card $Boot
+    if ($what -in "failed", "started") { $r.Why = "The card setup failed earlier in this boot. $off"; return $r }
+    if (-not $what) {
+        if (-not (Select-String -Path $Ctl -SimpleMatch -Quiet "setup [plan] [pgus]")) { $r.Why = "This it8888ctl.exe has no 'setup' command yet: build and install the current driver and tools (install_rebuild_it8888vdma_signed.ps1), then a full power-off."; return $r }
+        $r.Fresh = $true
+        $more = @($(if ($Need -contains "pgus") { "pgus" }))
+        $null = & $Say "> it8888ctl card=$which $((@('setup') + $more) -join ' ')     (once per boot, for every card)"
+        Set-IsaMark $Card $Boot "started"
+        $exe = (Resolve-Path $Ctl).Path
+        $t = New-Object System.Collections.Generic.List[string]
+        Push-Location $Dir
+        try {
+            & $exe "card=$which" setup @more 2>&1 | ForEach-Object {
+                $s = $(if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" })
+                $t.Add($s); $null = & $Say "    $s"
+            }
+            $code = $LASTEXITCODE
+        } finally { Pop-Location }
+        $end = "$(@($t | Where-Object { $_ -match '^SETUP: ' }) | Select-Object -Last 1)" -replace '^SETUP: ', ''
+        if ($code -eq 0 -and $end -match '^(DONE|ALREADY)') {
+            $fit = "$(@($t | Where-Object { $_ -match '^FITTED:' }) | Select-Object -Last 1)" -replace '^FITTED:\s*', '' -replace '^none$', ''
+            $what = $(if ($more) { "all+pgus" } else { "all" })
+            Set-IsaMark $Card $Boot $what ("fitted=" + (($fit -split '\s+' | Where-Object { $_ }) -join ','))
+        } elseif ($code -in 1, 2, 4, 7) {        # nothing was written: the next run may try again
+            Remove-IsaMark $Card
+            $r.Why = "The card setup did not run: $(if ($end) { $end } else { "exit $code, see the lines above" })."
+            return $r
+        } else {
+            Set-IsaMark $Card $Boot "failed"
+            $r.Why = "The card setup failed: $(if ($end) { $end } else { "exit $code" }). $off"
+            return $r
+        }
+    }
+    $r.Fitted = Get-IsaFitted $Card $Boot
+    foreach ($n in $Need) {
+        if (-not (Test-IsaMark $what $n)) { $r.Why = "This boot was set up for '$what', without the ports for: $n. One card setup per boot: $($off.Substring(0,1).ToLower())$($off.Substring(1))"; return $r }
+        $k = $n -replace '^ne2k-300$', 'ne2k'
+        if ($IsaCardNames.ContainsKey($k) -and $null -ne $r.Fitted -and $r.Fitted -notcontains $k) {
+            $r.Why = "$($IsaCardNames[$k]) does not answer. Cards that did at this boot's setup: $(if ($r.Fitted.Count) { $r.Fitted -join ', ' } else { 'none' })."
+            $r.Why = $r.Why.Substring(0,1).ToUpper() + $r.Why.Substring(1)
+            return $r
+        }
+    }
+    $r.Ok = $true
+    return $r
 }

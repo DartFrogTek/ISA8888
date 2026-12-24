@@ -54,6 +54,7 @@ static BOOLEAN It8888CfgLockPort(USHORT port)
 BOOLEAN It8888IoctlIsHostOnly(ULONG code)
 {
   switch (code) {
+  case IOCTL_IT8888_RECOVER:   /* resets the link before it reaches the IT8888's bus; allowed in every stop */
   case IOCTL_IT8888_ALIAS: case IOCTL_IT8888_GET_CARD: case IOCTL_IT8888_SET_CHANNELS:
   case IOCTL_IT8888_GET_FEATURES: case IOCTL_IT8888_GET_VERSION: case IOCTL_IT8888_GET_STATE:
   case IOCTL_IT8888_GET_SAFETY: case IOCTL_IT8888_SET_SAFETY:

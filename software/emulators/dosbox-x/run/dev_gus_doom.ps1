@@ -23,6 +23,8 @@
 #   .\dev_gus_doom.ps1 -App gusflop -Slot asm1083 -FloppySlot asm1083  # test: sound DMA while a 360K disk is read (a minute or two, closes by itself)
 #   .\dev_gus_doom.ps1 -App gusflop -Net -Slot asm1083 -FloppySlot asm1083  # the same test with network traffic too: an NE2000 on the same backplane, its cable in
 #   .\dev_gus_doom.ps1 -Net -Slot asm1083 -FloppySlot asm1083  # Doom or -App, with that NE2000 and its packet driver (INT 60h, IRQ 3)
+#   .\dev_gus_doom.ps1 -Video vga -Slot asm1083   # the picture on a video card on the same backplane, sound on the PicoGUS (add -Net, -FloppySlot, -App as above)
+#   .\dev_gus_doom.ps1 -Video cga -NoDoom         # another card type: a SerdaVision is switched to it first (-NoSwitch: leave the card as it is)
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
@@ -67,6 +69,8 @@ param(
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [string]$FloppySlot = "",  # also the real floppy as A:, on this ISA8888 (e.g. asm1083): another one, or the same as -Slot when both cards are on its backplane
     [switch]$Net,           # with -FloppySlot the same as -Slot: also an NE2000 at 300h on that backplane, packet driver loaded
+    [ValidateSet("", "vga", "svga", "vgaxt", "ega", "egaxt", "cga", "colorplus", "pc1", "tandy", "hercules", "incolor", "mda")][string]$Video = "",  # a video card on the PicoGUS's ISA8888
+    [switch]$NoSwitch,      # -Video: do not run the SerdaVision's SVSET
     [switch]$KeepAspm,      # do not turn the root port's ASPM off
     [switch]$KeepGameConfig, # -App duke3d/rott: leave the game's sound config as it is (default: set it to UltraSound)
     [switch]$ReportOnly,    # only write the report from the existing isa8888.log and trace.txt (runs nothing)
@@ -186,8 +190,10 @@ if ($FloppySlot -and $Emulated) { Say "-FloppySlot needs the bridge: leave out -
 # Both cards on one ISA8888: the card setup opens a window for each.
 $share = $false
 if ($FloppySlot) { $share = $(if ($DryRun) { $FloppySlot -eq $Slot } else { Test-IsaSameCard $ctl $FloppySlot $isa }) }
+if ($Video -and ($Emulated -or $SkipSetup)) { Say "-Video needs the bridge and its card setup: leave out -Emulated and -SkipSetup."; Finish }
+if ($Video -and $FloppySlot -and -not $share) { Say "-Video with the floppy: both on the PicoGUS's ISA8888 (-FloppySlot the same as -Slot)."; Finish }
 if ($Net) {
-    if (-not $share) { Say "-Net is for all three cards on one ISA8888: name it twice, for example -Slot asm1083 -FloppySlot asm1083."; Finish }
+    if (-not $share -and -not $Video) { Say "-Net is for all three cards on one ISA8888: name it twice, for example -Slot asm1083 -FloppySlot asm1083. Or with -Video."; Finish }
     $lack = @(@("NE2000.COM") + $(if ($App -eq "gusflop") { @("DHCP.EXE") } else { @() }) | Where-Object { -not (Test-Path (Join-Path $netDir $_)) })
     if ($lack.Count) { Say "-Net needs $($lack -join ' and ') in ${netDir}."; if (-not $DryRun) { Finish } }
 }
@@ -204,29 +210,10 @@ $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Micros
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o"); $bootType = [int]$bootEv.Properties[0].Value }
 else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o"); $bootType = -1 }
 if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = $tb[0]; $bootType = [int]$tb[1] }
-$fastStartMsg = "This power-on was a Windows Fast Startup resume (boot type $bootType): the card and the IT8888 were powered off, but Windows and the it8888vdma driver kept their state from the boot at $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime). Card setup in that state is untested. Do a full shutdown instead: run  shutdown /s /t 0  then switch off at the wall or PSU switch for 30 s, and boot."
-if ($bootType -gt 0 -and -not $Emulated) { Say $fastStartMsg; Say "(-Emulated still works.)"; Finish }
-# The boot marker is shared with dev_sb_setup.ps1 and pgus_set_sb_mode_safe.ps1:
-# "<boot time> <what>", what = gus, sb or pgus-mode (a marker with no word is
-# an older GUS one).  Only one setup per boot, and only the matching one.
+if (-not $DryRun -and -not $Emulated) { $no = Test-IsaResume $ctl $isa $bootType; if ($no) { Say $no; Say "(-Emulated still works.)"; Finish } }
+# One card setup per boot, shared by every card script (it8888ctl setup, card_pick.ps1).
 $markWhat = Get-IsaMark $isa $boot
 $done = ($markWhat -ne "")
-if ($done -and $share -and $markWhat -eq "gus") {
-    Say "This boot was set up for the PicoGUS alone: there is no window for the floppy controller."
-    Say "One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this again."
-    Finish
-}
-if ($done -and $Net -and $markWhat -ne "fdc+gus+net") {
-    Say "This boot was set up for '$markWhat': there is no window for the network card next to the other two."
-    Say "One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this again."
-    Finish
-}
-# "fdc+gus" (one_card.ps1, or this script with both on one ISA8888) has the GUS windows too
-if ($done -and $markWhat -notin @("gus", "fdc+gus", "fdc+gus+net") -and -not $Emulated) {
-    Say "This boot was set up by $(if ($markWhat -eq 'sb') { 'dev_sb_setup.ps1 (Sound Blaster mode)' } else { 'pgus_set_sb_mode_safe.ps1 (card mode switch)' }), not for GUS."
-    Say "No real-card GUS run this boot: shut down, power off fully, and boot again (-Emulated still works)."
-    Finish
-}
 # Was the it8888vdma driver (re)installed after this boot started?  The setup
 # cannot be repeated in the same boot (a second init froze the PC), and PnP
 # never re-runs `init` on a driver restart.  PIO kept working after such a
@@ -302,42 +289,12 @@ if ($Emulated) {
     Say "EMULATED GUS (A/B reference): the bridge is off, the card is not touched, no setup."
 } elseif ($SkipSetup) {
     Say "Setup skipped (-SkipSetup)."
-} elseif ($done) {
-    Say "Card setup already ran this boot ($boot), skipping it."
 } else {
-    Say "Card setup (first run this boot):"
-    Ctl @("init") | Out-Null
-    Get-Alias
-    if ($script:Alias -ne 0x8000) { Say ("Alias block {0:X4}-{1:X4} (this slot's root bus does not own 8000-8FFF)." -f $script:Alias, ($script:Alias + 0xFFF)) }
-    # 2026-12-17: bridge-open finds the bridges above the IT8888 (any root port, IT8893 or ASM1083)
-    # and opens 8000-8FFF where needed; an it8888ctl built before it falls back to the reference machine's addresses.
-    if (Select-String -Path $ctl -SimpleMatch -Quiet "bridge-open") {
-        Ctl @("bridge-open") | Out-Null
-    } else {
-        Ctl @("bridge-iowin", "0", "28", "3", "0x8000", "0x8fff") | Out-Null
-        Ctl @("bridge-iowin", "3", "0", "0", "0x8000", "0x8fff") | Out-Null
-    }
-    Ctl @("cfgwrite", "0x5C", "4", (Win "e3" 0x340)) | Out-Null
-    Ctl @("cfgwrite", "0x60", "4", (Win "e4" 0x240)) | Out-Null
-    if ($share) {   # as one_card.ps1 (passed on 2026-12-23): cfg64 for the floppy controller, 3F0h-3F7h
-        Ctl @("window", "0x64", (P 0x7F0), "8") | Out-Null
-        if ($Net) { Ctl @("window", "0x68", (P 0x300), "32") | Out-Null }   # the NE2000, 300h-31Fh
-        Ctl @("dma-alloc-low", "65536") | Out-Null
-    }
-    $st = Ctl @("in", (P 0x246), "1")
-    if (-not $DryRun) {
-        if ($st -notmatch "=0x([0-9a-fA-F]+)") { Say "Could not read the GUS status port. Stopping."; Finish }
-        if ([Convert]::ToInt32($Matches[1], 16) -eq 0xFF) {
-            Say "GUS status port reads 0xFF: the card is not answering. Stopping."; Finish
-        }
-        Set-IsaMark $isa $boot $(if ($Net) { "fdc+gus+net" } elseif ($share) { "fdc+gus" } else { "gus" })
-        if ($Net) {
-            $st = Ctl @("in", (P 0x300), "1")
-            if ($st -match "=0x([0-9a-fA-F]+)" -and [Convert]::ToInt32($Matches[1], 16) -eq 0xFF) {
-                Say "The network card's command register reads 0xFF: it is not answering at 300h. Stopping."; Finish
-            }
-        }
-    }
+    # every card's ports at once; the cards this run uses have to answer
+    $need = @("gus") + $(if ($share) { "fdc" }) + $(if ($Net) { "ne2k-300" }) + $(if ($Video) { "video" }) | Where-Object { $_ }
+    $u = Use-IsaSetup $ctl $isa $boot $need { param($x) Say $x } $t -DryRun:$DryRun
+    if (-not $u.Ok) { Say $u.Why; Say "Not started. (-Emulated still works.)"; Finish }
+    if (-not $u.Fresh) { Say "Card setup already ran this boot ($boot), skipping it." }
 }
 
 if (-not $Emulated) { Get-Alias }
@@ -427,7 +384,7 @@ foreach ($f in @($trace, $log)) {
     }
 }
 
-# The floppy: on the other ISA8888 (its own once-per-boot setup: dev_fdc_readid.ps1) or next to the PicoGUS.
+# The floppy: on the other ISA8888 (its own once-per-boot setup) or next to the PicoGUS.
 $floppyArgs = @()
 if ($FloppySlot -and -not $DryRun) {
     $fl = Select-IsaFloppy $ctl $FloppySlot $isa $boot -Share
@@ -436,6 +393,15 @@ if ($FloppySlot -and -not $DryRun) {
     Say "A program waits for the floppy (about 4 s for the first read, 0.3 s per track); its sound goes on."
     if ($share) { Say "Both cards on one ISA8888: DMA runs in turn. A sound upload during a floppy track waits for the track's end (up to 0.4 s)$(if ($UploadWait) { ', and DOSBox-X with it' } else { '; the game runs on' })." }
     $floppyArgs = $fl.Args
+}
+
+# The video card's type, in a DOSBox-X run of its own.
+if ($Video -and -not $NoSwitch) {
+    Say "> dev_vga.ps1 -Type $Video -SwitchOnly"
+    if (-not $DryRun) {
+        try { & (Join-Path $here "dev_vga.ps1") -Type $Video -SwitchOnly -Slot $Slot } catch { Say "$($_.Exception.Message)"; Finish }
+        if ($LASTEXITCODE -ne 0) { Say "The card's type was not changed (above). Not started."; Finish }
+    }
 }
 
 # DOSBox-X.
@@ -463,6 +429,14 @@ if ($Emulated) {} elseif ($NoPioWord) { $dbArgs += @("-set", "isa8888 gus pio wo
 else { $dbArgs += @("-set", "isa8888 gus pio word=true"); Say "16-bit address writes on (default)" }
 if ($MaxUploads -gt 0) { $dbArgs += @("-set", "isa8888 gus dma max uploads=$MaxUploads") }
 $dbArgs += $floppyArgs
+if ($Video) {
+    # as in conf\vga-card.conf; machine: what the guest's BIOS has to be set to
+    $machine = switch ($Video) { "hercules" { "hercules" } "incolor" { "hercules_incolor" } "mda" { "mda" } "tandy" { "tandy" } default { "cga" } }
+    $dbArgs += @("-set", "isa8888 video=true", "-set", "dosbox machine=$machine", "-set", "dos umb=false", "-set", "dos ems=false",
+                 "-set", "dos private area in umb=false")
+    if (-not $floppyArgs) { $dbArgs += @("-set", "isa8888 slot=$(if ($isa.Slot) { $isa.Slot } else { $isa.Number })") }
+    Say "The picture is on the video card's own monitor ($Video). The DOSBox-X window only takes the keyboard."
+}
 if ($Net) {
     # mTCP's config file.  DHCP.EXE rewrites it, and a power-off just after that can leave it as zero bytes.
     $mcfg = Join-Path $netDir "MTCP.CFG"
@@ -580,8 +554,8 @@ if ($App -eq "gusflop") {
     if ($Net) {
         $dt = Join-Path $appDir "DHCP.TXT"
         if ($rt -notlike "GUSFLOP: PASS*" -and (Test-Path $dt)) { Say "DHCP said:"; Get-Content $dt | Where-Object { $_.Trim() } | ForEach-Object { Say "  $_" } }
-        $nf = $(if ($lt -match '(\d+) network accesses while the floppy') { [int]$Matches[1] } else { 0 })
-        Say "Network card accesses while the floppy's DMA ran: $nf"
+        $nf = $(if ($lt -match '(\d+) of them while the floppy') { [int]$Matches[1] } else { 0 })
+        Say "$(if ($Video) { 'Network and video' } else { 'Network' }) card accesses while the floppy's DMA ran: $nf"
         if ($nf -eq 0 -or $rt -notmatch ', pings [1-9]') { if ($rt -like "GUSFLOP: PASS*") { $rt = "no network traffic: $rt" } }
     }
     $ok = $rt -like "GUSFLOP: PASS*" -and $lt -notmatch 'CARD ACCESS STOPPED|bridge disabled' -and (-not $share -or $w -gt 0)

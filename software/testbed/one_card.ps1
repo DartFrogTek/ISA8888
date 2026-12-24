@@ -13,9 +13,8 @@
 #   .\one_card.ps1 -Disk dos33 -Pace 0,0,0,0    # uploads only, nothing while a track comes in
 #   .\one_card.ps1 -DryRun                      # print the steps, touch nothing
 #
-# Needs a boot after a full power-off: it does its own card setup, with a window
-# for each card (cfg60 PicoGUS, cfg64 floppy controller).  A boot already set up
-# by another script is refused.  A second run in the same boot skips the setup.
+# Needs a boot after a full power-off.  It does the card setup if no other script
+# did in this boot (it8888ctl setup, for every card).
 # Both channels must be allowed: it8888ctl channels 1,2 save
 # Elevated, DOSBox-X closed.  Logs: regress\runs\<time>-one\.
 #
@@ -35,9 +34,9 @@ $ctl   = Join-Path $vdma 'dist\Debug_x64\it8888ctl.exe'
 $goodFile = Join-Path $here "regress\known-good\$([Environment]::MachineName).json"
 . (Join-Path (Join-Path $vdma 'tests') 'card_pick.ps1')
 
+$isa = New-IsaCard; $boot = ''
 function Quit([string]$why) { Write-Host $why; Write-Host 'NOT RUN'; exit 2 }
 $runDir = $null
-$fresh = $true
 if (-not $DryRun) {
     if (-not (Test-Path $ctl)) { Quit "MISSING: $ctl" }
     $ctl = (Resolve-Path $ctl).Path
@@ -54,10 +53,7 @@ if (-not $DryRun) {
     $ev = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
     if ($ev) { $boot = $ev.TimeCreated.ToString('o'); $bootType = [int]$ev.Properties[0].Value }
     else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o'); $bootType = -1 }
-    if ($bootType -gt 0) { Quit 'This power-on was a Windows Fast Startup resume. Run  shutdown /s /t 0 , switch off at the wall for 30 s, and boot.' }
-    $what = Get-IsaMark $isa $boot
-    if ($what -and $what -notlike 'fdc+gus*') { Quit "This boot was already set up for '$what'. One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this first." }
-    $fresh = -not $what
+    $no = Test-IsaResume $ctl $isa $bootType; if ($no) { Quit $no }
     $runDir = Join-Path $here ("regress\runs\{0}-one" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $null = New-Item -ItemType Directory -Force $runDir
     $runDir = (Resolve-Path $runDir).Path
@@ -85,14 +81,6 @@ function Result([string]$test, [bool]$ok, [string]$detail) {
     if (-not $ok) { $script:failed++ }
     Log ('{0} {1,-22} {2}' -f $(if ($ok) { 'PASS ' } else { 'FAIL ' }), $test, $detail)
 }
-# A setup step that failed: nothing more reaches the cards.
-function Step([string[]]$a) {
-    $r = Ctl $a
-    if ($DryRun -or $r.Exit -eq 0) { return $r }
-    Log "$($a[0]) failed (exit $($r.Exit)). Nothing more is sent to the cards."
-    if ($r.Exit -ne 4) { Log 'Shut down and power off at the wall for 30 s before anything else.' }
-    Log "logs: $runDir"; Log 'NOT RUN'; exit 2
-}
 # Slow accesses, stops, refusals and abandoned DMA so far (no bus cycle).
 function Get-Counters {
     $r = Ctl @('state')
@@ -115,19 +103,10 @@ if (-not $DryRun) {
     if (($s0.Mask -band 6) -ne 6) { Log ("DMA channels 1 and 2 are not both allowed (mask {0:X2}). Run  it8888ctl channels 1,2 save  and then this again." -f $s0.Mask); Log 'NOT RUN'; exit 2 }
 }
 
-# ---- card setup, once per boot: the steps of dev_fdc_readid.ps1 and
-# dev_gus_doom.ps1 with a window for each card ----
-if ($fresh) {
-    $null = Step @('alive')
-    $null = Step @('init')
-    if (-not $DryRun) { Set-IsaMark $isa $boot 'fdc+gus' }      # at once: a second init in one boot froze the PC
-    $null = Step @('bridge-open')
-    $null = Step @('window', '0x5C', '0x8340', '8')             # PicoGUS 340h-347h
-    $null = Step @('window', '0x60', '0x8240', '16')            # PicoGUS 240h-24Fh
-    $null = Step @('window', '0x64', '0x87F0', '8')             # floppy controller 3F0h-3F7h
-    $null = Ctl @('aspm', 'off')                                # as in the other setups: a failure here does not end the run
-    $null = Step @('dma-alloc-low', '65536')
-} else { Log 'Card setup already ran this boot, skipping it.' }
+# ---- card setup, once per boot, for every card ----
+$u = Use-IsaSetup $ctl $isa $boot @('fdc', 'gus') { param($s) Log $s } $runDir -DryRun:$DryRun
+if (-not $u.Ok) { Log $u.Why; Log "logs: $runDir"; Log 'NOT RUN'; exit 2 }
+if (-not $u.Fresh) { Log 'Card setup already ran this boot, skipping it.' }
 
 # ---- the test ----
 $r = Ctl @('fdc-gus-image', 'out=both.img', "geom=$Geometry", "pace=$($Pace -join ',')")

@@ -102,6 +102,13 @@ VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
       status = STATUS_IO_TIMEOUT;
       break;
     }
+    /* Power lost (sleep, Fast Startup): the same, until RECOVER worked or the
+       driver restarts. */
+    if (ctx->PowerLost && !It8888IoctlIsHostOnly(IoControlCode)) {
+      ctx->PowerRefused++;
+      status = STATUS_DEVICE_NOT_CONNECTED;
+      break;
+    }
     /* Automatic ASPM: off before the card is used (aspm.c).  Before the rule 6
        check, which forgets a pending write once it has counted it. */
     aspm = It8888AspmBegin(ctx, IoControlCode);
@@ -221,9 +228,11 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
     case IOCTL_IT8888_CFG_WRITE:
     {
       GET_IN(IT8888_CFG_ACCESS, in);
+      ctx->CfgLock.KeepSpeed = (in->Reserved & IT8888_CFG_FLAG_KEEP_SPEED) != 0;
       status = (in->Reserved & IT8888_CFG_FLAG_RAW)
                    ? It8888PciWriteRaw(ctx, in->Offset, in->Width, in->Value)
                    : It8888PciWrite(ctx, in->Offset, in->Width, in->Value);
+      ctx->CfgLock.KeepSpeed = FALSE;
       break;
     }
     case IOCTL_IT8888_PORT_READ:
@@ -310,6 +319,20 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
         break;
       }
       status = It8888MemAccess(ctx, in, (PUCHAR)(in + 1), TRUE);
+      break;
+    }
+    case IOCTL_IT8888_RECOVER:
+    {
+      GET_IN(IT8888_RECOVER, in);
+      GET_OUT(IT8888_RECOVER, out);
+      if (out != in)
+        *out = *in;        /* METHOD_BUFFERED: the same system buffer */
+      if (out->Version != IT8888_RECOVER_VERSION || (out->Flags & ~IT8888_RECOVER_GO)) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+      It8888Recover(ctx, out);
+      COMPLETE(sizeof(*out));
       break;
     }
     case IOCTL_IT8888_GET_CARD:

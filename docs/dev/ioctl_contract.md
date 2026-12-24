@@ -16,6 +16,7 @@ The contract is `software/drivers/windows/win10-kmdf/it8888vdma/driver/public.h`
 | 2 | `IOCTL_IT8888_GET_ASPM` and `IOCTL_IT8888_SET_ASPM` added (feature bit 4000h). Callers built for contract 1 still work. |
 | 3 | `IOCTL_IT8888_GET_CARD` (feature bit 8000h) and `IOCTL_IT8888_SET_CHANNELS` (10000h) added. Older callers still work. |
 | 4 | `IOCTL_IT8888_MEM_MAP`, `IOCTL_IT8888_MEM_READ` and `IOCTL_IT8888_MEM_WRITE` added (feature bit 20000h). Older callers still work. |
+| 5 | `IOCTL_IT8888_RECOVER`, `IT8888_CFG_FLAG_KEEP_SPEED`, the state flag `POWER_LOST` and three counters in `IT8888_STATE` added (feature bits 40000h and 80000h). After sleep or a Fast Startup the hardware IOCTLs fail with `ERROR_DEVICE_NOT_CONNECTED` (1167). Callers built for contracts 1 to 4 still work. |
 
 ## PCI/config/I/O
 
@@ -79,3 +80,4 @@ Bytes at ISA A0000h-FFFFFh, for cards with a BIOS or RAM. No card with memory tr
 - `IOCTL_IT8888_TRACE_CLEAR`
 - `IOCTL_IT8888_PANIC_RESET`
 - `IOCTL_IT8888_CLEAR_ERRORS`
+- `IOCTL_IT8888_RECOVER` (resets the slot, the IT8888 and the ISA cards; works while the driver refuses everything else)

@@ -9,11 +9,8 @@
 # software\testbed\byo\picomem: PMEMM is then loaded at every start, and -Net
 # loads PM2000, the packet driver for its WiFi network card.
 #
-# Once per boot, after a full power-off, with only the PicoMEM fitted:
-#   cd <repo>\software\testbed
-#   .\card_memory.ps1 -PicoMem
-#
-# Then, elevated, from this folder:
+# On a boot after a full power-off, elevated, from this folder (the card setup
+# runs first if no other card script did it in this boot):
 #   .\dev_picomem.ps1                      # DOSBox-X's DOS with the PicoMEM's memory
 #   .\dev_picomem.ps1 -Net                 # and its network card (WiFi)
 #   .\dev_picomem.ps1 -Boot                # boot from the disk images on the card
@@ -71,14 +68,9 @@ if ($Sim) {
     $no = Protect-IsaCard $ctl $isa
     if ($no) { throw $no }
     $ev = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
-    $boot = if ($ev) { $ev.TimeCreated.ToString("o") } else { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o") }
-    $what = Get-IsaMark $isa $boot
-    if ($what -ne "memory+picomem") {
-        Write-Host "This boot is not set up for a PicoMEM$(if ($what) { " (it was set up for '$what')" }). After a full power-off, run this first:"
-        Write-Host "  cd $repo\software\testbed"
-        Write-Host "  .\card_memory.ps1 -PicoMem$(if ($Slot) { " -Slot $Slot" })"
-        exit 1
-    }
+    $bootId = if ($ev) { $ev.TimeCreated.ToString("o") } else { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o") }
+    $u = Use-IsaSetup $ctl $isa $bootId @("picomem", "memory")
+    if (-not $u.Ok) { Write-Host $u.Why; exit 1 }
 }
 if (-not $Boot) {
     if (Test-Path $hdd) { $dbArgs += @("-c", "mount c `"$((Resolve-Path $hdd).Path)`"") }
