@@ -267,11 +267,27 @@ static u8 gf1_read(u16 p) {
   return 0xFF;
 }
 
-/* ---- the floppy controller: MSR, DOR, and the commands the tool sends ---- */
+/* ---- the floppy controller: MSR, DOR, CCR, and the commands the tools send ----
+   fd8888's simulation puts its own disk behind sim_disk_io; without one the
+   disk is a write-protected 360K disk of disk_byte(). */
+
+void (*sim_disk_io)(int wr, u32 lba, u8 IT8_FAR *sec);
+unsigned sim_disk_spt = 9;    /* 9 = 360K, 15 = 1.2 MB */
+int sim_disk_state = 1;       /* 0 = no disk, 1 = writable, 2 = write protected */
+unsigned sim_faults;          /* things a real card would not have forgiven */
+const char *sim_fault_text = "";
+static void sim_fault(const char *m) {
+  sim_faults++;
+  sim_fault_text = m;
+#ifndef FD_SIM                /* fd8888 is resident: no DOS call from there */
+  printf("-sim: %s\n", m);
+#endif
+}
 
 static u8 fdor, fcmd[9], fres[7];
 static unsigned fn, fneed, fnres, fpos, fpcn, fints, fst0;
-static int fint;
+static int fint, fstuck;
+static u8 fccr;
 static u32 fbusy_t, fbusy_len, fsectors;
 
 static u8 disk_byte(u32 lba, unsigned i) { return (u8)(lba * 7u + i * 3u + (i >> 8) * 29u + (lba >> 5)); }
@@ -283,33 +299,89 @@ static void fdc_done(u8 a, u8 b, u8 c, u8 d, u8 e, u8 f, u8 g, u32 us) {
   fbusy_len = us;
 }
 
-static void fdc_read_data(void) {
+/* a disk side's place under the head: does this header come by? */
+static int fdc_at(u8 c, u8 r) {
+  unsigned spt = sim_disk_spt;
+  if (!(fdor & 0x10u) || r == 0 || r > spt || (fccr & 3u) != (spt == 15u ? 0u : 1u))
+    return 0;
+  return spt == 15u ? c == fpcn : c * 2u == fpcn;
+}
+static u32 fdc_lba(u8 c, u8 h, u8 r) { return ((u32)c * 2u + h) * sim_disk_spt + r - 1u; }
+
+static void disk_get(u32 lba, u8 IT8_FAR *p) {
+  unsigned i;
+  if (sim_disk_io)
+    sim_disk_io(0, lba, p);
+  else
+    for (i = 0; i < 512u; ++i)
+      p[i] = disk_byte(lba, i);
+}
+
+/* READ DATA and WRITE DATA */
+static void fdc_data(int wr) {
   u8 c = fcmd[2], h = fcmd[3], r = fcmd[4], eot = fcmd[6];
   u32 left = (u32)dc[2].count + 1u, k = 0;
-  u8 IT8_FAR *dst = host(&dc[2]);
-  if (!dc[2].armed || dc[2].masked || (dc[2].mode & 0x0Fu) != 0x06u) {
-    puts("-sim: READ DATA with channel 2 not armed for a write to memory");
+  u8 IT8_FAR *mem = host(&dc[2]);
+  if (!dc[2].armed || dc[2].masked || (dc[2].mode & 0x0Fu) != (wr ? 0x0Au : 0x06u)) {
+    sim_fault(wr ? "WRITE DATA with channel 2 not armed for a read of memory" : "READ DATA with channel 2 not armed for a write to memory");
     fdc_done((u8)(0x40u | (h << 2)), 0x10, 0, c, h, r, 2, 1000);
     return;
   }
-  if (c * 2u != fpcn || r == 0 || r > 9u || !(fdor & 0x10u)) {
+  if (wr && (sim_disk_state != 1 || !sim_disk_io)) {
+    fdc_done((u8)(0x40u | (h << 2)), 0x02, 0, c, h, r, 2, 1000);
+    return;
+  }
+  if (!fdc_at(c, r)) {
     fdc_done((u8)(0x40u | (h << 2)), 0x04, 0, c, h, r, 2, 100000ul);
     return;
   }
-  for (; r <= eot && left >= 512u; ++r, left -= 512u) {
-    u32 lba = ((u32)c * 2u + h) * 9u + r - 1u;
-    unsigned i;
-    for (i = 0; i < 512u; ++i)
-      dst[(unsigned)k++] = disk_byte(lba, i);
+  for (; r <= eot && r <= sim_disk_spt && left >= 512u; ++r, left -= 512u, k += 512u) {
+    if (wr)
+      sim_disk_io(1, fdc_lba(c, h, r), mem + (unsigned)k);
+    else
+      disk_get(fdc_lba(c, h, r), mem + (unsigned)k);
     fsectors++;
   }
-  fdc_done((u8)(h << 2), 0, 0, (u8)(c + 1u), h, 1, 2, (k / 512u) * 20000ul);
+  if (r <= eot && left) {   /* a sector number past the disk's last one */
+    fdc_done((u8)(0x40u | (h << 2)), 0x04, 0, c, h, r, 2, 300000ul);
+    return;
+  }
+  fdc_done((u8)(h << 2), 0, 0, (u8)(c + 1u), h, 1, 2, (k / 512u) * (sim_disk_spt == 15u ? 11000ul : 18000ul));
+}
+
+static void fdc_format(void) {
+  u8 h = (u8)((fcmd[1] >> 2) & 1u), n = fcmd[3], i;
+  u8 IT8_FAR *ids = host(&dc[2]);
+  static u8 sec[512];
+  if (!dc[2].armed || dc[2].masked || (dc[2].mode & 0x0Fu) != 0x0Au || (u32)dc[2].count + 1u < n * 4u) {
+    sim_fault("FORMAT with channel 2 not armed for a read of memory");
+    fdc_done((u8)(0x40u | (h << 2)), 0x10, 0, 0, h, 1, 2, 1000);
+    return;
+  }
+  if (sim_disk_state != 1 || !sim_disk_io) {
+    fdc_done((u8)(0x40u | (h << 2)), 0x02, 0, 0, h, 1, 2, 1000);
+    return;
+  }
+  if (n != sim_disk_spt || !fdc_at(ids[0], 1))
+    sim_fault("FORMAT of a layout this simulated disk does not have");
+  memset(sec, fcmd[5], sizeof sec);
+  for (i = 0; i < n; ++i) {
+    if (ids[i * 4u + 1u] != h || ids[i * 4u + 2u] != i + 1u || ids[i * 4u + 3u] != 2u)
+      sim_fault("FORMAT with a wrong ID table");
+    else
+      sim_disk_io(1, fdc_lba(ids[0], h, (u8)(i + 1u)), (u8 IT8_FAR *)sec);
+  }
+  fdc_done((u8)(h << 2), 0, 0, ids[0], h, n, 2, 200000ul);
 }
 
 static void fdc_exec(void) {
-  u8 op = fcmd[0];
+  u8 op = fcmd[0], h = (u8)((fcmd[1] >> 2) & 1u);
   fn = 0;
   fnres = fpos = 0;
+  if (sim_disk_state == 0 && (op == 0x4A || op == 0x46 || op == 0x45 || op == 0x4D)) {
+    fstuck = 1;   /* waits for an index hole */
+    return;
+  }
   switch (op) {
   case 0x08: /* SENSE INTERRUPT */
     if (fints) { fres[0] = (u8)(0xC0u | (4u - fints)); fints--; fnres = 2; }
@@ -320,11 +392,20 @@ static void fdc_exec(void) {
     break;
   case 0x07: fpcn = 0; fst0 = 0x20; fint = 1; break;
   case 0x0F: fpcn = fcmd[2]; fst0 = 0x20u | (fcmd[1] & 4u); fint = 1; break;
-  case 0x4A:
-    if (fdor & 0x10u) fdc_done((u8)(fcmd[1] & 4u), 0, 0, (u8)(fpcn / 2u), (u8)((fcmd[1] >> 2) & 1u), 5, 2, 20000ul);
-    else fdc_done(0x40, 1, 0, 0, 0, 0, 0, 100000ul);
+  case 0x04:
+    fres[0] = (u8)((sim_disk_state == 2 ? 0x40u : 0u) | 0x28u | (fpcn ? 0u : 0x10u) | (fcmd[1] & 4u));
+    fnres = 1;
+    fbusy_len = 0;
     break;
-  case 0x46: fdc_read_data(); break;
+  case 0x4A: {
+    u8 c = (u8)(sim_disk_spt == 15u ? fpcn : fpcn / 2u);
+    if (fdc_at(c, 5)) fdc_done((u8)(h << 2), 0, 0, c, h, 5, 2, 20000ul);
+    else fdc_done((u8)(0x40u | (h << 2)), 1, 0, 0, 0, 0, 0, 400000ul);
+    break;
+  }
+  case 0x46: fdc_data(0); break;
+  case 0x45: fdc_data(1); break;
+  case 0x4D: fdc_format(); break;
   }
 }
 
@@ -332,7 +413,7 @@ static u8 fdc_read(u16 p) {
   if (p == 0x3F4) {
     if (!(fdor & 4u))
       return 0;
-    if (fnres && it8_clock_us() - fbusy_t < fbusy_len)
+    if (fstuck || (fnres && it8_clock_us() - fbusy_t < fbusy_len))
       return 0x10;
     if (mode == SIM_STALL && fsectors >= 300ul && fnres) {
       fsectors = 0;
@@ -355,10 +436,14 @@ static void fdc_write(u16 p, u8 v) {
       fints = 4;
       fn = fnres = 0;
     }
+    if (!(v & 4u))
+      fstuck = 0;
     fdor = v;
-  } else if (p == 0x3F5 && !fnres && (fdor & 4u)) {
+  } else if (p == 0x3F7) {
+    fccr = v;
+  } else if (p == 0x3F5 && !fnres && !fstuck && (fdor & 4u)) {
     if (fn == 0)
-      fneed = v == 0x03 ? 3u : v == 0x07 || v == 0x4A ? 2u : v == 0x0F ? 3u : v == 0x46 ? 9u : 1u;
+      fneed = v == 0x03 || v == 0x0F ? 3u : v == 0x07 || v == 0x4A || v == 0x04 ? 2u : v == 0x46 || v == 0x45 ? 9u : v == 0x4D ? 6u : 1u;
     fcmd[fn++] = v;
     if (fn == fneed)
       fdc_exec();
@@ -405,7 +490,7 @@ static void ne_write(u16 p, u8 v) {
       *ne_at() = v;
     ne_step();
   } else if (r == 0) {
-    ncr = v;
+    ncr = (u8)(v | (ncr & 2u));   /* the start bit stays on after a stop */
   } else if (ncr & 0x40u) {
     if (r == 0x0Du) nmar5 = v;
   } else {

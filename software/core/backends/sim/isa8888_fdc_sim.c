@@ -38,6 +38,7 @@ typedef struct fs_ctx {
   unsigned pending_ints;     /* after a reset: four SENSE INTERRUPTs (drives 0-3) */
   int int_valid;
   uint8_t int_st0;
+  int ejected, stuck;        /* no disk; a command waits for an index hole that never comes */
   uint8_t cmd[9];
   unsigned ncmd, need;
   uint8_t res[7];
@@ -398,6 +399,11 @@ static void execute(fs_ctx *s)
 {
   uint8_t r[7];
   uint8_t c = s->cmd[0];
+  if (s->ejected && ((c & 0x1Fu) == 0x0Au || (c & 0x1Fu) == 0x06u || (c & 0x1Fu) == 0x05u || (c & 0x1Fu) == 0x0Du)) {
+    s->stuck = 1;
+    s->nres = 0;
+    return;
+  }
   switch (c & 0x1Fu) {
   case 0x03:
     ++s->st.specifies;
@@ -478,7 +484,7 @@ static uint8_t msr(fs_ctx *s)
 {
   if (!(s->dor & 0x04))
     return 0x00;                 /* held in reset */
-  if (fs_now(s) < s->busy_until)
+  if (s->stuck || fs_now(s) < s->busy_until)
     return 0x10;                 /* execution phase */
   if (s->rpos < s->nres)
     return 0xD0;                 /* result: RQM | DIO | CB */
@@ -609,6 +615,7 @@ static int fs_port_write(void *c, uint16_t port, uint8_t v)
       s->specified = 0;
     }
     if (!(v & 0x04)) {
+      s->stuck = 0;
       s->ncmd = 0;
       s->nres = s->rpos = 0;
     }
@@ -830,5 +837,8 @@ int isa8888_fdc_sim_change_disk(isa8888_backend *be, const char *image, const ui
     return -1;
   s->nfaults = 0;
   memset(s->fault_hits, 0, sizeof(s->fault_hits));
+  s->ejected = 0;
   return 0;
 }
+
+void isa8888_fdc_sim_eject(isa8888_backend *be) { ((fs_ctx *)be->ctx)->ejected = 1; }

@@ -1,11 +1,11 @@
 # IT8888 DOS bring-up utility
 
 This is a DOS-side port of the current Windows/KMDF IT8888 VDMA/DDMA bring-up code.
-It is intentionally a **plain DOS test utility/library**, not a resident driver yet.
+`it8dos` is a plain DOS test utility; `fd8888` is a small resident driver that makes the real floppy drive A:.
 
 ## Test every card on real DOS (setup, cards, test)
 
-Written 2026-12-24. Run in simulation only: not yet run on the card.
+Passed on the M93p on 2026-12-24, from a FreeDOS stick, with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: the disk the same as on Windows, 91 PicoGUS uploads with none wrong, slowest access 20 us. In a second run in the same boot the NE2000 check failed: it did not expect the chip's start bit to stay on. Fixed the same day; then two runs in one boot passed.
 
 `it8dos test` does on real DOS what `software\testbed\regress.ps1` does on Windows, with the same core code: one card setup per boot, the list of cards that answer, then a test of each card.
 
@@ -39,6 +39,37 @@ it8dos test sha=839D351F1C97
 - `it8dos setup` does only the card setup, `it8dos cards` the setup and the list. A second run in the same boot writes nothing to the setup. After `gussetup` or `init` it refuses: restart the PC first.
 - `it8dos setup pgus` and `it8dos cards pgus` open the PicoGUS's control port in place of the VGA's port 102h.
 - DOS has no card memory (A0000h-FFFFFh) through the card yet.
+
+## The real floppy as A: (fd8888)
+
+**Status, 2026-12-24:** first run on the M93p from a FreeDOS stick. Reading passed: 495 sectors, no failed call, slowest access 5 us. Writing passed on a good 360K disk, freshly formatted by `it8888ctl fdc-write-image`: an 88 KB file (176 sectors with the FAT and directory), no failed call, and Windows read it back the same byte for byte. An earlier copy to an old disk had 78 sectors with CRC errors; that disk also failed in Windows, though in other places. Not tried on the card yet: FORMAT and 1.2 MB disks.
+
+`fd8888` stays in memory and answers the BIOS disk calls (INT 13h) for drive 0, so DOS and its programs use the floppy drive on the ISA8888 as A:. Copy `dist\it8dos.exe` and `dist\fd8888.exe` to the DOS stick, then in DOS:
+
+```bat
+it8dos setup
+fd8888
+dir a:
+```
+
+`it8dos setup` runs once after the PC was switched on. Both lines can go at the end of `AUTOEXEC.BAT`.
+
+| Command | What it does |
+|---|---|
+| `fd8888` | loads it, about 64 KB of conventional memory |
+| `fd8888 /s` | calls, sectors read and written, failed calls, the slowest card access |
+| `fd8888 /u` | takes it out of memory (needed before `it8dos test` or `it8dos cards`) |
+
+- 360K, 320K and 1.2 MB disks, told apart by themselves. A 1.2 MB drive is assumed.
+- It writes. The first time on a new setup, read a disk first, then write to one you can lose.
+- DOS does not read back what it writes. With an old disk, type `verify on` first: then DOS reports a sector that cannot be read back.
+- FORMAT works as on any PC with a 1.2 MB drive: a 360K disk needs `format a: /4` (or `/f:360` in DOS 5 and later). Without it DOS formats 1.2 MB.
+- The motor goes off 2 seconds after the last use. After that the disk is looked at again, so a changed disk is noticed.
+- One card access of 20 ms or more turns A: off until the PC was off at the wall for 30 seconds. A message on the screen says so, and `fd8888 /s` shows the access.
+- DOS must have started from another drive than A:. A stick that starts as C: is fine. No EMM386 or JEMM386.
+- Programs that use the floppy controller's own ports (3F0h-3F7h), such as copy-protected games and some disk copiers, do not see the drive.
+
+Simulation (2026-12-24): FreeDOS, MS-DOS 3.3 and MS-DOS 6.22, each started in DOSBox-X with a BIOS that has no floppy drive and a simulated card behind `fd8888`. DIR, COPY both ways, DEL, CHKDSK, a program run from A:, changing between 360K and 1.2 MB disks, no disk, a write-protected disk, a slow access and unloading all did the right thing, and FORMAT did in both MS-DOS versions. Files written to A: were the same bytes in the disk image. `build_watcom.bat sim` builds that version (`fd8888_sim.c`).
 
 ## What was ported
 
@@ -180,7 +211,7 @@ cd C:\Users\<you>\Documents\GitHub\ISA8888\software\drivers\dos\it8dos
 .\build.ps1
 ```
 
-The first run asks for the Open Watcom folder and keeps the answer in `build\watcom-path.txt`. Press Enter for `tools\watcom` in the repository (ignored by git). If the folder has no Open Watcom, the script offers to download the Open Watcom 2.0 snapshot (about 150 MB) and unpack it there. `-Watcom <folder>` picks another folder, `-Clean` rebuilds from scratch. The output is `dist\it8dos.exe`. Works in Windows PowerShell 5.1 and PowerShell 7.
+The first run asks for the Open Watcom folder and keeps the answer in `build\watcom-path.txt`. Press Enter for `tools\watcom` in the repository (ignored by git). If the folder has no Open Watcom, the script offers to download the Open Watcom 2.0 snapshot (about 150 MB) and unpack it there. `-Watcom <folder>` picks another folder, `-Clean` rebuilds from scratch. The output is `dist\it8dos.exe` and `dist\fd8888.exe`. Works in Windows PowerShell 5.1 and PowerShell 7.
 
 ## GUS upload on the portable service (gussetup, gusup)
 

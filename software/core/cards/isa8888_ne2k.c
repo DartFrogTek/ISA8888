@@ -117,7 +117,8 @@ int isa8888_ne2k_probe(const isa8888_backend *be, uint16_t base, isa8888_ne2k *n
       ne_w(&c, NE_CR, 0x61) != 0 || ne_w(&c, NE_TCR, mar5) != 0 || ne_w(&c, NE_CR, 0x21) != 0 ||
       ne_r(&c, NE_CR, &v) != 0)
     return -1;
-  if ((v & 0x3Fu) != 0x21) return 1;
+  /* bit 1 (start) stays on in a chip that has run: 23h, seen on an RTL8019 */
+  if ((v & 0xFDu) != 0x21) return 1;
 
   if (ne_r(&c, NE_RESET, &v) != 0 || ne_w(&c, NE_RESET, v) != 0) return -1;
   k = ne_wait(&c, 0x80, 500);

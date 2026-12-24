@@ -438,6 +438,57 @@ static void test_write_slow_stop(void)
   rig_close(&r, 0);
 }
 
+static void test_write_sectors(void)
+{
+  rig r;
+  uint8_t s[512], *nimg = make_image(720, 5);
+  uint32_t len = 0, i;
+  const uint8_t *disk;
+  isa8888_fdc_sim_stats ss;
+  printf("writing some sectors of a track, a disk of another layout, no disk\n");
+  if (rig_open(&r, "360k", 720, NULL, "auto", 0)) { fails++; free(nimg); return; }
+  CHECK(isa8888_floppy_write_sectors(r.f, 3, 1, 8, 3, nimg) == ISA8888_FLOPPY_BAD_ARG);
+  CHECK(isa8888_floppy_write_sectors(r.f, 3, 1, 0, 1, nimg) == ISA8888_FLOPPY_BAD_ARG);
+  CHECK(isa8888_floppy_read(r.f, 65, s) == ISA8888_FLOPPY_OK);          /* C3 H1 S3 cached */
+  CHECK(isa8888_floppy_write_sectors(r.f, 3, 1, 3, 4, nimg) == ISA8888_FLOPPY_OK);
+  CHECK(isa8888_floppy_read(r.f, 65, s) == ISA8888_FLOPPY_OK && !memcmp(s, nimg, 512)); /* not from the old cache */
+  CHECK(isa8888_floppy_write_sectors(r.f, 39, 1, 9, 1, nimg + 512) == ISA8888_FLOPPY_OK);
+  disk = isa8888_fdc_sim_disk(&r.be, &len);
+  for (i = 0; i < 720u; ++i) {
+    const uint8_t *want = i >= 65u && i < 69u ? nimg + (i - 65u) * 512u : i == 719u ? nimg + 512 : r.img + i * 512u;
+    if (memcmp(disk + i * 512u, want, 512)) { CHECK(!"another sector changed"); break; }
+  }
+  /* a 1.2 MB disk goes in after the motor went off: the 360K write must not reach it */
+  {
+    uint8_t *big = make_image(2400, 9);
+    r.be.sleep_ms(r.be.ctx, 3100);
+    isa8888_floppy_poll(r.f);
+    CHECK(isa8888_fdc_sim_change_disk(&r.be, NULL, big, 2400u * 512u, "1200k") == 0);
+    CHECK(isa8888_floppy_check_disk(r.f) == ISA8888_FLOPPY_OK);
+    CHECK(isa8888_floppy_write_sectors(r.f, 10, 0, 1, 1, nimg) == ISA8888_FLOPPY_NOT_FOUND);
+    disk = isa8888_fdc_sim_disk(&r.be, &len);
+    CHECK(len == 2400u * 512u && !memcmp(disk, big, len));
+    isa8888_floppy_flush(r.f);
+    CHECK(isa8888_floppy_read(r.f, 0, s) == ISA8888_FLOPPY_OK && !memcmp(s, big, 512));
+    CHECK(isa8888_floppy_geometry(r.f)->sectors_per_track == 15);
+    /* taken out */
+    r.be.sleep_ms(r.be.ctx, 3100);
+    isa8888_floppy_poll(r.f);
+    isa8888_fdc_sim_eject(&r.be);
+    CHECK(isa8888_floppy_check_disk(r.f) == ISA8888_FLOPPY_FAILED);
+    CHECK(isa8888_floppy_check_disk(r.f) == ISA8888_FLOPPY_FAILED && !isa8888_floppy_stopped(r.f));
+    CHECK(isa8888_fdc_sim_change_disk(&r.be, NULL, big, 2400u * 512u, "1200k") == 0);
+    CHECK(isa8888_floppy_check_disk(r.f) == ISA8888_FLOPPY_OK);
+    CHECK(isa8888_floppy_read(r.f, 100, s) == ISA8888_FLOPPY_OK && !memcmp(s, big + 51200, 512));
+    CHECK(isa8888_floppy_set_layout(r.f, "360k") && !isa8888_floppy_set_layout(r.f, "nope"));
+    free(big);
+  }
+  isa8888_fdc_sim_get_stats(&r.be, &ss);
+  CHECK(ss.sectors_written == 5);
+  free(nimg);
+  rig_close(&r, 0);
+}
+
 int main(int argc, char **argv)
 {
   verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -451,6 +502,7 @@ int main(int argc, char **argv)
   test_create_checks();
   test_write_disk();
   test_write_protect();
+  test_write_sectors();
   test_write_verify();
   test_write_slow_stop();
   printf("test_floppy: %s (%d failures)\n", fails ? "FAIL" : "ok", fails);

@@ -216,6 +216,10 @@ void sim_out8(u16 port, u8 v);
 void sim_out16(u16 port, u16 v);
 void sim_out32(u16 port, u32 v);
 u32 it8_clock_us(void);
+extern void (*sim_disk_io)(int wr, u32 lba, u8 IT8_FAR *sec);
+extern unsigned sim_disk_spt, sim_faults;
+extern int sim_disk_state;
+extern const char *sim_fault_text;
 
 /* commands on the portable service (dos_svc.c) */
 int it8_cmd_path(void);

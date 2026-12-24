@@ -604,6 +604,15 @@ static void usage(void) {
   puts("it8dos test [disk=360k|360k-250|320k|320k-250|1200k] [sha=<first digits>] [out=<file>] [skip=fdc,gus,ne2k] [log=<file>]");
 }
 
+/* fd8888 (fd8888.c) has the floppy controller and answers this BIOS call */
+static int fd8888_resident(void) {
+  union REGS q;
+  q.x.ax = 0xD800;
+  q.x.dx = 0;
+  int86(0x13, &q, &q);
+  return q.x.ax == 0x8888u;
+}
+
 int it8_cmd_cards(int argc, char **argv) {
   int testing = !strcmp(argv[1], "test"), listing = testing || !strcmp(argv[1], "cards");
   int fifth = ISA8888_SETUP_VGA, i, rc;
@@ -628,6 +637,10 @@ int it8_cmd_cards(int argc, char **argv) {
       usage();
       return 1;
     }
+  }
+  if (listing && fd8888_resident()) {
+    puts("fd8888 is loaded and uses the floppy controller: run fd8888 /u first.");
+    return 1;
   }
   n_res = n_fail = broke = 0;
   lf = fopen(log, "a");

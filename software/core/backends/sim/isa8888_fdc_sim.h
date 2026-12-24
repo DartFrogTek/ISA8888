@@ -86,6 +86,10 @@ const uint8_t *isa8888_fdc_sim_disk(const isa8888_backend *be, uint32_t *len);
 int isa8888_fdc_sim_change_disk(isa8888_backend *be, const char *image, const uint8_t *data, uint32_t len,
                                 const char *geometry);
 
+/* The disk taken out: a command that looks for a sector never ends, until a
+   reset.  change_disk puts one in. */
+void isa8888_fdc_sim_eject(isa8888_backend *be);
+
 #ifdef __cplusplus
 }
 #endif

@@ -270,15 +270,15 @@ Added 2026-12-20.
 
 **Why:** real DOS is first-class. Fixes go in the right layer, and the core already builds as 16-bit DOS code (it8dos).
 
-**Status (2026-12-24):** `it8dos test` does the card setup, lists the cards and tests the floppy, the PicoGUS and the NE2000 with the core code Windows uses ([how to](../../software/drivers/dos/it8dos/README_DOS.md#test-every-card-on-real-dos-setup-cards-test)). Passed in simulation. Next: the first run on the M93p with the three cards, then the resident driver.
+**Status (2026-12-24):** `it8dos test` does the card setup, lists the cards and tests the floppy, the PicoGUS and the NE2000 with the core code Windows uses ([how to](../../software/drivers/dos/it8dos/README_DOS.md#test-every-card-on-real-dos-setup-cards-test)). Passed on the M93p from a FreeDOS stick, with the three cards behind the ASM1083. Two runs in one boot pass since the NE2000 check was fixed. `fd8888` reads and writes a real 360K disk as A:. Next: sound cards.
 
 **To do:** grow it8dos from bring-up commands (`path`, `gussetup`, `gusup`) into the setup tool a DOS user runs once at boot. It should use the same core code as Windows: path, windows, DMA, card modules. Add a DOS test pass to every change that touches core, on the card and in DOSBox-X (`-sim`, `-sim:asm`).
 
-**The floppy as A: on real DOS** (added 2026-12-23, asked for after DOSBox-X kept its music going during floppy reads):
+**The floppy as A: on real DOS** (added 2026-12-23, asked for after DOSBox-X kept its music going during floppy reads). **Status (2026-12-24):** written, `fd8888` ([how to](../../software/drivers/dos/it8dos/README_DOS.md#the-real-floppy-as-a-fd8888)); reading, writing, FORMAT and changed disks passed in simulation, with a real FreeDOS, DOS 3.3 and DOS 6.22. On the M93p, reading passed the same day. Writing passed too, on a good 360K disk formatted in Windows: an 88 KB file with `verify on`, no failed call, and Windows read it back the same byte for byte. An earlier copy to an old, partly bad disk had CRC errors. FORMAT and 1.2 MB disks are not tried on the card yet.
 
 - A resident driver answers the BIOS disk calls (INT 13h) for A: with the floppy core (`cards/isa8888_floppy.c`) on `service_hw`. It waits with interrupts on, as a BIOS does, so music played from interrupts goes on. No multitasking is needed.
 - It does not need the port trapping that sound cards need, so it can come first.
-- To check: the floppy core's size and speed as resident 16-bit code (it runs in `it8dos test`), and disk change detection.
+- It takes about 64 KB of conventional memory. To check on the card: speed, and music from interrupts during a read.
 - Sound cards on real DOS are the larger part: games use ports such as 240h and the PC's own DMA controller, so both have to be trapped and passed to the card (see the throttler item).
 
 ## CPU throttler for real DOS (DOSBox-X style cycles)

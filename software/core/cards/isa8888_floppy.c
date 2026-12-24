@@ -10,8 +10,14 @@
 #include <string.h>
 
 #define FLOPPY_SLOW_US      20000u   /* one port access this slow stops all card access */
-#define FLOPPY_MAX_SPT      18u
+#define FLOPPY_MAX_SPT      ISA8888_FLOPPY_MAX_SPT
 #define FLOPPY_DEADLINE_US  6000000u /* backend watchdog for one armed read */
+
+/* zeroed memory for the drive's state */
+#ifndef ISA8888_FLOPPY_ALLOC
+#define ISA8888_FLOPPY_ALLOC(n) calloc(1, (n))
+#define ISA8888_FLOPPY_FREE(p) free(p)
+#endif
 
 #define CS_UNKNOWN 0u
 #define CS_GOOD    1u
@@ -26,6 +32,7 @@ struct isa8888_floppy {
   int auto_cfg;              /* geometry "auto" was asked for (flush starts the detection again) */
   uint16_t base;
   unsigned ch, retries, motor_off_ms;
+  uint32_t slow_us;
   int stopped;
   uint32_t poll_gap_ms; /* while a DMA transfer runs: ms between MSR reads (0 = back to back) */
   int up;                    /* reset, SPECIFY and recalibrate done */
@@ -37,7 +44,9 @@ struct isa8888_floppy {
   uint8_t cstat[FLOPPY_MAX_SPT + 1];
   uint8_t cdata[FLOPPY_MAX_SPT * 512u];
   uint8_t one[512];
+#ifndef ISA8888_FLOPPY_SMALL
   uint8_t back[FLOPPY_MAX_SPT * 512u]; /* read back of a written track */
+#endif
   uint8_t lres[7];           /* the last DMA command's result */
   int nlres;
   isa8888_floppy_stats st;
@@ -45,6 +54,12 @@ struct isa8888_floppy {
 
 /* ---- log and clock ---- */
 
+#ifdef ISA8888_FLOPPY_SMALL
+#define FLOG(args) ((void)0)
+#define FERR(args) ((void)err, (void)errlen, (void)gn)
+#else
+#define FERR(args) snprintf args
+#define FLOG(args) flog args
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((format(printf, 2, 3)))
 #endif
@@ -59,14 +74,16 @@ static void flog(isa8888_floppy *f, const char *fmt, ...)
   va_end(ap);
   f->o.log(f->o.log_ctx, msg);
 }
+#endif
 
-static uint64_t now_us(isa8888_floppy *f) { return f->be.now_us(f->be.ctx); }
-static void sleep_ms(isa8888_floppy *f, uint32_t ms) { f->be.sleep_ms(f->be.ctx, ms); }
+static uint64_t clock_us(isa8888_floppy *f) { return f->be.now_us(f->be.ctx); }
+static void wait_ms(isa8888_floppy *f, uint32_t ms) { f->be.sleep_ms(f->be.ctx, ms); }
 
 static void stop_all(isa8888_floppy *f, const char *why)
 {
+  (void)why;
   if (!f->stopped)
-    flog(f, "floppy: %s: no more card access until a power-off", why);
+    FLOG((f, "floppy: %s: no more card access until a power-off", why));
   f->stopped = 1;
   f->up = 0;
   if (f->be.stop_all)
@@ -82,16 +99,20 @@ static int io_access(isa8888_floppy *f, int wr, unsigned reg, uint8_t *v)
   uint16_t port = (uint16_t)(f->base + reg);
   if (f->stopped)
     return -1;
-  t0 = now_us(f);
+  t0 = clock_us(f);
   rc = wr ? f->be.port_write(f->be.ctx, port, *v) : f->be.port_read(f->be.ctx, port, v);
-  dt = now_us(f) - t0;
+  dt = clock_us(f) - t0;
   if (dt > f->st.slowest_us)
     f->st.slowest_us = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
-  if (rc != 0 || dt >= FLOPPY_SLOW_US) {
+  if (rc != 0 || dt >= f->slow_us) {
+#ifdef ISA8888_FLOPPY_SMALL
+    stop_all(f, "slow");
+#else
     char why[96];
     snprintf(why, sizeof(why), "FDC %s %04X %s after %u us", wr ? "write" : "read", (unsigned)port,
              rc != 0 ? "refused" : "SLOW", (unsigned)dt);
     stop_all(f, why);
+#endif
     return -1;
   }
   return 0;
@@ -103,7 +124,7 @@ static int io_out(isa8888_floppy *f, unsigned reg, uint8_t v) { return io_access
    nothing answering), 2 = timeout. */
 static int wait_msr(isa8888_floppy *f, uint8_t mask, uint8_t want, uint32_t ms, uint8_t *last)
 {
-  uint64_t t0 = now_us(f);
+  uint64_t t0 = clock_us(f);
   uint8_t m = 0;
   do {
     if (io_in(f, ISA8888_FDC_REG_MSR, &m))
@@ -117,8 +138,8 @@ static int wait_msr(isa8888_floppy *f, uint8_t mask, uint8_t want, uint32_t ms, 
       return 0;
     }
     if (f->poll_gap_ms)
-      sleep_ms(f, f->poll_gap_ms); /* a few MSR reads during the transfer, not a tight loop */
-  } while (now_us(f) - t0 < (uint64_t)ms * 1000u);
+      wait_ms(f, f->poll_gap_ms); /* a few MSR reads during the transfer, not a tight loop */
+  } while (clock_us(f) - t0 < (uint64_t)ms * 1000u);
   if (last) *last = m;
   return 2;
 }
@@ -127,11 +148,12 @@ static int fdc_send(isa8888_floppy *f, const uint8_t *b, int n, const char *what
 {
   int i;
   uint8_t m = 0;
+  (void)what;
   for (i = 0; i < n; ++i) {
     int w = wait_msr(f, 0xC0, 0x80, 500, &m);
     if (w) {
       if (!f->stopped)
-        flog(f, "floppy: %s byte %d not taken (MSR %02X%s)", what, i, m, w == 2 ? ", timeout" : "");
+        FLOG((f, "floppy: %s byte %d not taken (MSR %02X%s)", what, i, m, w == 2 ? ", timeout" : ""));
       return 1;
     }
     if (io_out(f, ISA8888_FDC_REG_FIFO, b[i]))
@@ -167,7 +189,7 @@ static int fdc_result_dma(isa8888_floppy *f, uint8_t *res, unsigned bytes)
   uint32_t quiet = (uint32_t)(bytes / 32u);
   int n;
   if (quiet > 10u)
-    sleep_ms(f, quiet - 5u);
+    wait_ms(f, quiet - 5u);
   f->poll_gap_ms = 3;
   n = fdc_result(f, res, 7, 2500);
   f->poll_gap_ms = 0;
@@ -195,12 +217,12 @@ static int fdc_bringup(isa8888_floppy *f)
   isa8888_fdc_cmd_specify(spec, 0xDF, 0x10, 0); /* 03 DF 20: DMA mode */
   if (io_out(f, ISA8888_FDC_REG_DOR, 0x00))
     return 1;
-  sleep_ms(f, 50);
+  wait_ms(f, 50);
   if (io_in(f, ISA8888_FDC_REG_MSR, &m) || io_out(f, ISA8888_FDC_REG_CCR, f->g->rate_select) ||
       io_in(f, ISA8888_FDC_REG_MSR, &m) || io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 0, 1)))
     return 1;
   f->rate_pending = 0;
-  sleep_ms(f, 100);
+  wait_ms(f, 100);
   for (i = 0; i < 4; ++i)
     if (fdc_sense(f, &st0, &pcn))
       return 1;
@@ -209,7 +231,7 @@ static int fdc_bringup(isa8888_floppy *f)
   if (io_in(f, ISA8888_FDC_REG_MSR, &m) || io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 1, 1)))
     return 1;
   f->motor = 1;
-  sleep_ms(f, 1000);
+  wait_ms(f, 1000);
   return 0;
 }
 
@@ -222,12 +244,12 @@ static int fdc_recal(isa8888_floppy *f)
   for (i = 0; i < 2; ++i) {
     if (fdc_send(f, recal, 2, "RECALIBRATE"))
       return 1;
-    sleep_ms(f, 1000);
+    wait_ms(f, 1000);
     if (fdc_sense(f, &st0, &pcn))
       return 1;
   }
   if (!isa8888_fdc_seek_done(st0) || pcn != 0) {
-    flog(f, "floppy: RECALIBRATE -> ST0 %02X PCN %02X (want 20 00)", st0, pcn);
+    FLOG((f, "floppy: RECALIBRATE -> ST0 %02X PCN %02X (want 20 00)", st0, pcn));
     return 1;
   }
   f->curp = 0;
@@ -244,15 +266,15 @@ static int fdc_seek(isa8888_floppy *f, unsigned head, unsigned pcyl)
   if (fdc_send(f, seek, isa8888_fdc_cmd_seek(seek, 0, head, pcyl), "SEEK"))
     return 1;
   ms = d * 10u + 60u;
-  sleep_ms(f, ms > 1000u ? 1000u : ms);
+  wait_ms(f, ms > 1000u ? 1000u : ms);
   if (fdc_sense(f, &st0, &pcn))
     return 1;
   if (!isa8888_fdc_seek_done(st0) || pcn != pcyl) {
-    flog(f, "floppy: SEEK %u -> ST0 %02X PCN %02X", pcyl, st0, pcn);
+    FLOG((f, "floppy: SEEK %u -> ST0 %02X PCN %02X", pcyl, st0, pcn));
     return 1;
   }
   f->curp = pcyl;
-  sleep_ms(f, 25); /* head settle */
+  wait_ms(f, 25); /* head settle */
   return 0;
 }
 
@@ -264,12 +286,12 @@ static int ready_at(isa8888_floppy *f, unsigned head, unsigned pcyl)
     if (io_in(f, ISA8888_FDC_REG_MSR, &m))
       return ISA8888_FLOPPY_STOPPED;
     if (m == 0xFF) {
-      flog(f, "floppy: nothing answers at %04X (cfg60 = E30087F0 not set this boot? run dev_fdc_readid.ps1)",
-           (unsigned)(f->base + ISA8888_FDC_REG_MSR));
+      FLOG((f, "floppy: nothing answers at %04X (cfg60 = E30087F0 not set this boot? run dev_fdc_readid.ps1)",
+           (unsigned)(f->base + ISA8888_FDC_REG_MSR)));
       return ISA8888_FLOPPY_FAILED;
     }
-    flog(f, "floppy: FDC at %04X: reset, CCR %02X (%s), SPECIFY DMA, motor on, recalibrate", (unsigned)f->base,
-         f->g->rate_select, f->g->short_name);
+    FLOG((f, "floppy: FDC at %04X: reset, CCR %02X (%s), SPECIFY DMA, motor on, recalibrate", (unsigned)f->base,
+         f->g->rate_select, f->g->short_name));
     if (fdc_bringup(f) || fdc_recal(f))
       return f->stopped ? ISA8888_FLOPPY_STOPPED : ISA8888_FLOPPY_FAILED;
     f->up = 1;
@@ -283,13 +305,13 @@ static int ready_at(isa8888_floppy *f, unsigned head, unsigned pcyl)
       if (io_in(f, ISA8888_FDC_REG_MSR, &m) || io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 1, 1)))
         return ISA8888_FLOPPY_STOPPED;
       f->motor = 1;
-      sleep_ms(f, 1000); /* spin up */
+      wait_ms(f, 1000); /* spin up */
     }
   }
   if (fdc_seek(f, head, pcyl)) {
     if (f->stopped)
       return ISA8888_FLOPPY_STOPPED;
-    flog(f, "floppy: SEEK to %u failed: recalibrate and try once more", pcyl);
+    FLOG((f, "floppy: SEEK to %u failed: recalibrate and try once more", pcyl));
     if (fdc_recal(f) || fdc_seek(f, head, pcyl)) {
       f->up = 0;
       return f->stopped ? ISA8888_FLOPPY_STOPPED : ISA8888_FLOPPY_FAILED;
@@ -315,7 +337,7 @@ static int fdc_dma(isa8888_floppy *f, int to_isa, const uint8_t *cmd, int ncmd, 
   *nres = 0;
   off = f->be.dma_isa_offset(f->be.ctx, cnt);
   if (off == 0xFFFFFFFFu) {
-    flog(f, "floppy: no %u bytes inside one 64 KB page of the DMA buffer", (unsigned)cnt);
+    FLOG((f, "floppy: no %u bytes inside one 64 KB page of the DMA buffer", (unsigned)cnt));
     return -1;
   }
   if (to_isa) {
@@ -335,9 +357,9 @@ static int fdc_dma(isa8888_floppy *f, int to_isa, const uint8_t *cmd, int ncmd, 
   /* a card read after the last card write, then off the bus */
   if (io_in(f, ISA8888_FDC_REG_MSR, &m))
     return -1;
-  sleep_ms(f, 10);
+  wait_ms(f, 10);
   if ((to_isa ? f->be.ddma_arm_write : f->be.ddma_arm_read)(f->be.ctx, f->ch, off, cnt,
-                                                            now_us(f) + FLOPPY_DEADLINE_US) != 0) {
+                                                            clock_us(f) + FLOPPY_DEADLINE_US) != 0) {
     stop_all(f, to_isa ? "DDMA arm (RAM->ISA) refused" : "DDMA arm (ISA->RAM) refused");
     return -1;
   }
@@ -348,7 +370,7 @@ static int fdc_dma(isa8888_floppy *f, int to_isa, const uint8_t *cmd, int ncmd, 
   }
   if (f->stopped)
     return -1; /* a slow or refused access: no finish (it8888ctl: the gate decides) */
-  flog(f, "floppy: %s: no full result (%d bytes): DOR 08 (reset, gate on), MSR read, then the finish", what, n);
+  FLOG((f, "floppy: %s: no full result (%d bytes): DOR 08 (reset, gate on), MSR read, then the finish", what, n));
   if (io_out(f, ISA8888_FDC_REG_DOR, 0x08) || io_in(f, ISA8888_FDC_REG_MSR, &m))
     return -1;
   f->up = 0;
@@ -430,12 +452,12 @@ static int read_track(isa8888_floppy *f, unsigned cyl, unsigned head)
     for (s = 1; s < res[5]; ++s)
       f->cstat[s] = CS_GOOD;
     ++f->st.track_partial;
-    flog(f, "floppy: C%02u H%u: track read stopped at sector %u (ST0 %02X ST1 %02X ST2 %02X); sectors 1-%u kept",
-         cyl, head, res[5], res[0], res[1], res[2], res[5] - 1u);
+    FLOG((f, "floppy: C%02u H%u: track read stopped at sector %u (ST0 %02X ST1 %02X ST2 %02X); sectors 1-%u kept",
+         cyl, head, res[5], res[0], res[1], res[2], res[5] - 1u));
   } else {
     ++f->st.track_failed;
-    flog(f, "floppy: C%02u H%u: track read failed (%d result bytes, ST0 %02X ST1 %02X ST2 %02X)", cyl, head,
-         nres, res[0], res[1], res[2]);
+    FLOG((f, "floppy: C%02u H%u: track read failed (%d result bytes, ST0 %02X ST1 %02X ST2 %02X)", cyl, head,
+         nres, res[0], res[1], res[2]));
   }
   if (k == 2) {
     int rc = ready_at(f, head, f->g->double_step ? cyl * 2u : cyl);
@@ -477,17 +499,17 @@ static int read_one(isa8888_floppy *f, unsigned cyl, unsigned head, unsigned sec
     memcpy(f->cdata + (sec - 1u) * 512u, f->one, 512);
     f->cstat[sec] = CS_BAD;
     ++f->st.sector_bad;
-    flog(f, "floppy: C/H/S %u/%u/%u: CRC error on all %u tries", cyl, head, sec, f->retries);
+    FLOG((f, "floppy: C/H/S %u/%u/%u: CRC error on all %u tries", cyl, head, sec, f->retries));
     return ISA8888_FLOPPY_BAD_DATA;
   }
   if (k == 1 && nres == 7 && (res[1] & 0x05)) {
     f->cstat[sec] = CS_MISSING;
     ++f->st.sector_not_found;
-    flog(f, "floppy: C/H/S %u/%u/%u: not found (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, sec, res[0], res[1], res[2]);
+    FLOG((f, "floppy: C/H/S %u/%u/%u: not found (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, sec, res[0], res[1], res[2]));
     return ISA8888_FLOPPY_NOT_FOUND;
   }
-  flog(f, "floppy: C/H/S %u/%u/%u: failed after %u tries (%d result bytes, ST0 %02X ST1 %02X ST2 %02X)", cyl, head,
-       sec, f->retries, nres, res[0], res[1], res[2]);
+  FLOG((f, "floppy: C/H/S %u/%u/%u: failed after %u tries (%d result bytes, ST0 %02X ST1 %02X ST2 %02X)", cyl, head,
+       sec, f->retries, nres, res[0], res[1], res[2]));
   return ISA8888_FLOPPY_FAILED;
 }
 
@@ -531,11 +553,11 @@ static int write_prep(isa8888_floppy *f, unsigned cyl, unsigned head)
   if (cyl >= f->g->cylinders || head >= f->g->heads)
     return ISA8888_FLOPPY_BAD_ARG;
   if (!f->be.ddma_arm_write) {
-    flog(f, "floppy: this backend cannot write (no RAM->ISA floppy arm)");
+    FLOG((f, "floppy: this backend cannot write (no RAM->ISA floppy arm)"));
     return ISA8888_FLOPPY_FAILED;
   }
   f->autogeom = 0;
-  f->last_use_us = now_us(f);
+  f->last_use_us = clock_us(f);
   if (f->cache_cyl == (int)cyl && f->cache_head == (int)head)
     cache_drop(f);
   return ready_at(f, head, pcyl_of(f, cyl));
@@ -571,7 +593,7 @@ int isa8888_floppy_check_writable(isa8888_floppy *f)
   isa8888_fdc_cmd_sense_drive(c, 0, 0);
   if (fdc_send(f, c, 2, "SENSE DRIVE STATUS") || fdc_result(f, &st3, 1, 500) != 1)
     return f->stopped ? ISA8888_FLOPPY_STOPPED : ISA8888_FLOPPY_FAILED;
-  flog(f, "floppy: SENSE DRIVE STATUS -> ST3 %02X%s", st3, (st3 & ISA8888_FDC_ST3_WRITE_PROTECT) ? " (write protected)" : "");
+  FLOG((f, "floppy: SENSE DRIVE STATUS -> ST3 %02X%s", st3, (st3 & ISA8888_FDC_ST3_WRITE_PROTECT) ? " (write protected)" : ""));
   return (st3 & ISA8888_FDC_ST3_WRITE_PROTECT) ? ISA8888_FLOPPY_PROTECTED : ISA8888_FLOPPY_OK;
 }
 
@@ -585,7 +607,7 @@ int isa8888_floppy_read_id(isa8888_floppy *f, unsigned cyl, unsigned head, uint8
     return ISA8888_FLOPPY_STOPPED;
   if (cyl >= f->g->cylinders || head >= f->g->heads)
     return ISA8888_FLOPPY_BAD_ARG;
-  f->last_use_us = now_us(f);
+  f->last_use_us = clock_us(f);
   if ((rc = ready_at(f, head, pcyl_of(f, cyl))) != 0)
     return rc;
   isa8888_fdc_cmd_read_id(c, 0, head);
@@ -618,7 +640,7 @@ int isa8888_floppy_format_track(isa8888_floppy *f, unsigned cyl, unsigned head)
   ++f->st.formats;
   rc = dma_code(f, fdc_dma(f, 1, cmd, 6, "FORMAT TRACK", ids, NULL, spt * 4u, res, &nres));
   if (rc != ISA8888_FLOPPY_OK && rc != ISA8888_FLOPPY_STOPPED)
-    flog(f, "floppy: C%02u H%u: FORMAT failed (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, res[0], res[1], res[2]);
+    FLOG((f, "floppy: C%02u H%u: FORMAT failed (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, res[0], res[1], res[2]));
   return rc;
 }
 
@@ -636,9 +658,73 @@ int isa8888_floppy_write_track(isa8888_floppy *f, unsigned cyl, unsigned head, c
   ++f->st.track_writes;
   rc = dma_code(f, fdc_dma(f, 1, cmd, 9, "WRITE DATA", data, NULL, spt * 512u, res, &nres));
   if (rc != ISA8888_FLOPPY_OK && rc != ISA8888_FLOPPY_STOPPED)
-    flog(f, "floppy: C%02u H%u: WRITE failed at R %u (ST0 %02X ST1 %02X ST2 %02X)%s", cyl, head, res[5], res[0], res[1],
-         res[2], (res[1] & 0x02) ? " write protected" : (res[1] & 0x10) ? " underrun" : (res[1] & 0x04) ? " sector not found" : "");
+    FLOG((f, "floppy: C%02u H%u: WRITE failed at R %u (ST0 %02X ST1 %02X ST2 %02X)%s", cyl, head, res[5], res[0], res[1],
+         res[2], (res[1] & 0x02) ? " write protected" : (res[1] & 0x10) ? " underrun" : (res[1] & 0x04) ? " sector not found" : ""));
   return rc;
+}
+
+int isa8888_floppy_write_sectors(isa8888_floppy *f, unsigned cyl, unsigned head, unsigned sec, unsigned count,
+                                 const uint8_t *data)
+{
+  uint8_t cmd[9], res[7], id[4];
+  int rc, nres = 0;
+  unsigned moved;
+  if (!f || !data || sec == 0 || count == 0 || sec + count - 1u > f->g->sectors_per_track)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if (f->stopped)
+    return ISA8888_FLOPPY_STOPPED;
+  moved = !f->up || !f->motor || f->curp != pcyl_of(f, cyl);
+  if ((rc = write_prep(f, cyl, head)) != 0)
+    return rc;
+  if (moved) {
+    if ((rc = isa8888_floppy_read_id(f, cyl, head, id)) != 0)
+      return rc;
+    if (id[0] != cyl || id[1] != head || id[2] > f->g->sectors_per_track || id[3] != 2)
+      return ISA8888_FLOPPY_NOT_FOUND;
+  }
+  isa8888_fdc_cmd_write_data(cmd, 0, cyl, head, sec, sec + count - 1u, f->g->gap);
+  rc = dma_code(f, fdc_dma(f, 1, cmd, 9, "WRITE DATA", data, NULL, (uint32_t)count * 512u, res, &nres));
+  if (rc != ISA8888_FLOPPY_OK && rc != ISA8888_FLOPPY_STOPPED)
+    FLOG((f, "floppy: C%02u H%u: WRITE of sectors %u-%u failed at R %u (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, sec,
+         sec + count - 1u, res[5], res[0], res[1], res[2]));
+  f->last_use_us = clock_us(f);
+  return rc;
+}
+
+int isa8888_floppy_check_disk(isa8888_floppy *f)
+{
+  uint8_t c[2], r[7];
+  int rc;
+  if (!f)
+    return ISA8888_FLOPPY_BAD_ARG;
+  if (f->stopped)
+    return ISA8888_FLOPPY_STOPPED;
+  if (f->up && f->motor)
+    return ISA8888_FLOPPY_OK;
+  f->last_use_us = clock_us(f);
+  if ((rc = ready_at(f, 0, f->curp)) != 0)
+    return rc;
+  isa8888_fdc_cmd_read_id(c, 0, 0);
+  if (fdc_send(f, c, 2, "READ ID") == 0 && fdc_result(f, r, 7, 1500) == 7)
+    return ISA8888_FLOPPY_OK;
+  if (f->stopped)
+    return ISA8888_FLOPPY_STOPPED;
+  /* no index hole came by and the FDC still waits for one: reset, motor off */
+  f->up = 0;
+  f->motor = 0;
+  if (io_out(f, ISA8888_FDC_REG_DOR, 0x08) || io_in(f, ISA8888_FDC_REG_MSR, r))
+    return ISA8888_FLOPPY_STOPPED;
+  return ISA8888_FLOPPY_FAILED;
+}
+
+int isa8888_floppy_set_layout(isa8888_floppy *f, const char *geometry)
+{
+  const isa8888_fdc_geometry *g = f ? isa8888_fdc_geometry_by_name(geometry) : NULL;
+  if (!g || g->sectors_per_track > FLOPPY_MAX_SPT)
+    return 0;
+  f->autogeom = 0;
+  set_geometry(f, g);
+  return 1;
 }
 
 int isa8888_floppy_read_track(isa8888_floppy *f, unsigned cyl, unsigned head, uint8_t *out)
@@ -651,13 +737,14 @@ int isa8888_floppy_read_track(isa8888_floppy *f, unsigned cyl, unsigned head, ui
     return ISA8888_FLOPPY_STOPPED;
   if (cyl >= f->g->cylinders || head >= f->g->heads)
     return ISA8888_FLOPPY_BAD_ARG;
-  f->last_use_us = now_us(f);
+  f->last_use_us = clock_us(f);
   if ((rc = ready_at(f, head, pcyl_of(f, cyl))) != 0)
     return rc;
   ++f->st.track_reads;
   return dma_code(f, fdc_xfer(f, cyl, head, 1, f->g->sectors_per_track, out, res, &nres));
 }
 
+#ifndef ISA8888_FLOPPY_SMALL
 int isa8888_floppy_put_track(isa8888_floppy *f, unsigned cyl, unsigned head, const uint8_t *data, unsigned flags,
                              unsigned tries, unsigned *passes)
 {
@@ -701,8 +788,8 @@ int isa8888_floppy_put_track(isa8888_floppy *f, unsigned cyl, unsigned head, con
     if (rc == ISA8888_FLOPPY_STOPPED)
       return rc;
     if (rc != ISA8888_FLOPPY_OK) {
-      flog(f, "floppy: C%02u H%u: read back failed at R %u (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, f->lres[5], f->lres[0],
-           f->lres[1], f->lres[2]);
+      FLOG((f, "floppy: C%02u H%u: read back failed at R %u (ST0 %02X ST1 %02X ST2 %02X)", cyl, head, f->lres[5], f->lres[0],
+           f->lres[1], f->lres[2]));
       rc = ISA8888_FLOPPY_VERIFY;
       continue;
     }
@@ -711,11 +798,13 @@ int isa8888_floppy_put_track(isa8888_floppy *f, unsigned cyl, unsigned head, con
         break;
     if (i == spt * 512u)
       return ISA8888_FLOPPY_OK;
-    flog(f, "floppy: C%02u H%u: read back differs at sector %u offset %u", cyl, head, i / 512u + 1u, i % 512u);
+    FLOG((f, "floppy: C%02u H%u: read back differs at sector %u offset %u", cyl, head, i / 512u + 1u, i % 512u));
     rc = ISA8888_FLOPPY_VERIFY;
   }
   return rc;
 }
+
+#endif
 
 void isa8888_floppy_last_result(const isa8888_floppy *f, uint8_t res[7], int *n)
 {
@@ -738,7 +827,7 @@ isa8888_floppy *isa8888_floppy_create(const isa8888_backend *be, const isa8888_f
   int autog = 0;
   if (!be || !be->port_read || !be->port_write || !be->now_us || !be->sleep_ms || !be->dma_buf_size ||
       !be->dma_write || !be->dma_read || !be->dma_isa_offset || !be->ddma_arm_read || !be->ddma_finish) {
-    snprintf(err, errlen, "this backend cannot read a floppy (no ISA->RAM DDMA): it8888vdma driver or backend too old");
+    FERR((err, errlen, "this backend cannot read a floppy (no ISA->RAM DDMA): it8888vdma driver or backend too old"));
     return NULL;
   }
   if (!strcmp(gn, "auto")) {
@@ -748,16 +837,16 @@ isa8888_floppy *isa8888_floppy_create(const isa8888_backend *be, const isa8888_f
     g = isa8888_fdc_geometry_by_name(gn);
   }
   if (!g || g->sectors_per_track > FLOPPY_MAX_SPT || g->bytes_per_sector != 512u) {
-    snprintf(err, errlen, "floppy geometry '%s' unknown (auto, 360k, 360k-250, 320k, 320k-250, 1200k)", gn);
+    FERR((err, errlen, "floppy geometry '%s' unknown (auto, 360k, 360k-250, 320k, 320k-250, 1200k)", gn));
     return NULL;
   }
   if (be->dma_buf_size(be->ctx) < FLOPPY_MAX_SPT * 512u) {
-    snprintf(err, errlen, "no DMA buffer below 16 MB for a floppy track");
+    FERR((err, errlen, "no DMA buffer below 16 MB for a floppy track"));
     return NULL;
   }
-  f = (isa8888_floppy *)calloc(1, sizeof(*f));
+  f = (isa8888_floppy *)ISA8888_FLOPPY_ALLOC(sizeof(*f));
   if (!f) {
-    snprintf(err, errlen, "out of memory");
+    FERR((err, errlen, "out of memory"));
     return NULL;
   }
   f->be = *be;
@@ -772,16 +861,17 @@ isa8888_floppy *isa8888_floppy_create(const isa8888_backend *be, const isa8888_f
   f->retries = (o && o->retries) ? o->retries : 5u;
   if (f->retries > 50u)
     f->retries = 50u;
+  f->slow_us = (o && o->slow_us) ? o->slow_us : FLOPPY_SLOW_US;
   f->motor_off_ms = (o && o->motor_off_ms) ? o->motor_off_ms : 3000u;
   if (f->base < 0x8000u || f->base > 0xFFF8u || ((f->base & 0xFFFu) >= 0x378u && (f->base & 0xFFFu) <= 0x3FFu)) {
-    snprintf(err, errlen, "floppy base %04X must be in 8000-FFF8 and clear of the IT8888 DDMA registers (380-3FF in its block)",
-             (unsigned)f->base);
-    free(f);
+    FERR((err, errlen, "floppy base %04X must be in 8000-FFF8 and clear of the IT8888 DDMA registers (380-3FF in its block)",
+             (unsigned)f->base));
+    ISA8888_FLOPPY_FREE(f);
     return NULL;
   }
   if (f->ch != 2u) {
-    snprintf(err, errlen, "floppy DMA channel must be 2");
-    free(f);
+    FERR((err, errlen, "floppy DMA channel must be 2"));
+    ISA8888_FLOPPY_FREE(f);
     return NULL;
   }
   cache_drop(f);
@@ -796,7 +886,7 @@ int isa8888_floppy_read(isa8888_floppy *f, uint32_t lba, uint8_t *out512)
   if (f->stopped)
     return ISA8888_FLOPPY_STOPPED;
   ++f->st.sector_reads;
-  f->last_use_us = now_us(f);
+  f->last_use_us = clock_us(f);
   if (f->autogeom && lba == 0 && f->g->id == ISA8888_FDC_GEOM_360K) {
     /* the 360K guess: one single-sector try after the track read, so a
        1.2 MB disk (no headers at 300 kbps, about 0.4 s a try) is found
@@ -815,7 +905,7 @@ int isa8888_floppy_read(isa8888_floppy *f, uint32_t lba, uint8_t *out512)
   }
   if (rc == ISA8888_FLOPPY_NOT_FOUND && f->autogeom && lba == 0 && f->g->id == ISA8888_FDC_GEOM_360K &&
       !f->stopped) {
-    flog(f, "floppy: no 360K sector headers at 300 kbps: trying 1.2 MB (500 kbps)");
+    FLOG((f, "floppy: no 360K sector headers at 300 kbps: trying 1.2 MB (500 kbps)"));
     set_geometry(f, isa8888_fdc_geometry_by_name("1200k"));
     rc = read_lba(f, lba, out512);
     if (rc == ISA8888_FLOPPY_NOT_FOUND && !f->stopped)
@@ -823,7 +913,7 @@ int isa8888_floppy_read(isa8888_floppy *f, uint32_t lba, uint8_t *out512)
   }
   if (rc == ISA8888_FLOPPY_OK && lba == 0)
     f->autogeom = 0; /* the disk answered: keep this rate */
-  f->last_use_us = now_us(f);
+  f->last_use_us = clock_us(f);
   return rc;
 }
 
@@ -842,7 +932,7 @@ void isa8888_floppy_poll(isa8888_floppy *f)
   uint8_t m = 0;
   if (!f || f->stopped || !f->motor)
     return;
-  if (now_us(f) - f->last_use_us < (uint64_t)f->motor_off_ms * 1000u)
+  if (clock_us(f) - f->last_use_us < (uint64_t)f->motor_off_ms * 1000u)
     return;
   /* motor off, gate stays on; the next read spins up and reads the disk fresh */
   if (io_in(f, ISA8888_FDC_REG_MSR, &m) == 0 && io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 0, 1)) == 0 &&
@@ -872,7 +962,7 @@ void isa8888_floppy_destroy(isa8888_floppy *f)
   if (!f->stopped && f->motor)
     if (io_in(f, ISA8888_FDC_REG_MSR, &m) == 0 && io_out(f, ISA8888_FDC_REG_DOR, isa8888_fdc_dor(0, 0, 1)) == 0)
       io_in(f, ISA8888_FDC_REG_MSR, &m); /* a read after the write */
-  free(f);
+  ISA8888_FLOPPY_FREE(f);
 }
 
 const isa8888_fdc_geometry *isa8888_floppy_geometry(const isa8888_floppy *f) { return f ? f->g : NULL; }
@@ -898,12 +988,12 @@ int isa8888_floppy_adopt_bpb(isa8888_floppy *f, const uint8_t *b)
     if (alt) m = alt;
   }
   if (!m || m->rate_select != f->g->rate_select) {
-    flog(f, "floppy: the boot sector says %u sectors/track, %u heads, %u sectors: no layout at %u kbps for that; keeping %s",
-         bspt, bhd, btot, f->g->data_rate_kbps, f->g->short_name);
+    FLOG((f, "floppy: the boot sector says %u sectors/track, %u heads, %u sectors: no layout at %u kbps for that; keeping %s",
+         bspt, bhd, btot, f->g->data_rate_kbps, f->g->short_name));
     return 0;
   }
-  flog(f, "floppy: the boot sector says %u sectors/track, %u heads, %u sectors: reading the disk as %s", bspt, bhd,
-       btot, m->short_name);
+  FLOG((f, "floppy: the boot sector says %u sectors/track, %u heads, %u sectors: reading the disk as %s", bspt, bhd,
+       btot, m->short_name));
   return set_geometry(f, m);
 }
 

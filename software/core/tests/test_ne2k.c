@@ -57,7 +57,8 @@ static int wr(void *c, uint16_t p, uint8_t v)
   (void)c;
   if (step(1)) return -1;
   switch (p - 0x8300) {
-  case 0x00: reg_cr = v; break;
+  /* the start bit stays on after a stop: an RTL8019 that has run reads 23h */
+  case 0x00: reg_cr = (uint8_t)(v | (reg_cr & 2)); break;
   case 0x07: isr &= (uint8_t)~v; break;
   case 0x08: rsar = (rsar & 0xFF00u) | v; break;
   case 0x09: rsar = (rsar & 0xFFu) | ((unsigned)v << 8); break;
@@ -113,8 +114,9 @@ int main(void)
     CHECK(isa8888_ne2k_probe(&B, 0x8300, &n) == 0);
     CHECK(n.reset_ok && n.doubled && n.slot8 && n.mac[2] == 0xB4 && n.mac[5] == 0x56 && mar5 == 0x3C);
     CHECK(isa8888_ne2k_ram_test(&B, 0x8300, &n) == 0 && n.words == 96 && n.words_bad == 0);
-    CHECK(back_to_back == 0 && !wrote && bad_loop == 0 && reg_cr == 0x21);
+    CHECK(back_to_back == 0 && !wrote && bad_loop == 0 && (reg_cr & 0xFD) == 0x21);
     total = accesses;
+    CHECK(reg_cr == 0x23 && isa8888_ne2k_probe(&B, 0x8300, &n) == 0);   /* a second time in one boot */
     stuck_bit = 1;
     CHECK(isa8888_ne2k_ram_test(&B, 0x8300, &n) == 1 && n.words_bad > 0);
     /* a real NE2000 has 16 KB: signature WW, word mode */
