@@ -228,6 +228,7 @@ NTSTATUS It8888EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
   UNREFERENCED_PARAMETER(Translated);
   PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
   It8888DmaFree(ctx);
+  It8888MemUnmap(ctx);
   if (ctx->BusInterfaceValid && ctx->BusInterface.InterfaceDereference)
   {
     ctx->BusInterface.InterfaceDereference(ctx->BusInterface.Context);
@@ -289,7 +290,7 @@ VOID It8888EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
 
 ULONG It8888SafeFeatures(VOID)
 {
-  return 0 | IT8888_FEATURE_CARDS
+  return 0 | IT8888_FEATURE_CARDS | IT8888_FEATURE_ISA_MEMORY
 #if IT8888_SAFE_SINGLE_OWNER
          | IT8888_FEATURE_SINGLE_OWNER
 #endif

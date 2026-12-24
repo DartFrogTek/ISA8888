@@ -498,3 +498,6 @@ void isa8888_sim_close(isa8888_backend *be) {
   free(s);
   be->ctx = NULL;
 }
+
+#include "isa8888_vga_sim.c" /* the simulated VGA card */
+#include "isa8888_picomem_sim.c" /* the simulated PicoMEM */

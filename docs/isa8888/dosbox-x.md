@@ -105,6 +105,87 @@ A Realtek RTL8019 type card checks the slot width at reset. In an 8-bit slot it 
 
 If DHCP stops at once with only its version text, look at `software\testbed\hdd\net\MTCP.CFG`: it needs the line `PACKETINT 0x60`. The scripts write a new file when that line is missing.
 
+## A card with memory or a BIOS
+
+For cards with a BIOS or RAM between C8000 and EFFFF. A PicoMEM has its own setting, `card = picomem`, [below](#a-picomem). Tested in simulation only, not run on a card yet. It needs driver 0.5.
+
+1. After a full power-off, set the card up with its ports: for example `software\testbed\card_memory.ps1 -Port 300` for ports 300h-307h. The scan shows where the card's memory is.
+2. Put that area in `memory`, and keep DOS out of it:
+
+```ini
+[isa8888]
+enabled = true
+card    = generic
+ports   = 300-307
+irq     = -1
+dma     = -1
+memory  = d0000-d3fff
+
+[dos]
+umb = false
+ems = false
+```
+
+- A card BIOS inside that area runs when DOSBox-X starts, as on a PC.
+- The areas are whole 4 KB pages, with commas between several. For C8000-CFFFF, also set `private area in umb = false`.
+- A card BIOS is read once and then runs from a copy, as a PC does with shadow RAM. `bios copy = false` turns that off, for a BIOS with registers in its own area.
+- Every other guest access is one driver call, so a program that runs from the card's RAM is slow.
+- `boot card = true` starts the guest from the card's BIOS (its INT 19h) in place of DOSBox-X's own DOS.
+- If the memory cannot be used, the log says why and the ports still work.
+- The card's IRQ does not reach the guest with `card = generic`.
+- A VGA card has its own setting, `card = vga`, below.
+
+## A PicoMEM
+
+DOS programs get the PicoMEM's own 4 MB of expanded memory (EMS), in DOSBox-X's DOS or in a DOS that boots from the card. Tested in simulation only (2026-12-24: the published PicoMEM 2 BIOS, its PMEMM driver, all 255 pages written and read back), not run on a card yet. It needs driver 0.5.
+
+1. Set the card's IRQ jumper to 7. Fit the card alone. After a full power-off: `software\testbed\card_memory.ps1 -PicoMem`. The scan should list a 16 KB BIOS at D0000.
+2. Put `PMEMM.EXE` and `PM2000.COM` from the [PicoMEM's drivers](https://github.com/FreddyVRetro/ISA-PicoMEM/tree/main/drivers) in `software\testbed\byo\picomem`.
+3. From an administrator PowerShell: `software\emulators\dosbox-x\run\dev_picomem.ps1`.
+4. The first time, press S when it says "Press S for Setup". On the Memory page set EMS Port to 2A8. EMS Addr then shows E000. Esc saves and goes on. The card remembers this.
+
+DOS then starts with "Installation completed - 4080K RAM Available". `EMMSTAT` and programs that use EMS see the card's memory. DOSBox-X's own EMS is off.
+
+- `-Net` also loads PM2000, the packet driver for the PicoMEM's WiFi network card (an NE2000 at 300h). Set the WiFi up on the card first. Not tested in any way yet.
+- `-Boot` boots from the disk images on the card's MicroSD in place of DOSBox-X's own DOS (`boot card = true`). For EMS there, put `DEVICE=PMEMM.EXE /n` in that disk's `CONFIG.SYS`. The `[autoexec]` section does not run.
+- `-Irq 5` for another jumper position (3, 5, 6 or 7).
+- `-Sim <bios.bin> [-Floppy <image>]` runs a simulated card with that BIOS. `card_memory.ps1` saves the BIOS of a real card to a file.
+- **Speed.** Reads and writes at rising addresses go to the driver up to 1 KB at a time, so block copies are limited by the 8-bit ISA bus (at most about 1 MB/s, worked out, not measured). A single read somewhere else is one driver call.
+- **The interrupt is read, not wired.** The IT8888 does not pass the card's interrupt to the PC. The PicoMEM also sets a byte in its shared memory, and DOSBox-X reads that byte once per ms and raises the interrupt in the guest.
+- **DOSBox-X's own DOS starts through the card's boot code**, because the PicoMEM sets its memory up there. For that one step DOSBox-X shows the card's "PicoMEM boot" setting as off. The setting on the card does not change.
+- D6000-DFFFF is the card's too, for its upper memory (PM RAM and PSRAM Extension in its setup).
+- Its BIOS address can be changed in `config.txt` on the MicroSD card. Then set `memory`; the default is `d0000-effff`.
+- Not supported yet: its Sound Blaster and GUS (their ports and DMA are not opened).
+
+## A VGA card
+
+A VGA card on the ISA8888 becomes the guest's video card: its own BIOS runs at start and the picture is on the monitor plugged into the card. The DOSBox-X window only takes the keyboard. Tested in simulation only (2026-12-24, with two free VGA BIOSes: text, 320x200 and 640x480), not run on a card yet. It needs driver 0.5.
+
+1. Fit the VGA card alone. After a full power-off: `software\testbed\card_memory.ps1 -Vga`. It opens the VGA ports and the card's memory, saves the card's BIOS and checks that the card answers.
+2. Start DOSBox-X from an administrator PowerShell: `software\emulators\dosbox-x\run\dev_vga.ps1`.
+
+`dev_vga.ps1 -Sim <bios.bin>` runs it with a simulated card and that BIOS file, with no card and no picture.
+
+- **The card must decode 10 address bits.** The VGA ports 3B0h-3DFh plus 8000h are where the IT8888 has its DMA registers, so they go out 400h higher, at 87B0h-87DFh, as the floppy controller's do at 87F0h. A card that decodes all 16 bits does not answer there. The setup script and DOSBox-X both check this and say so, and DOSBox-X then keeps its own video.
+- **Graphics are slow.** Every byte crosses an 8-bit ISA bus. Writes at rising addresses go to the driver up to 1 KB at a time, but each read is a driver call of its own. Text and still pictures should be fine, fast games not.
+- In a conf file (`conf\vga-card.conf`): `machine = cga` in `[dosbox]`, so DOSBox-X brings no video BIOS of its own, and `umb = false`, `ems = false`, `private area in umb = false` in `[dos]`. If one is missing, the log says which.
+- The card's BIOS is read once and then run from a copy, as a PC does with shadow RAM.
+- Its interrupt is not connected, and `floppy = true` needs a second ISA8888.
+
+### A card type for each game
+
+The SerdaVision HDMI can be 13 different cards, one at a time, and its DOS program SVSET changes the type at once, without a restart ([manual](https://serdaco.com/downloads/SerdaVisionHDMI/SerdaVision-HDMI-Manual.pdf)). `dev_vga.ps1` does that before a game starts. Tested in simulation only (2026-12-24): text on CGA, Hercules, MDA and Tandy, graphics on CGA, Hercules and Tandy with every byte read back, and the switch with a stand-in for SVSET. No SerdaVision tried yet, and it is not known yet whether it answers at 87B0h-87DFh.
+
+1. Put SVSET from the SerdaVision's software in `software\testbed\byo\serdavision`.
+2. Put each game in `software\emulators\dosbox-x\run\video_games.psd1`, with its card type and the DOS commands that start it.
+3. `.\dev_vga.ps1 -Game doom`. Or without the list: `.\dev_vga.ps1 -Type cga -Run "cd \games\x; x"`.
+
+- A short first DOSBox-X run does the switch, a second one starts the game with the PC set to match (`machine`). DOSBox-X closes when the game ends. The card keeps its type until the PC is switched off.
+- Types: `vga`, `svga`, `vgaxt`, `ega`, `egaxt`, `cga`, `colorplus`, `pc1`, `tandy`, `hercules`, `incolor`, `mda`.
+- A CGA, Hercules, MDA or Tandy card has no BIOS. DOSBox-X's BIOS drives it, as a PC's does. That also works for a real card of that type: `-NoSwitch`.
+- In a conf file, `machine` says what the guest expects: `cga` for VGA, EGA and CGA types, else `hercules`, `mda` or `tandy`. The log warns when the card does not fit.
+- `-Sim none -Type cga` runs a simulated card and prints its text screen at the end.
+
 ## PicoGUS uploads while the game runs
 
 A 512-byte GUS upload takes the card about 4 ms, and Doom sends about 83 a second. With `gus upload background = true` (the default) the game runs on during each one, as with a real UltraSound, and gets its interrupt at the end. The card itself sees the same accesses in the same order: between the start and the end of an upload only the bridge's own check for the end reaches it. The game's card writes in that time are held and sent at the end, and a card read waits for the end.

@@ -122,7 +122,7 @@ Added 2026-12-22.
 **Still to do:**
 
 - Doom sound effects on the PicoGUS came slightly late at times, because DOSBox-X waited about 4 ms for each DMA upload, about 83 times a second. Since 2026-12-23 the game runs on during an upload (`gus upload background`): DOSBox-X is typically 6 ms behind in Doom instead of 20 ms, and at worst 90 ms instead of 110 ms ([numbers](../isa8888/dosbox-x.md#picogus-uploads-while-the-game-runs)). Left: what causes the remaining delays, for example the card reads that still wait for an upload's end.
-- Two cards on one ISA8888, through a backplane. On 2026-12-23 a floppy controller and a PicoGUS each passed with the other one on the bus, and then both in one run ([how to](../isa8888/testbed.md#two-cards-on-one-isa8888)). DOSBox-X with both on the same ISA8888 passed the same day: Doom, Scream Tracker during floppy reads, and DMA uploads through a whole disk read. Low priority, when there is time: an upload that comes during a floppy track makes all of DOSBox-X wait for the track's end (0.34 s on average), which few programs will meet; see if only the upload can wait ([how to](../isa8888/dosbox-x.md#both-cards-on-one-isa8888)).
+- Two cards on one ISA8888, through a backplane. On 2026-12-23 a floppy controller and a PicoGUS each passed with the other one on the bus, and then both in one run ([how to](../isa8888/testbed.md#two-cards-on-one-isa8888)). DOSBox-X with both on the same ISA8888 passed the same day: Doom, Scream Tracker during floppy reads, and DMA uploads through a whole disk read. An upload that comes during a floppy track now waits by itself while the game runs on: 96% of real time in the three-card test, against 72% before ([how to](../isa8888/dosbox-x.md#both-cards-on-one-isa8888)).
 - Two cards with guest ports in one DOSBox-X, on two ISA8888s or in Sound Blaster mode. Today only a PicoGUS in GUS mode and an NE2000 on the same ISA8888 can do it (`net = true`, passed on the M93p on 2026-12-23).
 - Two cards behind one bridge or root port: that bridge needs one I/O window that covers both port blocks.
 - Two cards behind one root port with automatic ASPM: each would switch the same port.
@@ -132,10 +132,10 @@ Added 2026-12-22.
 
 Part of the autoconfiguration goal above.
 
-Added 2026-12-20. **Status (2026-12-23):** the driver call is written (`it8888ctl channels 1,2,3 [save]`), not yet run on the card. Open: whether DOSBox-X should turn channel 2 on by itself, and the INF default.
+Added 2026-12-20. **Status (2026-12-23):** the driver call (`it8888ctl channels 1,2,3 [save]`) passed on the M93p with `channels_test.ps1` ([how to](../isa8888/testbed.md#dma-channels-without-a-power-off)), and a saved setting was still there after a power-off. Open: whether DOSBox-X should turn channel 2 on by itself, and the INF default.
 
 **Why:** today the driver reads `ChannelAllowMask` once at start, so every mask change needs `tests\set_channel_mask.ps1` and then a full power-off. The stored value is also lost silently:
-- A reinstall can reset it, and so can moving the ISA8888 to another slot or adapter (a new device instance).
+- A reinstall can reset it (the install script puts it back since 2026-12-23), and so can moving the ISA8888 to another slot or adapter (a new device instance).
 - On 2026-12-20 the mask was back at 0A after a drive swap. DOSBox-X then logged "DDMA arm (ISA->RAM) refused", and `it8888ctl state` showed "channel allow mask 0A; refused: channel 1".
 
 **Done:** `IOCTL_IT8888_SET_CHANNELS`. Refused while a channel is armed or abandoned, and for channel 4. `save` also writes the registry value.
@@ -337,6 +337,22 @@ Added 2026-12-20.
 - ISA bus mastering, as on AHA-1542-style SCSI cards.
 
 **To find out first:** what the IT8888 supports for each, from the data sheet and then on the card, before promising those modules.
+
+**8-bit memory cycles (2026-12-23, written; no card with memory tried yet):** VGA cards and the PicoMEM need these, and they come before 16-bit cycles.
+- The IT8888 has four memory windows, config 70h, 74h, 78h and 7Ch, from 16 KB to 2 MB each. A window can sit anywhere below 4 GB, and address bits 31-24 are not used on the ISA side. So a window at xx0A0000h reaches ISA 0A0000h and stays clear of the PC's own VGA at A0000h.
+- On the PCI board (`ISA8888.kicad_pcb`), the memory strobes and address lines go to the ISA connectors.
+- Written: `it8888ctl mem-open` opens a free 1 MB PCI range at a multiple of 16 MB in every bridge above the IT8888, driver calls move the bytes, and DOSBox-X can show C8000h-EFFFFh of a card to the guest ([how to](../isa8888/testbed.md#card-memory-and-bioses)).
+- On the M93p, behind the ASM1083, the window opened at F0000000h and a scan of the whole area read FFh with no slow access. No fitted card had memory, so this does not show yet that the reads reach the ISA bus.
+- Next: run it on the first card that arrives.
+- VGA ports: 3B0h-3DFh lands on 83B0h-83DFh in the alias block, where the DMA registers are (8380h-83FFh). So DOSBox-X uses 87B0h-87DFh, which works only with a card that decodes 10 address bits. `card = vga` is written and passed in simulation (2026-12-24), with no VGA card tried yet.
+- Open: a VGA card that decodes all 16 bits. It needs real 3B0h-3DFh cycles, which collide with the PC's own graphics.
+- Port 46E8h goes out as 86E8h. A card that decodes all 16 bits of that one port stays switched off if it powers up that way.
+- PicoMEM: `card = picomem` runs its BIOS from a copy, reads its interrupt from its shared memory, gives DOS programs its 4 MB of EMS and can boot from its disks. Passed in simulation (2026-12-24) with its published BIOSes and PMEMM driver, no PicoMEM tried yet. Its NE2000 ports are open but not tested. Open: its Sound Blaster and GUS.
+- Goal: DOSBox-X picks the SerdaVision's card type for each game, with PicoGUS music by DMA and a network game at the same time.
+  - Written, simulation only (2026-12-24): `dev_vga.ps1 -Game` switches the card with SVSET and starts DOSBox-X to match, and `card = vga` also drives the types with no BIOS (CGA, Hercules, MDA, Tandy).
+  - Open: whether the SerdaVision decodes 10 address bits, and whether SVSET finds it through DOSBox-X. Its manual says neither.
+  - Open: the video card next to the PicoGUS and the network card. The IT8888 has six port windows and `card = vga` uses four. One window 8780h-87FFh could replace two of them.
+- No card here has memory to test with yet. A SerdaVision HDMI, a TVGA8900 and a PicoMEM 2 are on the way.
 
 ## Card BIOS ROMs
 

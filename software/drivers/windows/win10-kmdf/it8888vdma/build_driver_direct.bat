@@ -45,7 +45,7 @@ set CFLAGS=/nologo /c /Zi /W3 /WX- /kernel /GS /Gz /GR- /EHs-c- /Oi /Oy- /Fo"%OB
 break > "%LOG%"
 rem A compiler PDB left by an interrupted build makes cl fail with C1033: start a fresh one.
 if exist "%OBJDIR%\it8888vdma.pdb" del /f /q "%OBJDIR%\it8888vdma.pdb"
-for %%F in (driver.c device.c queue.c it8888_pci.c it8888_io.c it8888_dma.c vdma8237.c ddma.c aspm.c cards.c trace.c) do (
+for %%F in (driver.c device.c queue.c it8888_pci.c it8888_io.c it8888_dma.c vdma8237.c ddma.c aspm.c mem.c cards.c trace.c) do (
   echo cl %%F
   echo ==== cl %%F ====>>"%LOG%"
   cl %CFLAGS% %%F >>"%LOG%" 2>&1
@@ -63,7 +63,7 @@ set LIBPATHS=/LIBPATH:"%IT8888_WDK_KM_LIB%" /LIBPATH:"%IT8888_WDK_WDF_LIB%"
 set LIBS=ntoskrnl.lib hal.lib wmilib.lib BufferOverflowK.lib WdfDriverEntry.lib WdfLdr.lib wdmguid.lib
 set LFLAGS=/nologo /OUT:"%SYS%" /PDB:"%PDB%" /SUBSYSTEM:NATIVE /DRIVER /NODEFAULTLIB /ENTRY:FxDriverEntry /MACHINE:X64 /DEBUG %LIBPATHS%
 
-link %LFLAGS% "%OBJDIR%\driver.obj" "%OBJDIR%\device.obj" "%OBJDIR%\queue.obj" "%OBJDIR%\it8888_pci.obj" "%OBJDIR%\it8888_io.obj" "%OBJDIR%\it8888_dma.obj" "%OBJDIR%\vdma8237.obj" "%OBJDIR%\ddma.obj" "%OBJDIR%\aspm.obj" "%OBJDIR%\cards.obj" "%OBJDIR%\trace.obj" %LIBS% >>"%LOG%" 2>&1
+link %LFLAGS% "%OBJDIR%\driver.obj" "%OBJDIR%\device.obj" "%OBJDIR%\queue.obj" "%OBJDIR%\it8888_pci.obj" "%OBJDIR%\it8888_io.obj" "%OBJDIR%\it8888_dma.obj" "%OBJDIR%\vdma8237.obj" "%OBJDIR%\ddma.obj" "%OBJDIR%\aspm.obj" "%OBJDIR%\mem.obj" "%OBJDIR%\cards.obj" "%OBJDIR%\trace.obj" %LIBS% >>"%LOG%" 2>&1
 if errorlevel 1 (
   echo ERROR: link failed. See "%LOG%"
   popd

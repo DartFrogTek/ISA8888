@@ -4338,6 +4338,12 @@ uint8_t isa8888_io_read(isa8888_bridge *br, uint16_t port) {
   return v;
 }
 
+/* An even port whose neighbour is next to it on the real bus too. */
+static int map_pair(const isa8888_bridge *br, uint16_t port) {
+  uint16_t a, b;
+  return !(port & 1u) && map_port(br, port, &a) && map_port(br, (uint16_t)(port + 1u), &b) && b == a + 1u;
+}
+
 uint16_t isa8888_io_read16(isa8888_bridge *br, uint16_t port) {
   uint16_t v;
   if (br->dead)
@@ -4347,6 +4353,12 @@ uint16_t isa8888_io_read16(isa8888_bridge *br, uint16_t port) {
     v = br->ne8 ? ne8_data_read16(br) : raw_read16(br, port);
     br->guest_io = 0;
     br->stats.ne_word_reads++;
+    return v;
+  }
+  if (br->cfg.card == ISA8888_CARD_VGA && map_pair(br, port)) {
+    br->guest_io = 1;
+    v = raw_read16(br, port);
+    br->guest_io = 0;
     return v;
   }
   v = isa8888_io_read(br, port);
@@ -4364,6 +4376,12 @@ void isa8888_io_write16(isa8888_bridge *br, uint16_t port, uint16_t val) {
       raw_write16(br, port, val);
     br->guest_io = 0;
     br->stats.ne_word_writes++;
+    return;
+  }
+  if (br->cfg.card == ISA8888_CARD_VGA && map_pair(br, port)) {
+    br->guest_io = 1;
+    raw_write16(br, port, val);
+    br->guest_io = 0;
     return;
   }
   isa8888_io_write(br, port, (uint8_t)val);

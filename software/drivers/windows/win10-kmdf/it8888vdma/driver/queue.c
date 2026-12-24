@@ -280,6 +280,38 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
       COMPLETE(sizeof(*out));
       break;
     }
+    case IOCTL_IT8888_MEM_MAP:
+    {
+      GET_IN(IT8888_MEM_MAP, in);
+      GET_OUT(IT8888_MEM_MAP, out);
+      if (out != in)
+        *out = *in;        /* METHOD_BUFFERED: the same system buffer */
+      status = It8888MemMap(ctx, out);
+      if (NT_SUCCESS(status))
+        COMPLETE(sizeof(*out));
+      break;
+    }
+    case IOCTL_IT8888_MEM_READ:
+    {
+      GET_IN(IT8888_MEM_ACCESS, in);
+      GET_OUT(UCHAR, out);
+      size_t n = in->Count;   /* the data goes back over *in */
+      if (n > OutputBufferLength) { status = STATUS_BUFFER_TOO_SMALL; break; }
+      status = It8888MemAccess(ctx, in, out, FALSE);
+      if (NT_SUCCESS(status))
+        COMPLETE(n);
+      break;
+    }
+    case IOCTL_IT8888_MEM_WRITE:
+    {
+      GET_IN(IT8888_MEM_ACCESS, in);
+      if (InputBufferLength < sizeof(*in) || in->Count > InputBufferLength - sizeof(*in)) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+      status = It8888MemAccess(ctx, in, (PUCHAR)(in + 1), TRUE);
+      break;
+    }
     case IOCTL_IT8888_GET_CARD:
     {
       GET_OUT(IT8888_CARD, out);

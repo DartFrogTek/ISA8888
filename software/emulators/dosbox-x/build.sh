@@ -58,11 +58,27 @@ else
   git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-share.patch"
   echo "share build entries applied"
 fi
+# boot card = true (2026-12-24): one hook in the BIOS, to boot from a card
+if grep -q ISA8888_BootCard "$dbx/src/ints/bios.cpp"; then
+  echo "boot card hook already applied"
+else
+  git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-bootcard.patch"
+  echo "boot card hook applied"
+fi
+# a PicoMEM with DOSBox-X's own DOS (2026-12-24): its boot code comes back here
+if grep -q ISA8888_LegacyBoot "$dbx/src/ints/bios.cpp"; then
+  echo "legacy boot hook already applied"
+else
+  git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-legacyboot.patch"
+  echo "legacy boot hook applied"
+fi
 
 cp "$here/glue/isa8888.cpp" "$here/glue/isa8888_fdc.cpp" "$hw/"
 cp "$core/cards/isa8888_bridge.c" "$core/cards/isa8888_bridge.h" "$core/cards/isa8888_gf1.h" "$hw/"
 cp "$core/backends/win32/isa8888_backend_win32.c" "$core/backends/win32/isa8888_backend_win32.h" "$hw/"
 cp "$core/backends/sim/isa8888_backend_sim.c" "$core/backends/sim/isa8888_backend_sim.h" "$hw/"
+cp "$core/backends/sim/isa8888_vga_sim.c" "$core/backends/sim/isa8888_vga_sim.h" "$hw/"
+cp "$core/backends/sim/isa8888_picomem_sim.c" "$core/backends/sim/isa8888_picomem_sim.h" "$hw/"
 cp "$drv/public.h" "$hw/it8888_public.h"
 # the floppy core keeps its folder layout (its includes are relative)
 ic="$hw/isa8888core"

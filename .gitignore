@@ -44,6 +44,8 @@ last-report.txt
 report-only.txt
 software/emulators/dosbox-x/sim/runs/
 software/emulators/dosbox-x/sim/fakectl/
+software/emulators/dosbox-x/run/vga/
+software/emulators/dosbox-x/run/picomem/
 
 # Tools a build script downloads (it8dos build.ps1: Open Watcom)
 /tools/watcom/

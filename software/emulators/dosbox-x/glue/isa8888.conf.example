@@ -41,6 +41,50 @@ gus = false
 # sbtype  = none
 # oplmode = none
 
+# --- A PicoMEM, not run on hardware yet ---------------------------------------
+# First, once per boot: software\testbed\card_memory.ps1 -PicoMem.
+# run\dev_picomem.ps1 starts it with conf\picomem.conf.
+# [isa8888]
+# enabled   = true
+# card      = picomem
+# irq       = 7
+# boot card = false
+#
+# [dos]
+# umb = false
+# ems = false
+
+# --- Another card with memory or a BIOS, not run on hardware yet --------------
+# First, once per boot, after init and bridge-open and before the I/O windows:
+# it8888ctl mem-open.  The card's BIOS then runs as DOSBox-X starts.
+# [isa8888]
+# enabled = true
+# card    = generic
+# ports   = 300-307:8300
+# irq     = -1
+# dma     = -1
+# memory  = d0000-d3fff
+#
+# [dos]
+# umb = false
+# ems = false
+
+# --- A VGA card with its own monitor, not run on hardware yet -----------------
+# First, once per boot: software\testbed\card_memory.ps1 -Vga.  run\dev_vga.ps1
+# starts it with conf\vga-card.conf.  CGA, Hercules, MDA and Tandy cards work
+# too, with the machine setting to match.
+# [dosbox]
+# machine = cga
+#
+# [isa8888]
+# enabled = true
+# card    = vga
+#
+# [dos]
+# umb = false
+# ems = false
+# private area in umb = false
+
 # --- The floppy drive on the card's FDC (87F0h) as a read-only A: ------------
 # Read from the real disk while DOSBox-X runs.  Set the window once per boot
 # first (it8888vdma\tests\dev_fdc_readid.ps1).  ISAFLOP (on Z:) mounts again

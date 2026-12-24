@@ -90,6 +90,7 @@ static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
   switch (code) {
   case IOCTL_IT8888_PORT_WRITE:
   case IOCTL_IT8888_PORT_BATCH:
+  case IOCTL_IT8888_MEM_WRITE:
     ok = raw_ioctl(c, code, in, inb, out, outb);
     /* A write to the IT8888's own DDMA registers (the ring arm's 839Bh mode
        write) is not a card write: stage 7 (21:16) wrote 839Bh and sent
@@ -99,6 +100,7 @@ static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
       c->g_wpend = 1;
     break;
   case IOCTL_IT8888_PORT_READ:
+  case IOCTL_IT8888_MEM_READ:
     QueryPerformanceCounter(&t0);
     ok = raw_ioctl(c, code, in, inb, out, outb);
     QueryPerformanceCounter(&t1);
@@ -280,6 +282,44 @@ static int w_port_write32(void *ctx, uint16_t port, uint32_t val) {
   in.Value = val;
   return dev_ioctl(c, IOCTL_IT8888_PORT_WRITE, &in, sizeof(in), NULL, 0) ? 0
                                                                           : -1;
+}
+
+/* ISA memory (contract 4): one driver call per IT8888_MEM_MAX bytes. */
+static int w_mem_read(void *ctx, uint32_t addr, unsigned width, uint8_t *data, uint32_t n) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  uint32_t buf[(sizeof(IT8888_MEM_ACCESS) + 3) / 4];
+  IT8888_MEM_ACCESS *a = (IT8888_MEM_ACCESS *)buf;
+  while (n) {
+    memset(a, 0, sizeof(*a));
+    a->Address = addr;
+    a->Count = n < IT8888_MEM_MAX ? n : IT8888_MEM_MAX;
+    a->Width = (uint8_t)width;
+    {
+      uint32_t k = a->Count;
+      if (!dev_ioctl(c, IOCTL_IT8888_MEM_READ, a, sizeof(*a), data, k))
+        return -1;
+      addr += k; data += k; n -= k;
+    }
+  }
+  return 0;
+}
+
+static int w_mem_write(void *ctx, uint32_t addr, unsigned width, const uint8_t *data, uint32_t n) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  uint8_t buf[sizeof(IT8888_MEM_ACCESS) + IT8888_MEM_MAX];
+  while (n) {
+    IT8888_MEM_ACCESS a;
+    memset(&a, 0, sizeof(a));
+    a.Address = addr;
+    a.Count = n < IT8888_MEM_MAX ? n : IT8888_MEM_MAX;
+    a.Width = (uint8_t)width;
+    memcpy(buf, &a, sizeof(a));
+    memcpy(buf + sizeof(a), data, a.Count);
+    if (!dev_ioctl(c, IOCTL_IT8888_MEM_WRITE, buf, (DWORD)(sizeof(a) + a.Count), NULL, 0))
+      return -1;
+    addr += a.Count; data += a.Count; n -= a.Count;
+  }
+  return 0;
 }
 
 /* The IT8888 can only reach the first 16 MB (24-bit ISA DMA addresses). */
@@ -891,6 +931,16 @@ int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_c
       be->ddma_arm_write = w_ddma_arm_write;
     }
   }
+  /* memory on the ISA bus, once `it8888ctl mem-open` has run this boot */
+  if (c->ver.Features & IT8888_FEATURE_ISA_MEMORY) {
+    IT8888_MEM_MAP m;
+    memset(&m, 0, sizeof(m));
+    m.Version = IT8888_MEM_VERSION;   /* HostBase 0: only read back */
+    if (dev_ioctl(c, IOCTL_IT8888_MEM_MAP, &m, sizeof(m), &m, sizeof(m)) && m.HostBase) {
+      be->mem_read = w_mem_read;
+      be->mem_write = w_mem_write;
+    }
+  }
   be->ddma_finish = w_ddma_finish;
   be->finish_info = w_finish_info;
   be->now_us = w_now_us;
@@ -968,7 +1018,8 @@ void isa8888_win32_set_ring_via_driver(isa8888_backend *be, int on) {
    driver (no feature 800h/1000h). */
 int isa8888_win32_driver_safety(const isa8888_backend *be, char *buf, size_t n) {
   const win32_ctx *c = (const win32_ctx *)be->ctx;
-  static const char *const kinds[] = {"-", "port read", "port write", "config read", "config write"};
+  static const char *const kinds[] = {"-", "port read", "port write", "config read", "config write",
+                                      "memory read, segment", "memory write, segment"};
   static const char *const r6m[] = {"off", "count", "refuse"};
   IT8888_SAFETY s;
   DWORD r = 0;
@@ -983,7 +1034,7 @@ int isa8888_win32_driver_safety(const isa8888_backend *be, char *buf, size_t n) 
            s.Rule6Mode < 3 ? r6m[s.Rule6Mode] : "?", (unsigned)s.Rule6Checks, (unsigned)s.Rule6NoRead,
            (unsigned)s.Rule6ShortGap, (unsigned)s.Rule6Refused, (unsigned)s.Rule6FinishPending,
            s.SlowMode == IT8888_SLOW_LATCH ? "latch" : "record", (unsigned)(s.SlowUs / 1000u),
-           (unsigned)s.Accesses, (unsigned)s.MaxUs, s.MaxKind < 5 ? kinds[s.MaxKind] : "?",
+           (unsigned)s.Accesses, (unsigned)s.MaxUs, s.MaxKind < 7 ? kinds[s.MaxKind] : "?",
            (unsigned)s.MaxWhere, (unsigned)s.SlowCount, (unsigned)s.GateStops,
            (s.Flags & IT8888_SAFETY_F_LATCHED) ? "; STOPPED (power off before the next card use)" : "");
   return 0;

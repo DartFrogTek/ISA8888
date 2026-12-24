@@ -365,6 +365,16 @@ static int n_wr16(void *c, uint16_t p, uint16_t v)
   isa8888_share *s = (isa8888_share *)c;
   return net_enter(s) ? -1 : card_leave(s, s->raw.port_write16(s->raw.ctx, p, v), LAST_CARD_WR);
 }
+static int n_mrd(void *c, uint32_t a, unsigned w, uint8_t *d, uint32_t n)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  return net_enter(s) ? -1 : card_leave(s, s->raw.mem_read(s->raw.ctx, a, w, d, n), LAST_CARD_RD);
+}
+static int n_mwr(void *c, uint32_t a, unsigned w, const uint8_t *d, uint32_t n)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  return net_enter(s) ? -1 : card_leave(s, s->raw.mem_write(s->raw.ctx, a, w, d, n), LAST_CARD_WR);
+}
 static int n_busy(void *c)
 {
   isa8888_share *s = (isa8888_share *)c;
@@ -555,6 +565,8 @@ void isa8888_share_net(isa8888_share *s, isa8888_backend *net)
   net->port_write = n_wr;
   net->port_read16 = s->raw.port_read16 ? n_rd16 : NULL;
   net->port_write16 = s->raw.port_write16 ? n_wr16 : NULL;
+  net->mem_read = s->raw.mem_read ? n_mrd : NULL;
+  net->mem_write = s->raw.mem_write ? n_mwr : NULL;
   net->now_us = n_now;
   net->sleep_ms = b_sleep;
   net->spin_us = s->raw.spin_us ? b_spin : NULL;

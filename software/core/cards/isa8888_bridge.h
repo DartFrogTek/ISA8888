@@ -46,6 +46,8 @@ enum isa8888_card {
   ISA8888_CARD_GENERIC = 0, /* port passthrough only */
   ISA8888_CARD_GUS = 1,     /* GF1: DMA sample upload, IRQ from status port */
   ISA8888_CARD_SB = 2,      /* Sound Blaster DSP: 8-bit DMA playback */
+  ISA8888_CARD_VGA = 4,     /* a VGA card: ports only here, word accesses go out as one
+                               bus access; the glue has its memory and BIOS */
   ISA8888_CARD_NE2K = 3     /* NE2000 (DP8390): PIO only, 16-bit data port,
                                guest IRQ from a polled ISR & IMR */
 };
@@ -362,6 +364,12 @@ typedef struct isa8888_backend {
      compressed timing of the sound path).  NULL when the backend cannot. */
   int (*ddma_arm_write)(void *ctx, unsigned ch, uint32_t off, uint32_t count,
                         uint64_t deadline_us);
+  /* Optional: memory on the ISA bus (a VGA card, a PicoMEM, a card BIOS), ISA
+     addresses A0000h-FFFFFh.  Bus accesses of `width` bytes (1, 2 or 4) in
+     order; addr and n are multiples of it.  NULL when the backend cannot, or
+     when the window is not open (it8888ctl mem-open). */
+  int (*mem_read)(void *ctx, uint32_t addr, unsigned width, uint8_t *data, uint32_t n);
+  int (*mem_write)(void *ctx, uint32_t addr, unsigned width, const uint8_t *data, uint32_t n);
 } isa8888_backend;
 
 /* The emulator. */

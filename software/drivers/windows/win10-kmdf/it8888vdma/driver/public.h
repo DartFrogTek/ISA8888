@@ -281,6 +281,8 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_CARDS           0x00008000u /* several cards: IOCTL_IT8888_GET_CARD, and every card has its own state, device name and alias block */
 #define IT8888_FEATURE_SET_CHANNELS    0x00010000u /* IOCTL_IT8888_SET_CHANNELS: the DMA channel allow mask is settable without a driver restart */
 
+#define IT8888_FEATURE_ISA_MEMORY      0x00020000u /* IOCTL_IT8888_MEM_MAP / MEM_READ / MEM_WRITE: memory on the ISA bus */
+
 /* IOCTL_IT8888_ALIAS (added 2026-12-18): the 4 KB block of host I/O the
    bridges forward to the IT8888 (the "high alias": card port + alias, and the
    IT8888's DDMA registers at alias + 380h-3FFh after INIT_DEFAULT).  8000h by
@@ -350,6 +352,47 @@ typedef struct IT8888_CHANNELS
   uint32_t OldMask;       /* out */
   uint32_t Reserved;
 } IT8888_CHANNELS, *PIT8888_CHANNELS;
+
+/* ISA memory (contract 4, 2026-12-23): cards with memory or a BIOS, such as a
+   VGA card or a PicoMEM.  The IT8888 answers a 1 MB PCI block at a 16 MB
+   boundary (its window 70h) and leaves A31:24 out on the ISA side, so block +
+   D0000h is ISA D0000h.  `it8888ctl mem-open` picks the block and opens the
+   bridges and the window, once per boot before any card access; MEM_MAP tells
+   the driver where it is.  Lasts until the driver restarts.
+   MEM_MAP: HostBase = the block, 0 = only read back; UNMAP forgets it.
+     ERROR_INVALID_ADDRESS (487) when no bridge above this IT8888 has the
+     block inside its open memory window.  MAP itself makes no card access.
+   MEM_READ: in = IT8888_MEM_ACCESS, out = Count bytes.
+   MEM_WRITE: in = IT8888_MEM_ACCESS and Count bytes right after it.
+     Each Width bytes are one bus access, in order; the IT8888 splits it for
+     an 8-bit card.  ERROR_NOT_READY (21) before MEM_MAP. */
+#define IOCTL_IT8888_MEM_MAP \
+  IT8888_IOCTL(0x89A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_MEM_READ \
+  IT8888_IOCTL(0x89B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_MEM_WRITE \
+  IT8888_IOCTL(0x89C, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_MEM_VERSION 1u
+#define IT8888_MEM_FIRST   0x000A0000u  /* the ISA addresses the driver lets through */
+#define IT8888_MEM_LAST    0x000FFFFFu
+#define IT8888_MEM_MAX     4096u        /* bytes in one call: about 5 ms of ISA bus */
+#define IT8888_MEM_UNMAP   0x00000001u
+typedef struct IT8888_MEM_MAP
+{
+  uint32_t Version;       /* IT8888_MEM_VERSION */
+  uint32_t Flags;         /* in: IT8888_MEM_UNMAP */
+  uint32_t HostBase;      /* in/out; out 0 = not mapped */
+  uint32_t First, Last;   /* out: IT8888_MEM_FIRST / LAST */
+  uint32_t Reads, Writes; /* out: bytes since the driver started */
+  uint32_t Reserved;
+} IT8888_MEM_MAP, *PIT8888_MEM_MAP;
+typedef struct IT8888_MEM_ACCESS
+{
+  uint32_t Address;       /* ISA address, a multiple of Width */
+  uint32_t Count;         /* bytes, a multiple of Width, up to IT8888_MEM_MAX */
+  uint8_t  Width;         /* 1, 2 or 4 */
+  uint8_t  Reserved[3];
+} IT8888_MEM_ACCESS, *PIT8888_MEM_ACCESS;
 
 /* IOCTL_IT8888_GET_STATE (added 2026-12-14): cached driver state, NO hardware
    access (no config or port cycle), so any handle may call it at any time,
@@ -456,6 +499,8 @@ typedef struct IT8888_STATE
 #define IT8888_ACC_PORT_WRITE  2u
 #define IT8888_ACC_CFG_READ    3u
 #define IT8888_ACC_CFG_WRITE   4u
+#define IT8888_ACC_MEM_READ    5u /* ISA memory; "where" is the segment (A000h = A0000h) */
+#define IT8888_ACC_MEM_WRITE   6u
 typedef struct IT8888_SAFETY
 {
   uint32_t Version;            /* IT8888_SAFETY_VERSION */
@@ -563,7 +608,7 @@ typedef struct IT8888_ASPM
 
    IT8888_VERSION never grows (callers pass exactly its size); new fields
    take the Reserved words. */
-#define IT8888_CONTRACT_VERSION 3u
+#define IT8888_CONTRACT_VERSION 4u
 #define IT8888_CONTRACT_OLDEST  1u
 #define IOCTL_IT8888_GET_VERSION \
   IT8888_IOCTL(0x894, METHOD_BUFFERED, FILE_ANY_ACCESS)

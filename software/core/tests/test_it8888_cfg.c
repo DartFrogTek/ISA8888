@@ -73,12 +73,37 @@ static void test_alias(void)
   CHECK(isa8888_cfg_default_init_at(w, 0x8100) == ISA8888_CFG_DEFAULT_COUNT && w[0].value == 0x83918381ul);
 }
 
+static void test_mem(void)
+{
+  uint32_t b = 1, l = 1;
+  /* 1 MB at D0000000h, slow: the block mem-open uses */
+  CHECK(isa8888_cfg_mem_decode(0xD0000000ul, 20, 1) == 0xA6D00000ul);
+  CHECK(isa8888_cfg_mem_window(0xA6D00000ul, &b, &l) && b == 0xD0000000ul && l == 0xD00FFFFFul);
+  /* data sheet 6.3.18: 16 KB at 0C8000h, 128 KB at 0A0000h, 2 MB */
+  CHECK(isa8888_cfg_mem_decode(0x000C8000ul, 14, 0) == 0x80000C80ul);
+  CHECK(isa8888_cfg_mem_decode(0x000A0000ul, 17, 3) == 0xE3000A00ul);
+  CHECK(isa8888_cfg_mem_window(0xE3000A00ul, &b, &l) && b == 0xA0000ul && l == 0xBFFFFul);
+  CHECK(isa8888_cfg_mem_decode(0x12E00000ul, 21, 2) == 0xC712E000ul);
+  CHECK(isa8888_cfg_mem_window(0xC712E000ul, &b, &l) && b == 0x12E00000ul && l == 0x12FFFFFFul);
+  CHECK(isa8888_cfg_mem_decode(0x000A4000ul, 17, 1) == 0);   /* not a multiple of the size */
+  CHECK(isa8888_cfg_mem_decode(0xD0000000ul, 13, 1) == 0 && isa8888_cfg_mem_decode(0xD0000000ul, 22, 1) == 0);
+  CHECK(!isa8888_cfg_mem_window(0x26D00000ul, &b, &l) && !isa8888_cfg_mem_window(0xFFFFFFFFul, &b, &l));
+  CHECK(isa8888_cfg_mem_host_valid(0xD0000000ul) && isa8888_cfg_mem_host_valid(0xD1000000ul));
+  CHECK(!isa8888_cfg_mem_host_valid(0) && !isa8888_cfg_mem_host_valid(0xD0100000ul));
+  CHECK(isa8888_cfg_bridge_memwin(0xD0000000ul, 0xD00FFFFFul) == 0xD000D000ul);
+  CHECK(isa8888_cfg_bridge_memwin(0xD1000000ul, 0xD23FFFFFul) == 0xD230D100ul);
+  CHECK(isa8888_cfg_memwin_valid(0xD0000000ul, 0xD00FFFFFul) && !isa8888_cfg_memwin_valid(0xD0000000ul, 0xD007FFFFul) &&
+        !isa8888_cfg_memwin_valid(0xD0080000ul, 0xD00FFFFFul) && !isa8888_cfg_memwin_valid(0, 0xFFFFFul) &&
+        !isa8888_cfg_memwin_valid(0xD0100000ul, 0xD00FFFFFul));
+}
+
 int main(void)
 {
   test_init();
   test_alias();
   test_decode();
   test_iowin();
+  test_mem();
   if (fails) { printf("it8888_cfg: %d failed\n", fails); return 1; }
   printf("it8888_cfg: all passed\n");
   return 0;

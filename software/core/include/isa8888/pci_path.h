@@ -91,6 +91,23 @@ int isa8888_path_subtractive(const isa8888_pci_node *n, uint8_t cfg40);
    open (base <= limit). */
 int isa8888_path_io_window(uint32_t cfg1c, uint32_t cfg30, uint32_t *base, uint32_t *limit);
 
+/* The bridge's memory window (not the prefetchable one) from config dword
+   20h.  Returns 1 if it is open (base <= limit). */
+int isa8888_path_mem_window(uint32_t cfg20, uint32_t *base, uint32_t *limit);
+/* 1 = the bridge passes memory at base..limit down: window over all of it and
+   memory on in its command register (cfg04). */
+int isa8888_path_passes_mem(uint32_t cfg04, uint32_t cfg20, uint32_t base, uint32_t limit);
+
+/* Where the first MB of the ISA bus can go on the PCI side: the lowest 16 MB
+   boundary whose first MB is inside one of the root bus's memory ranges and
+   touches none of the used ones.  Nothing at or above F8000000h: chipset
+   registers there are not always reported.  `prefer` (0 = none) wins if it
+   fits.  0 = none. */
+#define ISA8888_MEM_HOST_END 0xF8000000ul
+uint32_t isa8888_path_free_mem(const uint32_t *range_base, const uint32_t *range_end, unsigned range_count,
+                               const uint32_t *used_base, const uint32_t *used_end, unsigned used_count,
+                               uint32_t prefer);
+
 /* What a bridge needs so that base..limit reaches the IT8888 (bridge-open,
    it8dos gussetup).  Nothing to do = flags 0. */
 #define ISA8888_PLAN_OPEN_WINDOW    1u /* write the I/O window (isa8888_cfg_bridge_iowin) */
@@ -129,8 +146,8 @@ uint32_t isa8888_path_free_alias(const uint32_t *range_base, const uint32_t *ran
 int isa8888_path_ranges_hold(const uint32_t *range_base, const uint32_t *range_end, unsigned count,
                              uint32_t lo, uint32_t hi);
 
-/* Behind an ASM108x: the value to write to an IT8888 I/O window register
-   (58h-6Fh, bit 31 enable, bits 30:29 DEVSEL 0 subtractive 1 slow 2 medium
+/* Behind an ASM108x: the value to write to an IT8888 I/O or memory window
+   register (58h-7Fh, bit 31 enable, bits 30:29 DEVSEL 0 subtractive 1 slow 2 medium
    3 fast) with fast decode turned into slow.  Any other register, width or
    value comes back unchanged; *changed (may be NULL) says which. */
 uint32_t isa8888_path_slow_decode(unsigned offset, unsigned width, uint32_t value, int *changed);

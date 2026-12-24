@@ -193,7 +193,8 @@ BOOLEAN It8888Rule6Check(PDEVICE_CONTEXT ctx, ULONG code)
     return TRUE;
   }
   if (code == IOCTL_IT8888_PORT_READ || code == IOCTL_IT8888_PORT_WRITE ||
-      code == IOCTL_IT8888_PORT_BATCH || It8888IoctlIsHostOnly(code))
+      code == IOCTL_IT8888_PORT_BATCH || code == IOCTL_IT8888_MEM_READ ||
+      code == IOCTL_IT8888_MEM_WRITE || It8888IoctlIsHostOnly(code))
     return TRUE;
   ctx->Safety.Rule6Checks++;
   gapRunning = !ctx->R6.pending && ctx->R6GapUntil &&

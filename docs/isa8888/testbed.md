@@ -104,6 +104,53 @@ A third card can sit on the same backplane. On the M93p on 2026-12-23, with an N
 
 The male-to-male connector carries only the 8-bit part of the slot, so the NE2000, a 16-bit card, ran as an 8-bit one. Its chip is a Realtek RTL8019 type (page 0 registers 0Ah and 0Bh read 50h 70h), which checks the slot width at reset. The last PROM bytes read 42h 42h there and 57h 57h in a 16-bit slot. With `dev_ne2k_prom.ps1`, only the PROM read has been tested this way. The script's other tests move bytes in an 8-bit slot too, but have not run on the card that way yet. [DOSBox-X](dosbox-x.md#three-cards-on-one-isa8888) has: `-App gusflop -Net` used all three cards at once and passed on 2026-12-23.
 
+## DMA channels without a power-off
+
+`it8888ctl channels 1,2` changes which DMA channels a card may use at once. `channels_test.ps1` checks that with a floppy controller, in a few seconds. Passed on the M93p on 2026-12-23, behind the ASM1083: with channel 2 taken away both DMA attempts were refused with no card access, and after it was allowed again the sector read the same.
+
+```powershell
+cd software\testbed
+.\channels_test.ps1 -DryRun    # print the steps, touch nothing
+.\channels_test.ps1            # any readable 360K disk in the drive, nothing is written to it
+```
+
+- It reads one sector by DMA and takes channel 2 away. A floppy read and a direct DMA start must then both be refused before anything reaches the card. It then allows channel 2 again and reads the same sector.
+- It needs a boot already set up for the floppy controller, for example by `one_card.ps1`. DOSBox-X must be closed.
+- The channels are put back at the end, also after a failure. The saved setting is not changed.
+
+`it8888ctl channels 1,2 save` also keeps the setting for later boots. On the M93p on 2026-12-23 it was still there after a power-off.
+
+## Card memory and BIOSes
+
+VGA cards, a PicoMEM and other cards with a BIOS or RAM answer to memory addresses, not only to ports. `card_memory.ps1` sets the ISA8888 up for that, lists what is at ISA A0000-FFFFF and saves each card BIOS it finds. It needs driver 0.5. On the M93p on 2026-12-23 it ran with a floppy controller, a PicoGUS and an NE2000 fitted: the window opened and everything read `nothing (FF)`, as expected. A card with memory has not been tried yet.
+
+```powershell
+cd software\testbed
+.\card_memory.ps1 -DryRun            # print the steps, touch nothing
+.\card_memory.ps1                    # look, save the BIOSes
+.\card_memory.ps1 -PicoMem           # also open the PicoMEM's ports, for DOSBox-X
+.\card_memory.ps1 -Vga               # also open the VGA ports, for DOSBox-X
+.\card_memory.ps1 -Test d2000-d3fff  # also test RAM there, and put it back as it was
+```
+
+- Run it first after a full power-off. It does its own card setup, and a boot already set up by another script is refused.
+- With `-Vga` it also checks that the video card answers at 87B0h-87DFh, which [DOSBox-X needs](dosbox-x.md#a-vga-card): a VGA card, or a CGA, Hercules, MDA, Tandy or EGA type. For that it sets an index register (and a cursor register on the types without VGA registers), and if nothing answers it switches the card on through ports 46E8h, 102h and 3C3h, as a PC BIOS does.
+- Without `-Test` and `-Vga` it only reads. Some cards have registers in their memory area, so give `-Test` only an area you know is RAM.
+- A floppy controller, a PicoGUS and an NE2000 without a boot ROM have no memory, so with only those fitted the scan should list everything as `nothing (FF)`.
+
+The steps by hand, in this order and before the first card access:
+
+```powershell
+.\it8888ctl.exe init                             # once per boot
+.\it8888ctl.exe bridge-open
+.\it8888ctl.exe mem-open dry                     # what mem-open would write
+.\it8888ctl.exe mem-open
+.\it8888ctl.exe mem-scan
+.\it8888ctl.exe mem-read 0xC0000 0xC7FFF out=vgabios.bin
+```
+
+`mem-open` picks the lowest free 16 MB boundary among the PCI addresses Windows has given out, and the driver checks the bridges before it maps anything. `mem-open base=0xD0000000` names one. The PC's own VGA at A0000 is not touched: the card is reached at a high PCI address. The mapping lasts until the driver restarts.
+
 ## Checking audio without listening
 
 Record the card's line-out on the PC's line-in with `software/tools/audiocap`, and compare levels and timing between runs with `levels.ps1`.

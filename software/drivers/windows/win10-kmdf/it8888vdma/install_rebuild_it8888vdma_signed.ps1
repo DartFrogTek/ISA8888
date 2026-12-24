@@ -230,6 +230,38 @@ function Remove-OldIt8888Packages {
     }
 }
 
+# Removing the old package also drops each card's saved DMA channels
+# (`it8888ctl channels ... save`, the DWORD ChannelAllowMask): keep them.
+$EnumRoot = "HKLM:\SYSTEM\CurrentControlSet\Enum\PCI"
+
+function Get-SavedChannels {
+    $saved = @{}
+    foreach ($id in @(Get-ChildItem -Path $EnumRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'VEN_1283&DEV_8888*' })) {
+        foreach ($inst in @(Get-ChildItem -LiteralPath $id.PSPath -ErrorAction SilentlyContinue)) {
+            $key = "$EnumRoot\$($id.PSChildName)\$($inst.PSChildName)"
+            $v = (Get-ItemProperty -LiteralPath "$key\Device Parameters" -Name ChannelAllowMask -ErrorAction SilentlyContinue).ChannelAllowMask
+            if ($null -ne $v) { $saved[$key] = [int]$v }
+        }
+    }
+    return $saved
+}
+
+# Problems here only warn: the driver then uses its default, channels 1 and 3.
+function Restore-SavedChannels([hashtable]$Saved) {
+    foreach ($key in $Saved.Keys) {
+        $what = "DMA channels of $(Split-Path -Leaf $key) (mask 0x{0:X2})" -f $Saved[$key]
+        try {
+            if (-not (Test-Path -LiteralPath $key)) { Write-Warning "$what`: this device is gone, not put back."; continue }
+            $par = "$key\Device Parameters"
+            if (-not (Test-Path -LiteralPath $par)) { $null = New-Item -Path $par -Force }
+            $now = (Get-ItemProperty -LiteralPath $par -Name ChannelAllowMask -ErrorAction SilentlyContinue).ChannelAllowMask
+            if ($null -ne $now -and [int]$now -eq $Saved[$key]) { continue }
+            $null = New-ItemProperty -LiteralPath $par -Name ChannelAllowMask -PropertyType DWord -Value $Saved[$key] -Force
+            Write-Host "[channels] $what put back; the driver uses it from the next power-on."
+        } catch { Write-Warning "$what could not be put back: $($_.Exception.Message). Use: it8888ctl channels <list> save" }
+    }
+}
+
 if (-not (Test-IsAdmin)) {
     Relaunch-Elevated
 }
@@ -355,8 +387,10 @@ if (-not $SkipSigning) {
 Write-Host "`n[dist] Current staged files:"
 Get-ChildItem $Dist | Sort-Object Name | Format-Table Mode, Length, LastWriteTime, Name -AutoSize
 
+$SavedChannels = Get-SavedChannels
 if (-not $SkipUninstallOld) {
     Remove-OldIt8888Packages
+    Restore-SavedChannels $SavedChannels   # already here: a failed install must not lose them
 } else {
     Write-Host "`n[cleanup] Skipped by -SkipUninstallOld"
 }
@@ -370,6 +404,7 @@ if ($LASTEXITCODE -eq 3010) {
 } elseif ($LASTEXITCODE -ne 0) {
     throw "pnputil install failed with exit code $LASTEXITCODE"
 }
+Restore-SavedChannels $SavedChannels       # the install can clear them again
 
 Write-Host "`n[status] Matching IT8888 devices:"
 pnputil /enum-devices /connected | Select-String -Pattern "VEN_1283&DEV_8888|IT8888|VDMA|ISA bridge" -Context 0,4

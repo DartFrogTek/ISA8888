@@ -23,6 +23,7 @@
 #ifdef _WIN32
 #include <io.h> /* _commit */
 #endif
+#include <algorithm>
 #include <chrono> /* steady_clock = QueryPerformanceCounter on Windows */
 #include <condition_variable>
 #include <mutex>
@@ -37,6 +38,7 @@
 #include "paging.h"
 #include "pic.h"
 #include "regs.h"
+#include "cpu.h"
 #include "callback.h"
 #include "dma.h"
 #include "timer.h"
@@ -46,6 +48,8 @@
 #include "isa8888_bridge.h"
 #include "isa8888_backend_win32.h"
 #include "isa8888_backend_sim.h"
+#include "isa8888_vga_sim.h"
+#include "isa8888_picomem_sim.h"
 #include "isa8888core/include/isa8888/it8888_cfg.h" /* window words: core hw/it8888_cfg.c */
 #include "isa8888core/cards/isa8888_share.h" /* the floppy on this card's ISA8888 */
 
@@ -99,6 +103,73 @@ static struct {
     IO_ReadHandleObject rd;
     IO_WriteHandleObject wr;
 } isanet;
+
+/* memory = d0000-d3fff: the card's memory, in the guest at the same address.
+   One bus access per guest access; the emulator's thread only. */
+static struct {
+    isa8888_backend be;       /* the driver, or the share's third view */
+    std::vector<uint8_t> pages; /* 4 KB pages that are the card's */
+    unsigned long long reads = 0, writes = 0, failed = 0;
+    bool on = false;
+} isamem;
+
+/* The card BIOSes in the memory= pages, read once at start and run from this
+   copy, as a PC does with shadow RAM: every byte of code would be a driver call
+   otherwise.  Only whole pages of a BIOS with a good checksum.  Writes still go
+   to the card. */
+static struct {
+    uint32_t base = 0xC8000u;
+    std::vector<uint8_t> data; /* C8000-EFFFF */
+    bool page[256] = {};
+} isarom;
+
+/* card = picomem: its RAM pages, see isa8888_ram_rd */
+static struct {
+    uint8_t rbuf[1024], wbuf[1024];
+    uint32_t ra = 0, rn = 0;   /* read ahead */
+    uint32_t next = 0;         /* where the last read ended */
+    uint32_t ahead = 4;
+    uint32_t wa = 0, wn = 0;   /* writes not sent yet */
+    unsigned ww = 1;
+    unsigned long long calls = 0;
+} isaram;
+
+/* card = picomem.  The IT8888 does not pass a card's interrupt on, but the
+   PicoMEM also sets a byte in its shared memory when it raises one (PM_IRR),
+   and its BIOS clears it.  Read once per emulated ms. */
+static struct {
+    bool on = false;
+    uint32_t irr = 0, vars = 0;   /* linear addresses, 0 = not found */
+    int irq = -1;                 /* for the BIOS's search at start */
+    bool test = false;            /* that search is running */
+    int up = -1;                  /* the line that is up in the guest */
+    unsigned raised = 0;
+    bool legacy = false;          /* its boot code runs, and will hand over to DOSBox-X's own DOS */
+} isapm;
+static bool isa_boot_card = false;
+enum { PM_CONF_BOOT = 82 + 208 }; /* in its shared memory: the "PicoMEM boot" setting */
+
+/* card = vga: the guest's video is the real card.  DOSBox-X runs as a CGA PC,
+   whose BIOS has no video ROM of its own.  Its search for adapter ROMs finds
+   the card's BIOS at C0000 and runs it, as on a real PC.  The first read there
+   hands ports 3B0-3DF and A0000-BFFFF to the card.
+   A card with no BIOS (CGA, Hercules, MDA, Tandy) is driven by DOSBox-X's own
+   BIOS, as by a PC's: it has the ports and the memory from the start, and
+   machine= says which type the guest sees. */
+static struct {
+    std::vector<uint8_t> rom; /* the card's BIOS, read once: served from here, like shadow RAM */
+    bool armed = false, on = false;
+    bool live = false;        /* C0000-C7FFF is read from the card each time: its type may change while DOSBox-X runs */
+    bool no_bios = false;
+    /* writes to A0000-BFFFF at rising addresses go to the driver in one call */
+    uint8_t wbuf[1024];
+    uint32_t wa = 0, wn = 0;
+    unsigned ww = 0;
+    unsigned long long calls = 0;
+    unsigned retaken = 0;     /* times DOSBox-X's own video took A0000-BFFFF back */
+} isavga;
+static void isa8888_ram_flush(void);
+static void isa8888_vga_flush(void);
 
 /* ---- emulator side of the bridge ---- */
 
@@ -408,21 +479,26 @@ static bool trace_io_on(void) { return isa.trace_io && isa.trace != NULL; }
    hung.  Each line costs a few ms of disk commit: diagnosis only. */
 static Bitu isa8888_port_read(Bitu port, Bitu iolen) {
     if (!isa.br) return iolen == 2 ? 0xFFFF : 0xFF;
+    isa8888_vga_flush();
+    if (isapm.on) isa8888_ram_flush();
     char m[64];
     if (isa.trace_io) { sprintf(m, "IO in  %03X w%u ...", (unsigned)port, (unsigned)iolen); trace_line(m, false); }
-    /* Word handlers are installed for card = ne2k only (the 16-bit data port). */
+    /* Word handlers: card = ne2k (the 16-bit data port) and vga. */
     const Bitu v = iolen == 2 ? (Bitu)isa8888_io_read16(isa.br, (uint16_t)port) : (Bitu)isa8888_io_read(isa.br, (uint16_t)port);
     if (isa.trace_io) { sprintf(m, "IO in  %03X = %0*X", (unsigned)port, iolen == 2 ? 4 : 2, (unsigned)v); trace_line(m, false); }
     return v;
 }
 
+static void isa8888_pm_command(uint8_t c);
 static void isa8888_port_write(Bitu port, Bitu val, Bitu iolen) {
     if (!isa.br) return;
+    isa8888_vga_flush();
+    if (isapm.on) isa8888_ram_flush();
     char m[64];
     if (isa.trace_io) { sprintf(m, "IO out %03X w%u = %0*X ...", (unsigned)port, (unsigned)iolen, iolen == 2 ? 4 : 2, (unsigned)val); trace_line(m, false); }
     if (iolen == 2) isa8888_io_write16(isa.br, (uint16_t)port, (uint16_t)val);
     else isa8888_io_write(isa.br, (uint16_t)port, (uint8_t)val);
-
+    if (isapm.on && port == 0x2A0) isa8888_pm_command((uint8_t)val);
 }
 
 static Bitu isa8888_net_read(Bitu port, Bitu iolen) {
@@ -440,6 +516,568 @@ static void isa8888_net_write(Bitu port, Bitu val, Bitu iolen) {
     if (isa.trace_io) { sprintf(m, "NET out %03X w%u = %0*X ...", (unsigned)port, (unsigned)iolen, iolen == 2 ? 4 : 2, (unsigned)val); trace_line(m, false); }
     if (iolen == 2) isa8888_io_write16(isanet.br, (uint16_t)port, (uint16_t)val);
     else isa8888_io_write(isanet.br, (uint16_t)port, (uint8_t)val);
+}
+
+/* ---- the card's memory ---- */
+
+static void isa8888_mem_failed(uint32_t a, const char *what) {
+    if (isamem.failed++ != 0) return;
+    char m[120];
+    sprintf(m, "card memory: %s %05X failed (a failed read is FFh to the guest); only the first is logged", what, (unsigned)a);
+    LOG_MSG("ISA8888: %s", m);
+    trace_line(m, true);
+}
+
+static uint32_t isa8888_mem_rd(uint32_t a, unsigned w) {
+    uint8_t b[4] = { 0xFF, 0xFF, 0xFF, 0xFF };
+    char m[64];
+    if (!isamem.on) return 0xFFFFFFFFu;
+    if (isa.trace_io) { sprintf(m, "MEM rd %05X w%u ...", (unsigned)a, w); trace_line(m, false); }
+    ++isamem.reads;
+    if (isamem.be.mem_read(isamem.be.ctx, a, w, b, w) != 0) {
+        memset(b, 0xFF, sizeof(b));
+        isa8888_mem_failed(a, "read");
+    }
+    /* the PicoMEM's boot code must see "PicoMEM boot" off; its own setting stays as it is */
+    if (isapm.legacy && w == 1 && a == isapm.vars + PM_CONF_BOOT) b[0] = 0;
+    const uint32_t v = b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+    if (isa.trace_io) { sprintf(m, "MEM rd %05X = %08X", (unsigned)a, (unsigned)v); trace_line(m, false); }
+    return v;
+}
+
+static void isa8888_pm_wrote(uint32_t a);
+static void isa8888_mem_wr(uint32_t a, unsigned w, uint32_t v) {
+    const uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    if (!isamem.on) return;
+    if (isa.trace_io) { char m[64]; sprintf(m, "MEM wr %05X w%u = %08X ...", (unsigned)a, w, (unsigned)v); trace_line(m, false); }
+    ++isamem.writes;
+    if (isamem.be.mem_write(isamem.be.ctx, a, w, b, w) != 0) isa8888_mem_failed(a, "write");
+    if (isapm.up >= 0 && a <= isapm.irr && a + w > isapm.irr) isa8888_pm_wrote((v >> (8 * (isapm.irr - a))) & 0xFFu);
+}
+
+/* The PicoMEM's own RAM (expanded memory, upper memory): only the guest changes
+   it, or the card during a disk command.  So writes at rising addresses go out
+   together, and a read that goes on where the last one ended fetches more than
+   asked.  Both end at any port access to the card, and each emulated ms. */
+static void isa8888_ram_flush(void) {
+    isaram.rn = 0;
+    if (isaram.wn == 0) return;
+    const uint32_t n = isaram.wn;
+    isaram.wn = 0;
+    if (!isamem.on) return;
+    if (isa.trace_io) { char m[64]; sprintf(m, "MEM wr %05X w%u, %u bytes ...", (unsigned)isaram.wa, isaram.ww, (unsigned)n); trace_line(m, false); }
+    ++isaram.calls;
+    if (isamem.be.mem_write(isamem.be.ctx, isaram.wa, isaram.ww, isaram.wbuf, n) != 0) isa8888_mem_failed(isaram.wa, "write");
+}
+
+static uint32_t isa8888_ram_rd(uint32_t a, unsigned w) {
+    uint32_t v = 0;
+    if (isaram.rn == 0 || a < isaram.ra || a + w > isaram.ra + isaram.rn) {
+        const bool on = a == isaram.next;
+        isa8888_ram_flush();
+        if (!isamem.on) return 0xFFFFFFFFu;
+        uint32_t n = on ? isaram.ahead * 4u : w;
+        if (n > sizeof(isaram.rbuf)) n = sizeof(isaram.rbuf);
+        if (n > 0x1000u - (a & 0xFFFu)) n = 0x1000u - (a & 0xFFFu); /* the next page may be another bank's */
+        isaram.ahead = n < 4u ? 4u : n;
+        if (isa.trace_io) { char m[64]; sprintf(m, "MEM rd %05X w%u, %u bytes ...", (unsigned)a, w, (unsigned)n); trace_line(m, false); }
+        ++isaram.calls;
+        if (isamem.be.mem_read(isamem.be.ctx, a, w, isaram.rbuf, n) != 0) {
+            isa8888_mem_failed(a, "read");
+            return 0xFFFFFFFFu;
+        }
+        isaram.ra = a;
+        isaram.rn = n;
+    }
+    ++isamem.reads;
+    isaram.next = a + w;
+    for (unsigned i = 0; i < w; ++i) v |= (uint32_t)isaram.rbuf[a - isaram.ra + i] << (8 * i);
+    return v;
+}
+
+static void isa8888_ram_wr(uint32_t a, unsigned w, uint32_t v) {
+    if (!isamem.on) return;
+    isaram.rn = 0;
+    if (isaram.wn != 0 && (a != isaram.wa + isaram.wn || w != isaram.ww || isaram.wn + w > sizeof(isaram.wbuf))) isa8888_ram_flush();
+    if (isaram.wn == 0) { isaram.wa = a; isaram.ww = w; }
+    for (unsigned i = 0; i < w; ++i) isaram.wbuf[isaram.wn++] = (uint8_t)(v >> (8 * i));
+    ++isamem.writes;
+}
+
+/* An access that is not aligned goes out in bytes, as on an 8-bit bus. */
+class ISA8888PageHandler : public PageHandler {
+public:
+    ISA8888PageHandler() : PageHandler(PFLAG_NOCODE) {}
+    uint8_t readb(PhysPt addr) override { return (uint8_t)isa8888_mem_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 1); }
+    void writeb(PhysPt addr, uint8_t val) override { isa8888_mem_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 1, val); }
+    uint16_t readw(PhysPt addr) override {
+        if (addr & 1u) return PageHandler::readw(addr);
+        return (uint16_t)isa8888_mem_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 2);
+    }
+    void writew(PhysPt addr, uint16_t val) override {
+        if (addr & 1u) PageHandler::writew(addr, val);
+        else isa8888_mem_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 2, val);
+    }
+    uint32_t readd(PhysPt addr) override {
+        if (addr & 3u) return PageHandler::readd(addr);
+        return isa8888_mem_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 4);
+    }
+    void writed(PhysPt addr, uint32_t val) override {
+        if (addr & 3u) PageHandler::writed(addr, val);
+        else isa8888_mem_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 4, val);
+    }
+};
+static ISA8888PageHandler isa8888_page_handler;
+
+/* the same for the PicoMEM's RAM */
+class ISA8888RamPageHandler : public ISA8888PageHandler {
+public:
+    uint8_t readb(PhysPt addr) override { return (uint8_t)isa8888_ram_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 1); }
+    void writeb(PhysPt addr, uint8_t val) override { isa8888_ram_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 1, val); }
+    uint16_t readw(PhysPt addr) override {
+        if (addr & 1u) return PageHandler::readw(addr);
+        return (uint16_t)isa8888_ram_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 2);
+    }
+    void writew(PhysPt addr, uint16_t val) override {
+        if (addr & 1u) PageHandler::writew(addr, val);
+        else isa8888_ram_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 2, val);
+    }
+    uint32_t readd(PhysPt addr) override {
+        if (addr & 3u) return PageHandler::readd(addr);
+        return isa8888_ram_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 4);
+    }
+    void writed(PhysPt addr, uint32_t val) override {
+        if (addr & 3u) PageHandler::writed(addr, val);
+        else isa8888_ram_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 4, val);
+    }
+};
+static ISA8888RamPageHandler isa8888_ram_handler;
+
+class ISA8888RomPageHandler : public ISA8888PageHandler {
+public:
+    ISA8888RomPageHandler() { flags = PFLAG_READABLE | PFLAG_HASROM; }
+    HostPt GetHostReadPt(PageNum phys_page) override { return &isarom.data[((uint32_t)phys_page << 12) - isarom.base]; }
+};
+static ISA8888RomPageHandler isa8888_rom_handler;
+
+/* Finds the card BIOSes in the pages (every 2 KB, as a PC does) and copies them. */
+static void isa8888_rom_copy(const std::vector<uint8_t> &pages) {
+    bool mine[256] = {};
+    for (const uint8_t p : pages) mine[p] = true;
+    isarom.data.assign(0xF0000u - isarom.base, 0xFF);
+    memset(isarom.page, 0, sizeof(isarom.page));
+    for (uint32_t a = isarom.base; a < 0xF0000u;) {
+        uint8_t h[4], sum = 0;
+        uint8_t *const d = &isarom.data[a - isarom.base];
+        if (!mine[a >> 12] || isamem.be.mem_read(isamem.be.ctx, a, 1, h, 4) != 0 || h[0] != 0x55 || h[1] != 0xAA || h[2] == 0) { a += 0x800u; continue; }
+        const uint32_t len = (uint32_t)h[2] * 512u;
+        bool all = a + len <= 0xF0000u;
+        for (uint32_t p = a >> 12; all && p <= (a + len - 1u) >> 12; ++p) all = mine[p];
+        if (!all || isamem.be.mem_read(isamem.be.ctx, a, 1, d, len) != 0) { a += 0x800u; continue; }
+        for (uint32_t i = 0; i < len; ++i) sum = (uint8_t)(sum + d[i]);
+        if (sum != 0) {
+            LOG_MSG("ISA8888: card BIOS at %05X, %u bytes: wrong checksum (%02X, not 00), so it is not copied and the PC BIOS will not start it", (unsigned)a, (unsigned)len, sum);
+            a += 0x800u;
+            continue;
+        }
+        for (uint32_t p = (a + 0xFFFu) >> 12; (p + 1u) << 12 <= a + len; ++p) isarom.page[p] = true;
+        LOG_MSG("ISA8888: card BIOS at %05X, %u bytes: runs from a copy", (unsigned)a, (unsigned)len);
+        if (isapm.on && !isapm.vars && len >= 0x100u && memcmp(d + 6, "PMBIOS", 6) == 0) {
+            /* its interrupt routine starts with MOV byte CS:[PM_ISR],1 / PUSH BX / PUSH AX /
+               INC byte CS:[..] / MOV AL,20h / OUT 20h,AL; PM_IRR is the byte before PM_ISR */
+            isapm.vars = a + len;
+            for (uint32_t i = 0; i + 17u <= len; ++i) {
+                const uint8_t *q = d + i;
+                if (q[0] == 0x2E && q[1] == 0xC6 && q[2] == 0x06 && q[5] == 1 && q[6] == 0x53 && q[7] == 0x50 && q[8] == 0x2E &&
+                    q[9] == 0xFE && q[10] == 0x06 && q[13] == 0xB0 && q[14] == 0x20 && q[15] == 0xE6 && q[16] == 0x20) {
+                    isapm.irr = a + (q[3] | (uint32_t)q[4] << 8) - 1u;
+                    break;
+                }
+            }
+        }
+        a += (len + 0x7FFu) & ~0x7FFu;
+    }
+    if (isapm.on && !isapm.vars) LOG_MSG("ISA8888: no PicoMEM BIOS in its memory pages (config.txt on its card can move it: then set memory to match)");
+    else if (isapm.on && !isapm.irr) LOG_MSG("ISA8888: this PicoMEM BIOS is not one the bridge knows: disks work, its interrupt (mouse, network) does not");
+}
+
+/* ---- card = picomem: its interrupt ---- */
+
+static void isa8888_pm_line(int irq) {
+    if (isapm.up == irq) return;
+    if (isapm.up >= 0) host_lower_irq(NULL, (unsigned)isapm.up);
+    isapm.up = irq;
+    if (irq >= 0) { host_raise_irq(NULL, (unsigned)irq); ++isapm.raised; }
+}
+
+/* the guest wrote PM_IRR: 0 = its interrupt routine has started */
+static void isa8888_pm_wrote(uint32_t v) {
+    if (v == 0) isa8888_pm_line(-1);
+}
+
+/* Its BIOS asks for a pulse on each interrupt line (30h) to see which one is
+   wired, and ends that with 31h.  The card clears its answer first and looks
+   at it when the pulses end, 36 ms in all.  So DOSBox-X waits 8 ms here and then
+   raises the line: a timer could come too late when the PC is busy. */
+static void isa8888_pm_command(uint8_t c) {
+    if (c == 0x30) {
+        isapm.test = true;
+        isa8888_pm_line(-1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        isa8888_pm_line(isapm.irq);
+    } else if (c == 0x31) {
+        isapm.test = false;
+        isa8888_pm_line(-1);
+    }
+}
+
+static void isa8888_pm_tick(void) {
+    if (!isapm.on || !isamem.on) return;
+    isa8888_ram_flush();
+    if (!isapm.irr) return;
+    if (isapm.test) return;
+    uint8_t want = 0, n = 0;
+    if (isamem.be.mem_read(isamem.be.ctx, isapm.irr, 1, &want, 1) != 0) return;
+    if (want != 1) { isa8888_pm_line(-1); return; }
+    if (isapm.up >= 0) return;
+    /* the line its BIOS settled on */
+    if (isamem.be.mem_read(isamem.be.ctx, isapm.vars + 0x0Bu, 1, &n, 1) == 0 && (n == 3 || n == 5 || n == 6 || n == 7)) isa8888_pm_line(n);
+}
+
+/* Called from DOSBox-X's BIOS (dosbox-x-bootcard.patch) just before it starts
+   its own DOS.  boot card = true starts the card's boot code (INT 19h) instead.
+   A PicoMEM sets up its memory, disks and INT 13h functions in that code, so
+   it always runs; without boot card it then goes on to the PC's old INT 19h,
+   which is ISA8888_LegacyBoot. */
+bool ISA8888_BootCard(void) {
+    if ((!isa_boot_card && !isapm.irr) || !isamem.on) return false;
+    const uint16_t off = mem_readw(0x19 * 4), seg = mem_readw(0x19 * 4 + 2);
+    const uint32_t a = ((uint32_t)seg << 4) + off;
+    if (a >= 0xF0000u || std::find(isamem.pages.begin(), isamem.pages.end(), (uint8_t)(a >> 12)) == isamem.pages.end()) {
+        if (isa_boot_card) LOG_MSG("ISA8888: boot card = true, but no BIOS on the card took over the boot (INT 19h is at %04X:%04X). DOSBox-X's own DOS starts.", seg, off);
+        return false;
+    }
+    if (isa_boot_card) LOG_MSG("ISA8888: the card's BIOS boots the guest (%04X:%04X); DOSBox-X's own DOS does not start", seg, off);
+    else LOG_MSG("ISA8888: PicoMEM: its boot code sets up its memory and disks (%04X:%04X), then DOSBox-X's own DOS starts", seg, off);
+    isapm.legacy = !isa_boot_card;
+    reg_esp -= 6; /* what INT 19h leaves: an IRET restarts the PC */
+    const PhysPt sp = ((PhysPt)SegValue(ss) << 4) + (reg_esp & 0xFFFFu);
+    mem_writew(sp, 0xFFF0);
+    mem_writew(sp + 2, 0xF000);
+    mem_writew(sp + 4, 0x0202);
+    SegSet16(cs, seg);
+    reg_eip = off;
+    return true;
+}
+
+/* DOSBox-X's INT 19h, called by the PicoMEM's boot code: true = its DOS starts now. */
+bool VM_Boot_DOSBox_Kernel();
+bool ISA8888_LegacyBoot(void) {
+    if (!isapm.legacy) return false;
+    isapm.legacy = false;
+    reg_esp = 0xFFFCu; /* as DOSBox-X's BIOS does before it boots */
+    if (((uint32_t)MEM_ConventionalPages() << 12) - 0x604u < reg_esp) reg_esp = ((uint32_t)MEM_ConventionalPages() << 12) - 0x604u;
+    reg_eip = 0;
+    CPU_SetSegGeneral(cs, 0x60);
+    CPU_SetSegGeneral(ss, 0x60);
+    return VM_Boot_DOSBox_Kernel();
+}
+
+/* "d0000-d3fff,d8000-dffff" to 4 KB pages; false: why says what is wrong. */
+static bool isa8888_mem_parse(const char *s, std::vector<uint8_t> &pages, std::string &why) {
+    while (*s != 0) {
+        char *end = NULL;
+        const unsigned long a = strtoul(s, &end, 16);
+        unsigned long b = 0;
+        bool ok = end != s && *end == '-';
+        if (ok) {
+            s = end + 1;
+            b = strtoul(s, &end, 16);
+            ok = end != s && (*end == 0 || *end == ',');
+        }
+        if (!ok || (a & 0xFFFu) != 0 || (b & 0xFFFu) != 0xFFFu || a > b) {
+            why = "write it as d0000-d3fff, in whole 4 KB pages";
+            return false;
+        }
+        if (a < 0xC8000u || b > 0xEFFFFu) {
+            why = "only C8000-EFFFF can be the card's: DOSBox-X's own video card and BIOS have the rest";
+            return false;
+        }
+        for (unsigned long p = a >> 12; p <= b >> 12; ++p) pages.push_back((uint8_t)p);
+        s = *end == ',' ? end + 1 : end;
+    }
+    return true;
+}
+
+/* DOS must keep its own things out of the card's pages. */
+static bool isa8888_mem_dos_clear(const std::vector<uint8_t> &pages, std::string &why) {
+    Section_prop *dos = static_cast<Section_prop *>(control->GetSection("dos"));
+    if (dos->Get_bool("umb") || std::string(dos->Get_string("ems")) != "false") {
+        why = "set umb = false and ems = false in [dos]: DOS would use the same addresses";
+        return false;
+    }
+    for (const uint8_t p : pages)
+        if (p < 0xD0 && dos->Get_bool("private area in umb")) {
+            why = "for C8000-CFFFF set private area in umb = false in [dos]: DOS keeps its tables there";
+            return false;
+        }
+    return true;
+}
+
+/* After the bridge started.  Without the memory the ports work on. */
+static void isa8888_mem_start(Section_prop *section, int kind, bool shared) {
+    std::string conf = section->Get_string("memory");
+    if (conf.empty() && isapm.on) conf = "d0000-effff"; /* BIOS, shared RAM, then its upper memory and the EMS page frame */
+    std::string why;
+    std::vector<uint8_t> pages;
+    if (conf.empty()) return;
+    if (kind != ISA8888_CARD_GENERIC && !shared)
+        why = "it needs card = generic, or card = gus with floppy = true on one ISA8888";
+    else if (isa8888_mem_parse(conf.c_str(), pages, why) && isa8888_mem_dos_clear(pages, why)) {
+        if (shared) isa8888_share_net(isa.share, &isamem.be);
+        else isamem.be = isa.be;
+        if (isamem.be.mem_read == NULL || isamem.be.mem_write == NULL)
+            why = "ISA memory is not open: it8888ctl mem-open, once per boot after init and before any card access (needs driver 0.5)";
+    }
+    if (!why.empty()) {
+        LOG_MSG("ISA8888: memory = %s: %s. The guest does not see the card's memory.", conf.c_str(), why.c_str());
+        trace_line("card memory: not mapped");
+        return;
+    }
+    isamem.pages = pages;
+    isamem.reads = isamem.writes = isamem.failed = 0;
+    isamem.on = true;
+    memset(isarom.page, 0, sizeof(isarom.page));
+    if (section->Get_bool("bios copy") || isapm.on) isa8888_rom_copy(pages);
+    if (!section->Get_bool("bios copy")) memset(isarom.page, 0, sizeof(isarom.page));
+    isaram.rn = isaram.wn = isaram.next = 0;
+    isaram.calls = 0;
+    for (const uint8_t p : isamem.pages) {
+        /* the PicoMEM's 8 KB after its BIOS change by themselves */
+        const bool ram = isapm.vars && ((uint32_t)p << 12) >= isapm.vars + 0x2000u;
+        MEM_SetPageHandler(p, 1, isarom.page[p] ? (PageHandler *)&isa8888_rom_handler : ram ? (PageHandler *)&isa8888_ram_handler : (PageHandler *)&isa8888_page_handler);
+    }
+    PAGING_ClearTLB();
+    trace_line("card memory: mapped");
+    LOG_MSG("ISA8888: guest memory %s is the card's", conf.c_str());
+}
+
+/* ---- card = vga ---- */
+
+static void isa8888_vga_flush(void) {
+    if (isavga.wn == 0) return;
+    const uint32_t n = isavga.wn;
+    isavga.wn = 0;
+    if (!isamem.on) return;
+    if (isa.trace_io) { char m[64]; sprintf(m, "MEM wr %05X w%u, %u bytes ...", (unsigned)isavga.wa, isavga.ww, (unsigned)n); trace_line(m, false); }
+    ++isavga.calls;
+    if (isamem.be.mem_write(isamem.be.ctx, isavga.wa, isavga.ww, isavga.wbuf, n) != 0) isa8888_mem_failed(isavga.wa, "write");
+}
+
+static void isa8888_vga_wr(uint32_t a, unsigned w, uint32_t v) {
+    if (!isamem.on) return;
+    if (isavga.wn != 0 && (a != isavga.wa + isavga.wn || w != isavga.ww || isavga.wn + w > sizeof(isavga.wbuf))) isa8888_vga_flush();
+    if (isavga.wn == 0) { isavga.wa = a; isavga.ww = w; }
+    for (unsigned i = 0; i < w; ++i) isavga.wbuf[isavga.wn++] = (uint8_t)(v >> (8 * i));
+    ++isamem.writes;
+}
+
+static uint32_t isa8888_vga_rd(uint32_t a, unsigned w) {
+    isa8888_vga_flush();
+    return isa8888_mem_rd(a, w);
+}
+
+class ISA8888VgaPageHandler : public PageHandler {
+public:
+    ISA8888VgaPageHandler() : PageHandler(PFLAG_NOCODE) {}
+    uint8_t readb(PhysPt addr) override { return (uint8_t)isa8888_vga_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 1); }
+    void writeb(PhysPt addr, uint8_t val) override { isa8888_vga_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 1, val); }
+    uint16_t readw(PhysPt addr) override {
+        if (addr & 1u) return PageHandler::readw(addr);
+        return (uint16_t)isa8888_vga_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 2);
+    }
+    void writew(PhysPt addr, uint16_t val) override {
+        if (addr & 1u) PageHandler::writew(addr, val);
+        else isa8888_vga_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 2, val);
+    }
+    uint32_t readd(PhysPt addr) override {
+        if (addr & 3u) return PageHandler::readd(addr);
+        return isa8888_vga_rd((uint32_t)PAGING_GetPhysicalAddress(addr), 4);
+    }
+    void writed(PhysPt addr, uint32_t val) override {
+        if (addr & 3u) PageHandler::writed(addr, val);
+        else isa8888_vga_wr((uint32_t)PAGING_GetPhysicalAddress(addr), 4, val);
+    }
+};
+static ISA8888VgaPageHandler isa8888_vga_pages;
+
+static void isa8888_vga_take(void);
+class ISA8888VgaRomHandler : public PageHandler {
+public:
+    ISA8888VgaRomHandler() : PageHandler(PFLAG_NOCODE) {}
+    uint8_t readb(PhysPt addr) override {
+        const uint32_t o = (uint32_t)PAGING_GetPhysicalAddress(addr) - 0xC0000u;
+        if (isavga.armed) isa8888_vga_take();
+        if (isavga.live) return (uint8_t)isa8888_vga_rd(0xC0000u + o, 1);
+        return o < isavga.rom.size() ? isavga.rom[o] : 0xFF;
+    }
+    void writeb(PhysPt, uint8_t) override {}
+};
+static ISA8888VgaRomHandler isa8888_vga_rom;
+
+static void isa8888_vga_take(void) {
+    isavga.armed = false;
+    isavga.on = true;
+    for (int i = 0; i < isa.cfg.n_ranges; i++) {
+        const isa8888_port_range &r = isa.cfg.ranges[i];
+        const Bitu count = (Bitu)(r.guest_last - r.guest_first) + 1u;
+        isa.rd[i].Install(r.guest_first, isa8888_port_read, IO_MB | IO_MW, count);
+        isa.wr[i].Install(r.guest_first, isa8888_port_write, IO_MB | IO_MW, count);
+    }
+    MEM_SetPageHandler(0xA0, 32, &isa8888_vga_pages);
+    PAGING_ClearTLB();
+    trace_line("VGA: the card has the guest's screen");
+    if (isavga.no_bios) LOG_MSG("ISA8888: the picture is on the card's own monitor, the DOSBox-X window only takes the keyboard");
+    else LOG_MSG("ISA8888: the card's video BIOS starts: the picture is on the card's own monitor from here, the DOSBox-X window only takes the keyboard");
+}
+
+/* DOSBox-X's own video sets its memory handlers again when its state changes. */
+static void isa8888_vga_tick(void) {
+    if (!isavga.on) return;
+    isa8888_vga_flush();
+    if (MEM_GetPageHandler(0xA0) != &isa8888_vga_pages || MEM_GetPageHandler(0xB8) != &isa8888_vga_pages) {
+        MEM_SetPageHandler(0xA0, 32, &isa8888_vga_pages);
+        PAGING_ClearTLB();
+        ++isavga.retaken;
+    }
+}
+
+static void isa8888_vga_map(void) {
+    isamem.be = isa.be;
+    isamem.reads = isamem.writes = isamem.failed = 0;
+    isamem.on = true;
+    isavga.wn = 0;
+    isavga.calls = 0;
+    isavga.retaken = 0;
+    isavga.armed = !isavga.no_bios;
+    if (!isavga.no_bios || isavga.live) MEM_SetPageHandler(0xC0, (isavga.rom.size() + 0xFFFu) >> 12, &isa8888_vga_rom);
+    else isavga.rom.clear();
+    PAGING_ClearTLB();
+}
+
+/* The 6845's cursor address low byte reads back on every one of these cards:
+   3D4h/3D5h on a color card, 3B4h/3B5h on a mono one. */
+static bool isa8888_vga_crtc(uint16_t alias, uint16_t index) {
+    const uint16_t p = (uint16_t)(alias + 0x400u + index);
+    bool ok = true;
+    uint8_t old = 0;
+    if (isa.be.port_write(isa.be.ctx, p, 0x0F) != 0 || isa.be.port_read(isa.be.ctx, (uint16_t)(p + 1u), &old) != 0) return false;
+    for (int i = 0; i < 2 && ok; ++i) {
+        const uint8_t b = i ? 0x2A : 0x15;
+        uint8_t got = 0xFF;
+        ok = isa.be.port_write(isa.be.ctx, (uint16_t)(p + 1u), b) == 0 && isa.be.port_read(isa.be.ctx, (uint16_t)(p + 1u), &got) == 0 && got == b;
+    }
+    isa.be.port_write(isa.be.ctx, (uint16_t)(p + 1u), old);
+    return ok;
+}
+
+/* Reads and checks the card's BIOS.  false: why says what is wrong, and the
+   guest keeps DOSBox-X's own video. */
+static bool isa8888_vga_start(uint16_t alias, bool copy, std::string &why) {
+    static const struct { uint8_t reg, log2; uint16_t port; } win[4] = { { 0x5C, 4, 0x7B0 }, { 0x60, 5, 0x7C0 }, { 0x64, 3, 0x6E8 }, { 0x68, 3, 0x500 } };
+    char m[260];
+    uint8_t h[4] = { 0, 0, 0, 0 };
+    const bool mono = machine == MCH_HERC || machine == MCH_MDA;
+    if (machine != MCH_CGA && machine != MCH_TANDY && !mono) {
+        why = "set machine in [dosbox]: cga for a VGA, EGA or CGA card, or hercules, mda or tandy";
+        return false;
+    }
+    if (isa.be.mem_read == NULL || isa.be.mem_write == NULL) {
+        why = "ISA memory is not open: run software\\testbed\\card_memory.ps1 -Vga after a full power-off (needs driver 0.5)";
+        return false;
+    }
+    for (int i = 0; i < 4 && !isa.sim; ++i) {
+        uint32_t c = 0;
+        if (isa8888_win32_cfg_read(&isa.be, win[i].reg, &c) != 0 ||
+            !isa8888_cfg_pos_matches(c, (uint16_t)(alias + win[i].port), win[i].log2)) {
+            sprintf(m, "the port windows are not open (cfg%02X = %08X): run software\\testbed\\card_memory.ps1 -Vga after a full power-off", win[i].reg, (unsigned)c);
+            why = m;
+            return false;
+        }
+    }
+    std::vector<uint8_t> pages;
+    for (unsigned p = 0xC0; p < 0xC8; ++p) pages.push_back((uint8_t)p);
+    if (!isa8888_mem_dos_clear(pages, why)) return false;
+    if (isa.be.mem_read(isa.be.ctx, 0xC0000u, 1, h, 4) != 0) {
+        why = "the card's memory could not be read";
+        return false;
+    }
+    const uint32_t len = (uint32_t)h[2] * 512u;
+    const bool bios = h[0] == 0x55 && h[1] == 0xAA && len != 0 && len <= 0x10000u;
+    const bool color = isa8888_vga_crtc(alias, 0x3D4), gray = isa8888_vga_crtc(alias, 0x3B4);
+    isavga.no_bios = !bios;
+    isavga.live = !copy;
+    if (!bios) {
+        if (!color && !gray) {
+            sprintf(m, "no video BIOS at C0000 (read %02X %02X %02X, not 55 AA) and no answer at %04X or %04X: no video card there, or it decodes all 16 address bits",
+                    h[0], h[1], h[2], (unsigned)alias + 0x7D4u, (unsigned)alias + 0x7B4u);
+            why = m;
+            return false;
+        }
+        LOG_MSG("ISA8888: video card with no BIOS, %s", color ? "color (CGA or Tandy type)" : "mono (Hercules or MDA type)");
+        if (color ? mono : !mono)
+            LOG_MSG("ISA8888: WARNING: that does not fit machine = %s: no picture until the card's type is changed", mono ? "hercules or mda" : "cga or tandy");
+        isavga.rom.assign(0x8000u, 0xFF);
+        isa8888_vga_map();
+        return true;
+    }
+    if (machine != MCH_CGA) LOG_MSG("ISA8888: WARNING: the card has a BIOS, so it is a VGA or EGA type, not what machine = asks for. Change its type first (dev_vga.ps1 -Type)");
+    isavga.rom.assign(len, 0xFF);
+    uint8_t sum = 0;
+    if (isa.be.mem_read(isa.be.ctx, 0xC0000u, 1, isavga.rom.data(), len) != 0) {
+        why = "the card's BIOS could not be read";
+        return false;
+    }
+    for (uint32_t i = 0; i < len; ++i) sum = (uint8_t)(sum + isavga.rom[i]);
+    if (sum != 0) {
+        sprintf(m, "the card's BIOS (%u bytes) has a wrong checksum (%02X, not 00): some bytes were read wrong", (unsigned)len, sum);
+        why = m;
+        return false;
+    }
+    /* Without its ports the BIOS would run and the screen stay dark: set the
+       sequencer's index and read it back. */
+    for (uint8_t i = 2; i <= 4 && !color && !gray; i += 2) { /* an EGA's index does not read back, but its CRTC does */
+        uint8_t got = 0xFF;
+        const uint16_t p = (uint16_t)(alias + 0x7C4u);
+        if (isa.be.port_write(isa.be.ctx, p, i) != 0 || isa.be.port_read(isa.be.ctx, p, &got) != 0 || got == 0xFF || (got & 7) != i) {
+            sprintf(m, "the card does not answer its ports at %04X-%04X (wrote %02X, read %02X): it decodes all 16 address bits, or it is switched off (card_memory.ps1 -Vga switches it on)",
+                    (unsigned)alias + 0x7B0u, (unsigned)alias + 0x7DFu, i, got);
+            why = m;
+            return false;
+        }
+    }
+    if (isavga.live && len < 0x8000u) isavga.rom.assign(0x8000u, 0xFF);
+    isa8888_vga_map();
+    LOG_MSG("ISA8888: VGA card: %u KB video BIOS at C0000, checksum good", (unsigned)(len / 1024u));
+    return true;
+}
+
+static void isa8888_vga_stop(void) {
+    isa8888_vga_flush();
+    if (isavga.on) MEM_FreeHandler(0xA0, 32);
+    if (!isavga.rom.empty()) MEM_FreeHandler(0xC0, (isavga.rom.size() + 0xFFFu) >> 12);
+    if (isavga.on || !isavga.rom.empty()) PAGING_ClearTLB();
+    isavga.on = isavga.armed = isavga.no_bios = isavga.live = false;
+    isavga.rom.clear();
+}
+
+static void isa8888_mem_stop(void) {
+    isa8888_ram_flush();
+    isa8888_vga_stop();
+    if (isamem.pages.empty()) return;
+    for (const uint8_t p : isamem.pages) MEM_FreeHandler(p, 1);
+    isamem.pages.clear();
+    PAGING_ClearTLB();
 }
 
 static void isa8888_net_poll_event(Bitu /*val*/) {
@@ -540,6 +1178,8 @@ static void isa8888_tick_handler(void) {
             trace_line(m, false);
         }
     }
+    isa8888_vga_tick();
+    isa8888_pm_tick();
     isa8888_tick(isa.br);
     if (isanet.br) isa8888_tick(isanet.br);
     if (!isa.dead_reported && isa8888_is_dead(isa.br)) {
@@ -566,6 +1206,7 @@ static void isa8888_stop(void) {
     PIC_RemoveEvents(isa8888_net_poll_event);
     isanet.rd.Uninstall();
     isanet.wr.Uninstall();
+    isa8888_mem_stop();
     if (isa.tick_added) {
         TIMER_DelTickHandler(isa8888_tick_handler);
         isa.tick_added = false;
@@ -593,6 +1234,14 @@ static void isa8888_net_report(const isa8888_bridge *br, const isa8888_stats &st
 }
 
 static void isa8888_close_bridge(void) {
+    if (isamem.on) {
+        isa8888_vga_flush();
+        isamem.on = false;
+        if (isavga.calls)
+            LOG_MSG("ISA8888: VGA: the writes went out in %llu driver calls; DOSBox-X's own video took A0000-BFFFF back %u times", isavga.calls, isavga.retaken);
+        if (isapm.on) LOG_MSG("ISA8888: PicoMEM: %u interrupts raised in the guest; %llu driver calls for its RAM", isapm.raised, isaram.calls);
+        LOG_MSG("ISA8888: card memory: %llu reads, %llu writes, %llu failed", isamem.reads, isamem.writes, isamem.failed);
+    }
     if (isanet.br) {
         isa8888_stats st;
         isa8888_get_stats(isanet.br, &st);
@@ -756,6 +1405,19 @@ static void isa8888_close_bridge(void) {
         isa.share = NULL;
         delete isa.share_mx;
         isa.share_mx = NULL;
+    }
+    if (isa.backend_open && isa.sim && isa.cfg.card == ISA8888_CARD_VGA) {
+        isa8888_vga_sim_close(&isa.be);
+        isa.backend_open = false;
+    }
+    if (isa.backend_open && isa.sim && isapm.on) {
+        isa8888_picomem_sim_stats ps;
+        isa8888_picomem_sim_get_stats(&isa.be, &ps);
+        LOG_MSG("ISA8888: SIM PicoMEM: %u commands (%u unknown), %u sectors read, %u written, IRQ %u found, %u interrupts asked for, %u done, %u EMS page changes",
+                (unsigned)ps.commands, (unsigned)ps.unknown_commands, (unsigned)ps.sectors_read, (unsigned)ps.sectors_written,
+                (unsigned)ps.irq, (unsigned)ps.irq_requests, (unsigned)ps.irq_acks, (unsigned)ps.ems_maps);
+        isa8888_picomem_sim_close(&isa.be);
+        isa.backend_open = false;
     }
     if (isa.backend_open && isa.sim) {
         isa8888_sim_stats ss;
@@ -956,11 +1618,12 @@ static void isa8888_start(Section *sec) {
         ISA8888_FDC_Start(section, fdc_slot.empty() ? slot.c_str() : fdc_slot.c_str());
         return;
     }
-    int kind = ISA8888_CARD_GENERIC;
+    int kind = ISA8888_CARD_GENERIC; /* also picomem: ports and memory, the rest is in the glue */
     if (card == "gus") kind = ISA8888_CARD_GUS;
     else if (card == "sb") kind = ISA8888_CARD_SB;
     else if (card == "ne2k") kind = ISA8888_CARD_NE2K;
-    else if (card != "generic") LOG_MSG("ISA8888: unknown card '%s', using generic", card.c_str());
+    else if (card == "vga") kind = ISA8888_CARD_VGA;
+    else if (card != "generic" && card != "picomem") LOG_MSG("ISA8888: unknown card '%s', using generic", card.c_str());
     const bool share = section->Get_bool("floppy") && isa8888_start_floppy_too(section, kind, slot, fdc_slot);
 
     isa8888_config_defaults(&isa.cfg, kind);
@@ -969,6 +1632,21 @@ static void isa8888_start(Section *sec) {
     isa.cfg.irq = section->Get_int("irq");
     isa.cfg.dma = section->Get_int("dma");
     if (kind == ISA8888_CARD_NE2K) isa.cfg.dma = -1; /* PIO only */
+    if (kind == ISA8888_CARD_VGA) isa.cfg.irq = isa.cfg.dma = -1;
+    isapm.on = card == "picomem";
+    isapm.irr = isapm.vars = 0;
+    isapm.test = isapm.legacy = false;
+    isapm.up = -1;
+    isapm.raised = 0;
+    isapm.irq = isa.cfg.irq;
+    if (isapm.on) {
+        isa.cfg.irq = isa.cfg.dma = -1;
+        if (isapm.irq != 3 && isapm.irq != 5 && isapm.irq != 6 && isapm.irq != 7) {
+            LOG_MSG("ISA8888: PicoMEM: irq = %d is not one it can use (3, 5, 6, 7): 7 is used", isapm.irq);
+            isapm.irq = 7;
+        }
+    }
+    isa_boot_card = section->Get_bool("boot card");
     isa.cfg.ddma_rate = (uint32_t)section->Get_int("ddma rate");
     {
         const int poll = section->Get_int("status poll ms");
@@ -1052,8 +1730,10 @@ static void isa8888_start(Section *sec) {
         else if (kind == ISA8888_CARD_NE2K)
             /* registers 00-0F, data port 10-17, reset port 18-1F */
             sprintf(tmp, "%x-%x", isa.cfg.base, isa.cfg.base + 0x1F);
+        else if (isapm.on)
+            strcpy(tmp, "2a0-2af,300-31f"); /* its commands, its EMS registers (2A8h) and its network card */
         else
-            tmp[0] = 0;
+            tmp[0] = 0; /* vga: below, it needs the alias */
         ports = tmp;
     }
     char err[400];   /* 2026-12-14: room for the busy / abandoned-arm messages */
@@ -1075,8 +1755,24 @@ static void isa8888_start(Section *sec) {
         so.opl_status_low = section->Get_int("sim opl status") + 1;
         isa.stall_ms = (uint32_t)section->Get_int("sim stall ms");
         isa.stall_every_ms = (uint32_t)section->Get_int("sim stall every ms");
-        if (kind != ISA8888_CARD_SB || isa8888_sim_open(&isa.be, &so) != 0) {
-            LOG_MSG("ISA8888: backend=sim is for card=sb only. Bridge not started.");
+        isa8888_vga_sim_opts vo;
+        memset(&vo, 0, sizeof(vo));
+        const std::string vtype = section->Get_string("sim vga type");
+        vo.type = vtype.c_str();
+        const std::string vrom = section->Get_string("sim vga bios"), vdump = section->Get_string("sim vga dump");
+        vo.rom = vrom.c_str();
+        vo.dump = vdump.c_str();
+        vo.full_decode = section->Get_bool("sim vga 16 bit decode") ? 1 : 0;
+        isa8888_picomem_sim_opts po;
+        memset(&po, 0, sizeof(po));
+        const std::string prom = section->Get_string("sim picomem bios"), pflop = section->Get_string("sim picomem floppy");
+        po.rom = prom.c_str();
+        po.floppy = pflop.c_str();
+        const std::string pcfg = section->Get_string("sim picomem config");
+        po.config = pcfg.c_str();
+        if (isapm.on ? isa8888_picomem_sim_open(&isa.be, &po) != 0 : kind == ISA8888_CARD_VGA ? isa8888_vga_sim_open(&isa.be, &vo) != 0 :
+            kind != ISA8888_CARD_SB || isa8888_sim_open(&isa.be, &so) != 0) {
+            LOG_MSG("ISA8888: backend=sim is for card=sb, vga and picomem only. Bridge not started.");
             return;
         }
         isa.backend_open = true;
@@ -1115,12 +1811,25 @@ static void isa8888_start(Section *sec) {
             ok = isa8888_win32_alias(&isa.be, &alias) == 0 && ISA8888_ALIAS_VALID(alias);
             if (!ok) LOG_MSG("ISA8888: alias=auto: could not ask the driver for its alias block. Set alias=<hex>. Bridge not started.");
         }
+        /* Real 3B0-3DF + alias is in the IT8888's DMA registers (8380-83FF).  A
+           card that decodes 10 address bits also answers 400h higher, as the
+           floppy controller does at 87F0.  46E8 and 102: the VGA's enable ports,
+           by their low 10 bits. */
+        if (ok && kind == ISA8888_CARD_VGA && ports.empty()) {
+            char tmp[80];
+            sprintf(tmp, "3b0-3bb:%x,3bf:%x,3c0-3df:%x,46e8:%x,102:%x", (unsigned)alias + 0x7B0u, (unsigned)alias + 0x7BFu, (unsigned)alias + 0x7C0u,
+                    (unsigned)alias + 0x6E8u, (unsigned)alias + 0x502u);
+            ports = tmp;
+        }
         if (ok && isa8888_config_parse_ports(&isa.cfg, ports.c_str(), alias) != 0) ok = false;
         if (ok && isa.cfg.n_ranges == 0) ok = false;
         if (!ok) {
             LOG_MSG("ISA8888: bad or empty port list '%s' (alias %04X), bridge not started", ports.c_str(), (unsigned)alias);
             if (isa.backend_open) {
-                if (isa.sim) isa8888_sim_close(&isa.be); else isa8888_win32_close(&isa.be);
+                if (isa.sim && isapm.on) isa8888_picomem_sim_close(&isa.be);
+                else if (isa.sim && kind == ISA8888_CARD_VGA) isa8888_vga_sim_close(&isa.be);
+                else if (isa.sim) isa8888_sim_close(&isa.be);
+                else isa8888_win32_close(&isa.be);
                 isa.backend_open = false;
             }
             if (isa.trace) { trace_line("bridge stopped"); fclose(isa.trace); isa.trace = NULL; }
@@ -1219,6 +1928,14 @@ static void isa8888_start(Section *sec) {
         trace_line("NE2000: driver open, no config cycle (window checked by the launcher's boot marker)");
     }
 
+    std::string vga_why;
+    if (kind == ISA8888_CARD_VGA && !isa8888_vga_start(alias, section->Get_bool("bios copy"), vga_why)) {
+        LOG_MSG("ISA8888: VGA card not used: %s. DOSBox-X's own video stays.", vga_why.c_str());
+        trace_line("VGA: not used, DOSBox-X's own video stays");
+        isa8888_stop();
+        return;
+    }
+
     isa8888_host host;
     memset(&host, 0, sizeof(host));
     host.raise_irq = host_raise_irq;
@@ -1250,11 +1967,14 @@ static void isa8888_start(Section *sec) {
     for (int i = 0; i < isa.cfg.n_ranges; i++) {
         const isa8888_port_range &r = isa.cfg.ranges[i];
         const Bitu count = (Bitu)(r.guest_last - r.guest_first) + 1u;
-        isa.rd[i].Install(r.guest_first, isa8888_port_read, iomask, count);
-        isa.wr[i].Install(r.guest_first, isa8888_port_write, iomask, count);
+        if (kind != ISA8888_CARD_VGA) { /* vga: when its BIOS starts */
+            isa.rd[i].Install(r.guest_first, isa8888_port_read, iomask, count);
+            isa.wr[i].Install(r.guest_first, isa8888_port_write, iomask, count);
+        }
         LOG_MSG("ISA8888: guest ports %03X-%03X -> real %04X-%04X",
                 r.guest_first, r.guest_last, r.host_first, (unsigned)(r.host_first + count - 1));
     }
+    if (kind == ISA8888_CARD_VGA && isavga.no_bios) isa8888_vga_take();
     isa.dead_reported = false;
     if (!isa8888_atexit_added) {
         atexit(isa8888_atexit);
@@ -1274,7 +1994,10 @@ static void isa8888_start(Section *sec) {
         if (shared) isa8888_net_start(section, alias, host);
         else LOG_MSG("ISA8888: net = true needs card=gus with floppy = true and all three cards on one ISA8888. No network card.");
     }
-    LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
+    if (kind != ISA8888_CARD_VGA) isa8888_mem_start(section, kind, shared);
+    else if (*section->Get_string("memory")) LOG_MSG("ISA8888: memory = is not used with card = vga: its memory and BIOS are always A0000-C7FFF");
+    if (isapm.on) LOG_MSG("ISA8888: PicoMEM at 2A0h, IRQ %d%s", isapm.irq, isapm.irr && isamem.on ? "" : " (not in use)");
+    else LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
             kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ?
             (isa.cfg.gus_rule6_read ? ", uploads by DDMA, read of base+6 after a card write before each arm (gus read after write)" : ", uploads by DDMA") :
             ", uploads by PIO") : kind == ISA8888_CARD_SB && isa.cfg.dma >= 0 ? (isa.cfg.sb_ring ?
@@ -1311,7 +2034,7 @@ void ISA8888_AddConfigSection(void) {
                     "Needs Windows and the it8888vdma driver. Turn off the emulated device that\n"
                     "uses the same ports (sbtype=none, gus=false, oplmode=none).");
 
-    const char *cards[] = { "generic", "gus", "sb", "ne2k", "fdc", 0 };
+    const char *cards[] = { "generic", "gus", "sb", "ne2k", "vga", "picomem", "fdc", 0 };
     Pstring = secprop->Add_string("card", Property::Changeable::OnlyAtStart, "generic");
     Pstring->Set_values(cards);
     Pstring->Set_help("What the card is:\n"
@@ -1320,6 +2043,13 @@ void ISA8888_AddConfigSection(void) {
                       "  sb       Sound Blaster / PicoGUS in SB mode: ports, IRQ, 8-bit DMA playback\n"
                       "  ne2k     NE2000 Ethernet card: ports (16-bit data port), IRQ from the polled ISR;\n"
                       "           set [ne2000] ne2000=false, base=300, irq=3 (the packet driver's IRQ)\n"
+                      "  vga      a video card with its own monitor. CGA, Hercules, MDA and Tandy cards have no BIOS: set\n"
+                      "           machine to match. A VGA or EGA card (machine=cga): its BIOS runs at start and the picture is on that\n"
+                      "           monitor; the DOSBox-X window takes the keyboard. Needs umb=false,\n"
+                      "           ems=false and private area in umb=false in [dos] (card_memory.ps1 -Vga first)\n"
+                      "  picomem  a PicoMEM: its BIOS and RAM at D0000-EFFFF, ports 2A0-2AF and 300-31F and its interrupt.\n"
+                      "           Its disks need boot card=true. Needs umb=false and ems=false in [dos]\n"
+                      "           (card_memory.ps1 -PicoMem first)\n"
                       "  fdc      the floppy drive on the card's FDC (87F0h) as a read-only A:, read sector\n"
                       "           by sector from the real disk (see the fdc ... settings; ISAFLOP.COM on Z:)");
 
@@ -1361,6 +2091,18 @@ void ISA8888_AddConfigSection(void) {
                       "Empty = the usual ports for the card type (gus: base-base+f,base+100-base+107;\n"
                       "sb: base-base+f, no AdLib: DOSBox-X's own OPL keeps 388h).");
 
+    Pstring = secprop->Add_string("memory", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("Memory on the card, at the same address in the guest, e.g. d0000-d3fff (a PicoMEM's BIOS and\n"
+                      "RAM). Whole 4 KB pages inside C8000-EFFFF. A card BIOS there runs when DOSBox-X starts, as on\n"
+                      "a PC. Needs card=generic or picomem (or the shared gus and floppy), umb=false and ems=false in [dos],\n"
+                      "and it8888ctl mem-open once per boot. Empty = none.");
+
+    Pbool = secprop->Add_bool("bios copy", Property::Changeable::OnlyAtStart, true);
+    Pbool->Set_help("memory=: read a card's BIOS once and run it from the copy, as a PC does with shadow RAM. Much\n"
+                    "faster. false = every byte comes from the card, for a BIOS with registers in its own area.");
+    Pbool = secprop->Add_bool("boot card", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("Boot the guest from the card's BIOS (a PicoMEM's disk images, for example) instead of starting\n"
+                    "DOSBox-X's own DOS. The [autoexec] section does not run then.");
     Pstring = secprop->Add_string("alias", Property::Changeable::OnlyAtStart, "auto");
     Pstring->Set_help("Added to a guest port to get the real port: the high alias block the bridges\n"
                       "forward to the IT8888. auto (default) = ask the driver, which it8888ctl init\n"
@@ -1393,8 +2135,24 @@ void ISA8888_AddConfigSection(void) {
         Pstring->Set_help("driver  the real card through the it8888vdma driver (default)\n"
                           "sim     a simulated SB card (card=sb only): the driver is never opened and no\n"
                           "        port is touched. For testing the bridge with a game, no hardware.\n"
+                          "        With card=vga: a simulated VGA card that draws nothing.\n"
+                          "        With card=picomem: a simulated PicoMEM with a floppy image.\n"
                           "        With card=fdc: a simulated FDC and drive holding 'fdc image'.");
     }
+    Pstring = secprop->Add_string("sim picomem bios", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("backend=sim, card=picomem: the PicoMEM's 16 KB BIOS (pm2bios.bin, or one that card_memory.ps1 saved).");
+    Pstring = secprop->Add_string("sim picomem config", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("backend=sim, card=picomem: a file that keeps what its setup saves (made when it does not exist).");
+    Pstring = secprop->Add_string("sim picomem floppy", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("backend=sim, card=picomem: a raw floppy image in its drive A:. What the guest writes is not kept.");
+    Pstring = secprop->Add_string("sim vga bios", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("backend=sim, card=vga: the simulated card's BIOS ROM file (one that card_memory.ps1 saved, for example).");
+    Pstring = secprop->Add_string("sim vga type", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("backend=sim, card=vga: empty = a VGA card with the BIOS above. cga, hercules, mda or tandy = that card, with no BIOS.");
+    Pbool = secprop->Add_bool("sim vga 16 bit decode", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("backend=sim, card=vga: a card that decodes all 16 address bits, so it does not answer at 87B0-87DF.");
+    Pstring = secprop->Add_string("sim vga dump", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("backend=sim, card=vga: write the card's registers and video memory to this file at exit. Empty = none.");
     Pint = secprop->Add_int("sb lag us", Property::Changeable::OnlyAtStart, 0);
     Pint->Set_help("sb ring, auto-init: the card plays the game's data this many us after the game's 8237\n"
                    "position says (at most one block; 11520 = one 128-byte block at 11111 Hz). For games that\n"

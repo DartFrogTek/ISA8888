@@ -61,6 +61,23 @@ static int r_wr(void *c, uint16_t p, uint8_t v)
   last_end = sim.now_us(c);
   return rc;
 }
+static uint8_t card_mem[64]; /* its memory, at D0000h */
+static int r_mrd(void *c, uint32_t a, unsigned w, uint8_t *d, uint32_t n)
+{
+  (void)w;
+  nic_note();
+  memcpy(d, card_mem + (a - 0xD0000u), n);
+  last_end = sim.now_us(c);
+  return 0;
+}
+static int r_mwr(void *c, uint32_t a, unsigned w, const uint8_t *d, uint32_t n)
+{
+  (void)w;
+  nic_note();
+  memcpy(card_mem + (a - 0xD0000u), d, n);
+  last_end = sim.now_us(c);
+  return 0;
+}
 static int r_wr16(void *c, uint16_t p, uint16_t v)
 {
   ++wide;
@@ -121,6 +138,7 @@ static int open_all(int real_time, uint32_t slow_at)
   if (isa8888_fdc_sim_open(&sim, &so, err, sizeof(err))) { printf("  sim: %s\n", err); ++fails; return -1; }
   raw = sim;
   raw.port_read = r_rd; raw.port_write = r_wr; raw.port_write16 = r_wr16; raw.port_batch = r_batch;
+  raw.mem_read = r_mrd; raw.mem_write = r_mwr;
   raw.ddma_arm_read = r_arm; raw.ddma_arm_start = r_arm_start; raw.ddma_finish = r_fin;
   raw.spin_us = real_time ? r_spin : NULL;
   last_end = 0; min_gap = 1000000; fdc_armed = 0; batches = wide = 0; fin_dead = 0;
@@ -265,6 +283,12 @@ static void test_threads(int async)
         uint64_t t0 = net.now_us(net.ctx);
         CHECK(net.port_write(net.ctx, (uint16_t)(0x8300 + i), (uint8_t)(ups + i)) == 0);
         CHECK(net.port_read(net.ctx, (uint16_t)(0x8300 + i), &v) == 0 && v == (uint8_t)(ups + i));
+        if (i & 1) {
+          uint8_t m[2], b[2];
+          m[0] = (uint8_t)ups; m[1] = (uint8_t)(i * 7);
+          CHECK(net.mem_write(net.ctx, 0xD0000u + (uint32_t)(i & 31) * 2u, 2, m, 2) == 0);
+          CHECK(net.mem_read(net.ctx, 0xD0000u + (uint32_t)(i & 31) * 2u, 2, b, 2) == 0 && memcmp(m, b, 2) == 0);
+        }
         if (net.now_us(net.ctx) - t0 > 3000u) ++busy_long;
       }
       raw.sleep_ms(raw.ctx, 1);
@@ -514,6 +538,7 @@ int main(int ac, char **av)
     /* a stop from one side stops both */
     card.stop_all(card.ctx);
     CHECK(fdc.port_read(fdc.ctx, 0x87F4, &v) == -1 && card.port_read(card.ctx, 0x8246, &v) == -1);
+    CHECK(net.mem_read(net.ctx, 0xD0000u, 1, &v, 1) == -1 && net.mem_write(net.ctx, 0xD0000u, 1, &v, 1) == -1);
     CHECK(net.port_read(net.ctx, 0x8300, &v) == -1 && net.port_write(net.ctx, 0x8300, 0) == -1 && !net.busy(net.ctx));
     CHECK(card.ddma_arm_start(card.ctx, 1, 512, 0) == -1 && fdc.ddma_arm_read(fdc.ctx, 2, 0, 512, 0) == -1);
     isa8888_fdc_sim_get_stats(&sim, &st);

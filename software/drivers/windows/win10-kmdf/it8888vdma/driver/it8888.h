@@ -20,11 +20,13 @@
 #include "../../../../../core/include/isa8888/safety.h"
 /* Automatic ASPM, the timing decisions: core hw/aspm_auto.c, compiled into aspm.c. */
 #include "../../../../../core/include/isa8888/aspm_auto.h"
+/* Config space values: core hw/it8888_cfg.c, compiled into it8888_pci.c. */
+#include "../../../../../core/include/isa8888/it8888_cfg.h"
 
 /* Driver version, reported by IOCTL_IT8888_GET_VERSION.  Keep it the same
    as DriverVer in it8888vdma.inf. */
 #define IT8888_DRIVER_VERSION_MAJOR 0
-#define IT8888_DRIVER_VERSION_MINOR 4
+#define IT8888_DRIVER_VERSION_MINOR 5
 #define IT8888_DRIVER_VERSION_PATCH 0
 #define IT8888_DRIVER_VERSION_BUILD 0
 
@@ -184,6 +186,14 @@ typedef struct _IT8888_TRACE_RING
   WDFSPINLOCK Lock;
 } IT8888_TRACE_RING;
 
+/* ISA memory (mem.c): the PCI block MEM_MAP was given, and its mapping. */
+typedef struct _IT8888_MEM_STATE
+{
+  PUCHAR Va;                    /* ISA IT8888_MEM_FIRST; NULL = not mapped */
+  ULONG Host;
+  ULONG Reads, Writes;
+} IT8888_MEM_STATE;
+
 /* Automatic ASPM (aspm.c), under Lock. */
 typedef struct _IT8888_ASPM_STATE
 {
@@ -279,6 +289,7 @@ typedef struct _DEVICE_CONTEXT
   ULONG CardIndex;              /* 1..IT8888_MAX_CARDS; 0 = not in the card table */
   USHORT Alias;                 /* IOCTL_IT8888_ALIAS: this card's high alias block */
   IT8888_CFGLOCK_STATE CfgLock;
+  IT8888_MEM_STATE Mem;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
@@ -387,6 +398,11 @@ PDEVICE_CONTEXT It8888CardOnBus(PDEVICE_CONTEXT ctx, UCHAR bus);
 PDEVICE_CONTEXT It8888CardAt(UCHAR bus, UCHAR dev, UCHAR fn);
 BOOLEAN It8888CardIoWindowOk(PDEVICE_CONTEXT ctx, const IT8888_BRIDGE_IOWIN *win);
 EVT_WDF_OBJECT_CONTEXT_CLEANUP It8888EvtDeviceCleanup;
+/* ISA memory (mem.c) */
+NTSTATUS It8888MemMap(PDEVICE_CONTEXT ctx, PIT8888_MEM_MAP io);
+NTSTATUS It8888MemAccess(PDEVICE_CONTEXT ctx, const IT8888_MEM_ACCESS *req, PUCHAR data, BOOLEAN write);
+VOID It8888MemUnmap(PDEVICE_CONTEXT ctx);
+BOOLEAN It8888PathHoldsMem(PDEVICE_CONTEXT ctx, ULONG base, ULONG limit);
 /* automatic ASPM (aspm.c) */
 NTSTATUS It8888AspmInit(PDEVICE_CONTEXT ctx);
 VOID It8888AspmDetect(PDEVICE_CONTEXT ctx);

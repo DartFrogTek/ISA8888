@@ -53,7 +53,7 @@ static BOOLEAN CfgLockWanted(PDEVICE_CONTEXT ctx)
   return ctx->CfgLock.Mode == IT8888_CFGLOCK_MODE_ON;
 }
 
-/* I/O window registers 58h-6Ch: bit 31 enable, bits 30:29 DEVSEL speed
+/* I/O window registers 58h-6Ch and memory windows 70h-7Ch: bit 31 enable, bits 30:29 DEVSEL speed
    (0 subtractive, 1 slow, 2 medium, 3 fast).  Returns the value to write. */
 static ULONG CfgSlowDecode(PDEVICE_CONTEXT ctx, ULONG offset, UCHAR width, ULONG value)
 {
@@ -429,7 +429,7 @@ NTSTATUS It8888ApplyDefaultInit(PDEVICE_CONTEXT ctx)
   if (ctx->CfgLock.Asm108x)
   {
     USHORT off;
-    for (off = 0x58; off < 0x70; off += 4)
+    for (off = 0x58; off < 0x80; off += 4)
     {
       ULONG v = 0;
       if (NT_SUCCESS(It8888PciRead(ctx, off, 4, &v)) && v != 0xFFFFFFFFu &&
@@ -733,6 +733,25 @@ static NTSTATUS BridgeIoWindowLocked(PDEVICE_CONTEXT ctx, PIT8888_BRIDGE_IOWIN w
 
     win->Status = 0xCF8;
     return STATUS_SUCCESS;
+}
+
+/* Does a bridge above this IT8888 (the one right above it, or the root port)
+   pass memory at base..limit down?  Such an address leads to this slot only.
+   Config reads of buses above the IT8888's. */
+BOOLEAN It8888PathHoldsMem(PDEVICE_CONTEXT ctx, ULONG base, ULONG limit)
+{
+  BOOLEAN ok = FALSE;
+  It8888CardsLock();
+  if (ctx->CfgLock.ParentValid)
+    ok = isa8888_path_passes_mem(CfgHalRead32(ctx->CfgLock.PBus, ctx->CfgLock.PDev, ctx->CfgLock.PFn, 0x04),
+                                 CfgHalRead32(ctx->CfgLock.PBus, ctx->CfgLock.PDev, ctx->CfgLock.PFn, 0x20),
+                                 base, limit) != 0;
+  if (!ok && ctx->Aspm.Found)   /* the bridge below it may pass memory without a window (IT8893) */
+    ok = isa8888_path_passes_mem(CfgHalRead32(ctx->Aspm.Bus, ctx->Aspm.Dev, ctx->Aspm.Fn, 0x04),
+                                 CfgHalRead32(ctx->Aspm.Bus, ctx->Aspm.Dev, ctx->Aspm.Fn, 0x20),
+                                 base, limit) != 0;
+  It8888CardsUnlock();
+  return ok;
 }
 
 NTSTATUS It8888BridgeSetIoWindow(PDEVICE_CONTEXT ctx, PIT8888_BRIDGE_IOWIN win)

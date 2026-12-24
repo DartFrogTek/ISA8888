@@ -38,6 +38,8 @@ ${CC:-cc} $cflags \
   -o "$out/test_service_hw"
 ${CC:-cc} $cflags -I"$core/cards" \
   "$here/test_card_select.c" -o "$out/test_card_select"
+${CC:-cc} $cflags \
+  "$here/test_mem.c" "$core/cards/isa8888_mem.c" "$core/hw/it8888_cfg.c" "$core/hw/pci_path.c" -o "$out/test_mem"
 "$out/test_bridge"
 "$out/test_vdma8237"
 "$out/test_fdc"
@@ -52,3 +54,4 @@ ${CC:-cc} $cflags -I"$core/cards" \
 "$out/test_gf1"
 "$out/test_service_hw"
 "$out/test_card_select"
+"$out/test_mem"

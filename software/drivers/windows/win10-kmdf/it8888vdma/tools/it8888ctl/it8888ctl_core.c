@@ -7,6 +7,8 @@
                                             fdc-write-image)
      software/core/cards/isa8888_fdcgus.c   the floppy and a PicoGUS on one
                                             ISA8888 (fdc-gus-image)
+     software/core/cards/isa8888_mem.c      memory on the ISA bus (mem-scan,
+                                            mem-test)
      software/core/backends/win32/...       the service contract on the
                                             it8888vdma driver (a second
                                             handle: it8888ctl's own handle
@@ -30,6 +32,7 @@
 
 #include "../../../../../../core/cards/isa8888_floppy.c"
 #include "../../../../../../core/cards/isa8888_fdcgus.c"
+#include "../../../../../../core/cards/isa8888_mem.c"
 
 #ifdef IT8888CTL_FAKE
 #include "../../../../../../core/backends/sim/isa8888_fdc_sim.c"

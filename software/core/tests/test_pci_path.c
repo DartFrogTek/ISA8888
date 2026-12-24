@@ -204,7 +204,31 @@ static void test_slow(void)
   CHECK(isa8888_path_slow_decode(0x62, 2, 0xE300u, &ch) == 0xA300u && ch == 1);
   CHECK(isa8888_path_slow_decode(0x62, 1, 0xE3u, &ch) == 0xE3u && ch == 0);   /* not the speed byte */
   CHECK(isa8888_path_slow_decode(0x54, 4, 0xE0000000ul, &ch) == 0xE0000000ul && ch == 0);
-  CHECK(isa8888_path_slow_decode(0x70, 4, 0xE0000000ul, NULL) == 0xE0000000ul);
+  CHECK(isa8888_path_slow_decode(0x70, 4, 0xE6D00000ul, &ch) == 0xA6D00000ul && ch == 1);   /* a memory window */
+  CHECK(isa8888_path_slow_decode(0x80, 4, 0xE0000000ul, NULL) == 0xE0000000ul);
+}
+
+static void test_mem(void)
+{
+  static const uint32_t rb[] = { 0xA0000ul, 0xCF200000ul }, re[] = { 0xBFFFFul, 0xFEAFFFFFul };
+  static const uint32_t ub[] = { 0xD0000000ul, 0xE0000000ul, 0xF7C00000ul };
+  static const uint32_t ue[] = { 0xD00FFFFFul, 0xEFFFFFFFul, 0xF7FFFFFFul };
+  static const uint32_t all_b[] = { 0xCF200000ul }, all_e[] = { 0xF7FFFFFFul };
+  uint32_t b, l;
+  CHECK(isa8888_path_mem_window(0xD000D000ul, &b, &l) && b == 0xD0000000ul && l == 0xD00FFFFFul);
+  CHECK(!isa8888_path_mem_window(0x0000FFF0ul, &b, &l) && !isa8888_path_mem_window(0xFFFFFFFFul, &b, &l));
+  CHECK(isa8888_path_passes_mem(0x0007, 0xD000D000ul, 0xD0000000ul, 0xD00FFFFFul));
+  CHECK(!isa8888_path_passes_mem(0x0005, 0xD000D000ul, 0xD0000000ul, 0xD00FFFFFul));   /* memory off */
+  CHECK(!isa8888_path_passes_mem(0x0007, 0xD000D000ul, 0xD0000000ul, 0xD01FFFFFul));   /* only a part */
+  CHECK(!isa8888_path_passes_mem(0xFFFFFFFFul, 0xD000D000ul, 0xD0000000ul, 0xD00FFFFFul));
+  /* D0 taken, E0-EF taken: D1.  With D1-DF wanted by someone else too, F0. */
+  CHECK(isa8888_path_free_mem(rb, re, 2, ub, ue, 3, 0) == 0xD1000000ul);
+  CHECK(isa8888_path_free_mem(rb, re, 2, ub, ue, 3, 0xF1000000ul) == 0xF1000000ul);
+  CHECK(isa8888_path_free_mem(rb, re, 2, ub, ue, 3, 0xE1000000ul) == 0xD1000000ul);   /* taken */
+  CHECK(isa8888_path_free_mem(rb, re, 2, ub, ue, 3, 0xF8000000ul) == 0xD1000000ul);   /* too high */
+  CHECK(isa8888_path_free_mem(rb, re, 2, ub, ue, 3, 0xD1100000ul) == 0xD1000000ul);   /* not on 16 MB */
+  CHECK(isa8888_path_free_mem(rb, re, 2, all_b, all_e, 1, 0) == 0);
+  CHECK(isa8888_path_free_mem(rb, re, 0, ub, ue, 3, 0) == 0);                         /* ranges unknown */
 }
 
 int main(void)
@@ -215,6 +239,7 @@ int main(void)
   test_alias();
   test_two_cards();
   test_slow();
+  test_mem();
   printf(fails ? "pci_path: %d FAILED\n" : "pci_path: all passed\n", fails);
   return fails ? 1 : 0;
 }

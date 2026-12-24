@@ -78,6 +78,42 @@ int isa8888_cfg_pos_matches(uint32_t value, uint16_t base, uint8_t size_log2)
          (value & ~ISA8888_POS_IO_SPEED_MASK) == isa8888_cfg_pos_decode(base, size_log2, 0, 0);
 }
 
+uint32_t isa8888_cfg_mem_decode(uint32_t base, uint8_t size_log2, uint8_t speed)
+{
+  if (size_log2 < 14 || size_log2 > 21 || (base & ((1ul << size_log2) - 1ul)) != 0)
+    return 0;
+  return ISA8888_POS_MEM_ENABLE |
+         ((uint32_t)(speed & 3u) << 29) |
+         ((uint32_t)(size_log2 - 14) << 24) |
+         ((base >> 8) & 0x00FF0000ul) |
+         ((base >> 8) & 0x0000FFC0ul);
+}
+
+int isa8888_cfg_mem_window(uint32_t value, uint32_t *base, uint32_t *limit)
+{
+  uint32_t size = 0x4000ul << ((value >> 24) & 7u);
+  if (value == 0xFFFFFFFFul || !(value & ISA8888_POS_MEM_ENABLE))
+    return 0;
+  *base = (((value & 0x00FF0000ul) | (value & 0x0000FFC0ul)) << 8) & ~(size - 1ul);
+  *limit = *base + (size - 1ul);
+  return 1;
+}
+
+int isa8888_cfg_mem_host_valid(uint32_t host)
+{
+  return host != 0 && (host & 0x00FFFFFFul) == 0;
+}
+
+int isa8888_cfg_memwin_valid(uint32_t base, uint32_t limit)
+{
+  return base != 0 && (base & 0xFFFFFul) == 0 && (limit & 0xFFFFFul) == 0xFFFFFul && base <= limit;
+}
+
+uint32_t isa8888_cfg_bridge_memwin(uint32_t base, uint32_t limit)
+{
+  return (limit & 0xFFF00000ul) | ((base >> 16) & 0xFFF0ul);
+}
+
 int isa8888_cfg_iowin_valid(uint32_t base, uint32_t limit)
 {
   return (base & 0xFFFul) == 0 && (limit & 0xFFFul) == 0xFFFul &&

@@ -15,6 +15,7 @@ The contract is `software/drivers/windows/win10-kmdf/it8888vdma/driver/public.h`
 | 1 | `IOCTL_IT8888_GET_VERSION` added. Everything before it is contract 0. |
 | 2 | `IOCTL_IT8888_GET_ASPM` and `IOCTL_IT8888_SET_ASPM` added (feature bit 4000h). Callers built for contract 1 still work. |
 | 3 | `IOCTL_IT8888_GET_CARD` (feature bit 8000h) and `IOCTL_IT8888_SET_CHANNELS` (10000h) added. Older callers still work. |
+| 4 | `IOCTL_IT8888_MEM_MAP`, `IOCTL_IT8888_MEM_READ` and `IOCTL_IT8888_MEM_WRITE` added (feature bit 20000h). Older callers still work. |
 
 ## PCI/config/I/O
 
@@ -34,6 +35,13 @@ Each card has its own device and its own driver state (owner, DMA, safety record
 - Config calls (`PCI_CFGRW`, `BRIDGE_IOWIN`) refuse the other card's PCI bus and port block with error 487.
 
 `isa8888_win32_open` and it8888ctl take the card from the environment variable `IT8888_CARD` (its number, its root port such as `28.3`, or its adapter: `asm1083`, `it8893`). With several cards and no choice they refuse and list the cards.
+
+## ISA memory
+
+Bytes at ISA A0000h-FFFFFh, for cards with a BIOS or RAM. No card with memory tried yet.
+
+- `IOCTL_IT8888_MEM_MAP`: which 1 MB PCI block (at a multiple of 16 MB) reaches ISA 000000h-0FFFFFh. `HostBase` 0 only reads back what is mapped. The IT8888's memory window (config 70h) and the bridges' memory windows must already be open there (`it8888ctl mem-open`). The driver checks this and refuses with error 487 if not, so a wrong value cannot reach another device or RAM. The mapping lasts until the driver restarts.
+- `IOCTL_IT8888_MEM_READ`, `IOCTL_IT8888_MEM_WRITE`: up to 4096 bytes in accesses of 1, 2 or 4 bytes. Address and count must be multiples of the width.
 
 ## DMA buffer
 

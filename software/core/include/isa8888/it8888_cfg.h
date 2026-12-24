@@ -96,6 +96,41 @@ uint32_t isa8888_cfg_pos_decode(uint16_t base, uint8_t size_log2, uint8_t speed,
 #define ISA8888_POS_IO_SPEED_MASK 0x60000000ul
 int isa8888_cfg_pos_matches(uint32_t value, uint16_t base, uint8_t size_log2);
 
+/* Positive memory decode window (70h-7Ch), for cards with memory or a BIOS on
+   the ISA bus:
+     bit 31     enable
+     bits 30:29 speed, as for the I/O windows (use 1 = slow behind an ASM1083)
+     bits 26:24 size: 16 KB << n (0 = 16 KB ... 7 = 2 MB)
+     bits 23:16 A31:24
+     bits 15:6  A23:14
+   The IT8888 leaves A31:24 out on the ISA side, so a window at D00A0000h is
+   ISA 0A0000h: a PCI address of its own, clear of the PC's VGA at A0000h. */
+#define ISA8888_CFG_POS_MEM0   0x70u
+#define ISA8888_CFG_POS_MEM1   0x74u
+#define ISA8888_CFG_POS_MEM2   0x78u
+#define ISA8888_CFG_POS_MEM3   0x7Cu
+#define ISA8888_POS_MEM_ENABLE 0x80000000ul
+#define ISA8888_POS_MEM_SPEED_SLOW 1u
+/* The register value for a window at `base` of 2^size_log2 bytes (14..21).
+   0 = not possible: another size, or base not a multiple of it. */
+uint32_t isa8888_cfg_mem_decode(uint32_t base, uint8_t size_log2, uint8_t speed);
+/* A 70h-7Ch register as read: 1 = enabled, with its first and last address. */
+int isa8888_cfg_mem_window(uint32_t value, uint32_t *base, uint32_t *limit);
+
+/* The first MB of the ISA bus sits at a 16 MB boundary on the PCI side: one
+   window of 1 MB.  Bridges pass memory in 1 MB steps, so it costs the least
+   PCI space possible.  1 = host is such a boundary (never 0: the PC's own
+   first MB). */
+#define ISA8888_MEM_BLOCK 0x00100000ul
+int isa8888_cfg_mem_host_valid(uint32_t host);
+
+/* PCI-PCI bridge memory window (20h, 32 bits: base A31:20 in bits 15:4, limit
+   A31:20 in bits 31:20). */
+#define ISA8888_BRIDGE_MEM 0x20u
+/* 1 when base..limit is a valid window: 1 MB steps, not from 0. */
+int isa8888_cfg_memwin_valid(uint32_t base, uint32_t limit);
+uint32_t isa8888_cfg_bridge_memwin(uint32_t base, uint32_t limit);
+
 /* PCI-PCI bridge I/O window (type 1 header). */
 #define ISA8888_BRIDGE_IO_BASE        0x1Cu /* 8 bits: A15:12 in bits 7:4 */
 #define ISA8888_BRIDGE_IO_LIMIT       0x1Du

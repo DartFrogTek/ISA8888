@@ -21,7 +21,8 @@ $tests = @(
     @{ Name = "test_aspm_auto"; Src = @("tests/test_aspm_auto.c", "hw/aspm_auto.c");  Inc = @() },
     @{ Name = "test_gf1";      Src = @("tests/test_gf1.c", "cards/isa8888_gf1.c");      Inc = @("cards") },
     @{ Name = "test_service_hw"; Src = @("tests/test_service_hw.c", "hw/service_hw.c", "hw/ddma.c", "hw/it8888_cfg.c"); Inc = @() },
-    @{ Name = "test_card_select"; Src = @("tests/test_card_select.c"); Inc = @("cards") }
+    @{ Name = "test_card_select"; Src = @("tests/test_card_select.c"); Inc = @("cards") },
+    @{ Name = "test_mem"; Src = @("tests/test_mem.c", "cards/isa8888_mem.c", "hw/it8888_cfg.c", "hw/pci_path.c"); Inc = @() }
 )
 
 $cc = $env:CC

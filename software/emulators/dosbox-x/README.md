@@ -7,7 +7,7 @@ Passes one ISA card's port I/O, 8237 DMA and IRQ from a game running in DOSBox-X
 | `upstream/` | DOSBox-X submodule at `05b0cfa68f9a95aacc0d462e96e3911cd597c98d`, added by `build.ps1` on first run | GPL-2.0-or-later |
 | `patches/dosbox-x-hooks.patch` | 4 hooks: `[isa8888]` config section, device init, build lists | GPL-2.0-or-later |
 | `patches/dosbox-x-fdc.patch` | build lists for `card = fdc` (applied after the hooks, also to trees patched earlier) | GPL-2.0-or-later |
-| `patches/dosbox-x-core.patch`, `patches/dosbox-x-share.patch` | build lists for the IT8888 config values and for two cards on one ISA8888 | GPL-2.0-or-later |
+| `patches/dosbox-x-core.patch`, `patches/dosbox-x-share.patch`, `patches/dosbox-x-bootcard.patch`, `patches/dosbox-x-legacyboot.patch` | build lists for the IT8888 config values and for two cards on one ISA8888, and the hooks for `boot card` and the PicoMEM | GPL-2.0-or-later |
 | `glue/isa8888.cpp` | DOSBox-X side: config, I/O handlers, DMA channel, PIC, 1 ms tick | GPL-2.0-or-later |
 | `glue/isa8888_fdc.cpp` | `card = fdc`: the real floppy as A: (a DOSBox-X disk), `ISAFLOP.COM` on Z: | GPL-2.0-or-later |
 | `software/core/cards`, `software/core/backends` | all bridge logic, copied into `upstream/src/hardware` by `build.ps1` | MIT |

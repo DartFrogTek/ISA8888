@@ -266,10 +266,51 @@ int isa8888_path_ranges_hold(const uint32_t *range_base, const uint32_t *range_e
   return 0;
 }
 
+int isa8888_path_mem_window(uint32_t cfg20, uint32_t *base, uint32_t *limit)
+{
+  *base = (cfg20 & 0xFFF0ul) << 16;
+  *limit = (cfg20 & 0xFFF00000ul) | 0xFFFFFul;
+  return cfg20 != 0xFFFFFFFFul && *base <= *limit;
+}
+
+int isa8888_path_passes_mem(uint32_t cfg04, uint32_t cfg20, uint32_t base, uint32_t limit)
+{
+  uint32_t b, l;
+  return cfg04 != 0xFFFFFFFFul && (cfg04 & 2u) != 0 && isa8888_path_mem_window(cfg20, &b, &l) &&
+         b <= base && limit <= l;
+}
+
+static int mem_host_ok(const uint32_t *rb, const uint32_t *re, unsigned rn,
+                       const uint32_t *ub, const uint32_t *ue, unsigned un, uint32_t host)
+{
+  uint32_t end = host + 0xFFFFFul;
+  unsigned i;
+  if (host == 0 || (host & 0x00FFFFFFul) != 0 || host >= ISA8888_MEM_HOST_END ||
+      !isa8888_path_ranges_hold(rb, re, rn, host, end))
+    return 0;
+  for (i = 0; i < un; ++i)
+    if (ub[i] <= end && host <= ue[i])
+      return 0;
+  return 1;
+}
+
+uint32_t isa8888_path_free_mem(const uint32_t *range_base, const uint32_t *range_end, unsigned range_count,
+                               const uint32_t *used_base, const uint32_t *used_end, unsigned used_count,
+                               uint32_t prefer)
+{
+  uint32_t h;
+  if (mem_host_ok(range_base, range_end, range_count, used_base, used_end, used_count, prefer))
+    return prefer;
+  for (h = 0x01000000ul; h < ISA8888_MEM_HOST_END; h += 0x01000000ul)
+    if (mem_host_ok(range_base, range_end, range_count, used_base, used_end, used_count, h))
+      return h;
+  return 0;
+}
+
 uint32_t isa8888_path_slow_decode(unsigned offset, unsigned width, uint32_t value, int *changed)
 {
   uint32_t v = value;
-  if (offset >= 0x58u && offset < 0x70u) {
+  if (offset >= 0x58u && offset < 0x80u) {
     if (width == 4u && (value & 0xE0000000ul) == 0xE0000000ul)
       v = (value & ~0x60000000ul) | 0x20000000ul;
     else if (width == 1u && (offset & 3u) == 3u && (value & 0xE0u) == 0xE0u)

@@ -115,7 +115,7 @@ static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, D
   case IOCTL_IT8888_DMA_DUMP: case IOCTL_IT8888_DMA_WRITE: case IOCTL_IT8888_DMA_CHECK: case IOCTL_IT8888_IRQ_STATUS:
   case IOCTL_IT8888_WAIT_IRQ: case IOCTL_IT8888_TRACE_GET: case IOCTL_IT8888_TRACE_CLEAR: case IOCTL_IT8888_GET_FEATURES:
   case IOCTL_IT8888_GET_STATE: case IOCTL_IT8888_GET_SAFETY: case IOCTL_IT8888_SET_SAFETY:
-  case IOCTL_IT8888_GET_CARD: case IOCTL_IT8888_SET_CHANNELS:
+  case IOCTL_IT8888_GET_CARD: case IOCTL_IT8888_SET_CHANNELS: case IOCTL_IT8888_MEM_MAP:
   case IOCTL_IT8888_GET_ASPM: case IOCTL_IT8888_SET_ASPM:
     return xl_dioc(h, code, in, inb, out, outb, ret, ov);
   default:
@@ -368,6 +368,8 @@ static const char *acc_kind(unsigned k) {
   case IT8888_ACC_PORT_WRITE: return "port write";
   case IT8888_ACC_CFG_READ: return "config read";
   case IT8888_ACC_CFG_WRITE: return "config write";
+  case IT8888_ACC_MEM_READ: return "memory read, segment";
+  case IT8888_ACC_MEM_WRITE: return "memory write, segment";
   default: return "-";
   }
 }
@@ -8528,6 +8530,288 @@ static int cmd_bridge_open(HANDLE h, int ac, char **av) {
   return rc;
 }
 
+/* ---- ISA memory: mem-open, mem-scan, mem-read, mem-test (2026-12-23) ----
+   For cards with memory or a BIOS (VGA, PicoMEM).  mem-open puts the first MB
+   of the ISA bus at a free 1 MB PCI block on a 16 MB boundary: opens it on
+   each positive-decode bridge (20h), sets the IT8888's window 70h and tells
+   the driver.  It is part of the card setup, once per boot: after init and
+   bridge-open and before any card access, like the I/O windows.  The other
+   three work through the driver (core cards/isa8888_mem.c). */
+#define MO_MAX_USED 512
+typedef struct mo_ranges { uint32_t b[MO_MAX_USED], e[MO_MAX_USED]; unsigned n; int full; } mo_ranges;
+static void mo_put(mo_ranges *r, uint64_t b, uint64_t e) {
+  if (b > 0xFFFFFFFFull || e < b) return;
+  if (e > 0xFFFFFFFFull) e = 0xFFFFFFFFull;
+  if (r->n >= MO_MAX_USED) { r->full = 1; return; }
+  r->b[r->n] = (uint32_t)b; r->e[r->n] = (uint32_t)e; ++r->n;
+}
+/* the memory ranges Windows gave one device; 0 = it has none or they are unknown */
+static int mo_dev_mem(DEVINST di, mo_ranges *r) {
+  LOG_CONF lc = 0;
+  RES_DES rd = 0, nx = 0;
+  RESOURCEID rid;
+  unsigned had = r->n;
+  if (CM_Get_First_Log_Conf(&lc, di, ALLOC_LOG_CONF) != CR_SUCCESS &&
+      CM_Get_First_Log_Conf(&lc, di, BOOT_LOG_CONF) != CR_SUCCESS) return 0;
+  if (CM_Get_Next_Res_Des(&rd, lc, ResType_Mem, &rid, 0) == CR_SUCCESS) {
+    for (;;) {
+      union { MEM_RESOURCE m; uint8_t b[512]; } u;
+      ULONG sz = 0;
+      if (CM_Get_Res_Des_Data_Size(&sz, rd, 0) == CR_SUCCESS && sz >= sizeof(MEM_DES) && sz <= sizeof(u) &&
+          CM_Get_Res_Des_Data(rd, &u, sz, 0) == CR_SUCCESS)
+        mo_put(r, u.m.MEM_Header.MD_Alloc_Base, u.m.MEM_Header.MD_Alloc_End);
+      if (CM_Get_Next_Res_Des(&nx, rd, ResType_Mem, &rid, 0) != CR_SUCCESS) { CM_Free_Res_Des_Handle(rd); break; }
+      CM_Free_Res_Des_Handle(rd);
+      rd = nx;
+    }
+  }
+  CM_Free_Log_Conf_Handle(lc);
+  return r->n != had;
+}
+/* every present device's memory, except the root buses' (they list what they
+   pass down).  The bridges above this IT8888 count as used too: a window of
+   theirs that is already open is taken over only when it is the whole block. */
+static int mo_used(mo_ranges *r) {
+  ULONG len = 0;
+  WCHAR *ids, *p;
+  if (CM_Get_Device_ID_List_SizeW(&len, NULL, CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS || !len) return 0;
+  len += 4096;
+  ids = (WCHAR *)calloc(len, sizeof(WCHAR));
+  if (!ids) return 0;
+  if (CM_Get_Device_ID_ListW(NULL, ids, len, CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS) { free(ids); return 0; }
+  for (p = ids; *p; p += wcslen(p) + 1) {
+    DEVINST di;
+    if (!_wcsnicmp(p, L"ACPI\\PNP0A03", 12) || !_wcsnicmp(p, L"ACPI\\PNP0A08", 12)) continue;
+    if (CM_Locate_DevNodeW(&di, p, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) (void)mo_dev_mem(di, r);
+  }
+  free(ids);
+  return r->n != 0;
+}
+static int mo_map(HANDLE h, uint32_t host, uint32_t flags, IT8888_MEM_MAP *m) {
+  DWORD r = 0;
+  memset(m, 0, sizeof(*m));
+  m->Version = IT8888_MEM_VERSION; m->HostBase = host; m->Flags = flags;
+  return DeviceIoControl(h, IOCTL_IT8888_MEM_MAP, m, sizeof(*m), m, sizeof(*m), &r, NULL) ? 0 : (int)GetLastError();
+}
+static int cmd_mem_open(HANDLE h, int ac, char **av) {
+  isa8888_pci_node nd[ISA8888_PATH_MAX];
+  static mo_ranges root, used;
+  IT8888_MEM_MAP m;
+  uint8_t itbus = 0, p[256];
+  uint32_t host = 0, want = 0, end, word, v;
+  unsigned n = 0, k, writes = 0;
+  int dry = 0, i, rc = 1, e;
+  char logpath[MAX_PATH];
+  for (i = 2; i < ac; ++i) {
+    if (!strcmp(av[i], "dry")) dry = 1;
+    else if (!strncmp(av[i], "base=", 5)) want = u32(av[i] + 5);
+    else {
+      puts("mem-open [base=0xD0000000] [dry]\n"
+           "  For cards with memory or a BIOS (VGA, PicoMEM): makes ISA A0000h-FFFFFh reachable.\n"
+           "  Finds a free 1 MB PCI block on a 16 MB boundary, opens it on the bridges above the IT8888 and in the\n"
+           "  IT8888's memory window 70h, and tells the driver.  Once per boot, after init and bridge-open and before\n"
+           "  any card access.  base=: use this block.  dry: say what it would do, write nothing.");
+      return 2;
+    }
+  }
+  if (want && !isa8888_cfg_mem_host_valid(want)) { fprintf(stderr, "mem-open: base must be a multiple of 0x01000000\n"); return 2; }
+  if ((e = mo_map(h, 0, 0, &m)) != 0) {
+    fprintf(stderr, e == ERROR_INVALID_FUNCTION ? "mem-open: this driver has no ISA memory yet: build and install the current one\n"
+                                                : "mem-open: the driver refused (error %d)\n", e);
+    return 1;
+  }
+  if (m.HostBase && !dry) {
+    printf("mem-open: already open: ISA %05X-%05X at PCI %08X-%08X\n", (unsigned)m.First, (unsigned)m.Last,
+           (unsigned)(m.HostBase + m.First), (unsigned)(m.HostBase + m.Last));
+    return 0;
+  }
+  pc_flags = 0;
+  bp_log_open(dry ? "mem-open-dry" : "mem-open", logpath, sizeof(logpath));
+  if (!bp_itbus(h, &itbus) || !bp_find(h, itbus, nd, &n) || !n) {
+    PC_SAY("cannot find the bridges above the IT8888; nothing written");
+    goto out;
+  }
+  /* where: free in every list Windows has */
+  memset(&root, 0, sizeof(root)); memset(&used, 0, sizeof(used));
+  if (!bp_root_di || !mo_dev_mem(bp_root_di, &root)) { PC_SAY("Windows lists no memory ranges for root bus %u; nothing written", bp_root_bus); goto out; }
+  if (!mo_used(&used) || used.full) { PC_SAY("cannot read which PCI memory is in use%s; nothing written", used.full ? " (too many ranges)" : ""); goto out; }
+  for (k = 0; k < root.n; ++k) PC_SAY("root bus %u: memory %08X-%08X", bp_root_bus, root.b[k], root.e[k]);
+  host = isa8888_path_free_mem(root.b, root.e, root.n, used.b, used.e, used.n, want);
+  if (!host || (want && host != want)) {
+    if (want) PC_SAY("%08X-%08X is not free or not inside the root bus's ranges%s; nothing written", want, want + 0xFFFFF, host ? "" : ", and no other block is");
+    else PC_SAY("no free 1 MB block on a 16 MB boundary below %08lX; nothing written", (unsigned long)ISA8888_MEM_HOST_END);
+    goto out;
+  }
+  end = host + ISA8888_MEM_BLOCK - 1u;
+  word = isa8888_cfg_mem_decode(host, 20, ISA8888_POS_MEM_SPEED_SLOW);
+  PC_SAY("IT8888 at %u:%u.%u; block %08X-%08X is free (%u ranges in use checked)%s", itbus, bp_it_dev, bp_it_fn, host, end, used.n, dry ? " (dry run)" : "");
+  /* look at every bridge before the first write */
+  for (k = 0; k < n; ++k) {
+    uint32_t b, l;
+    int sub;
+    if (!pc_dump(h, nd[k].bus, nd[k].dev, nd[k].fn, p)) { PC_SAY("cannot read %u:%u.%u; nothing written", nd[k].bus, nd[k].dev, nd[k].fn); goto out; }
+    sub = isa8888_path_subtractive(&nd[k], p[0x40]);
+    i = isa8888_path_mem_window(rd32u(p, 0x20), &b, &l);
+    PC_SAY("[%u] %u:%u.%u %04X:%04X %s: command %04X, memory window %s %08X-%08X%s", k, nd[k].bus, nd[k].dev, nd[k].fn, nd[k].vendor,
+           nd[k].device, isa8888_path_name(&nd[k]), rd16u(p, 4), i ? "open" : "closed", b, l, sub ? ", subtractive" : "");
+    if (i && b != 0 && !sub)
+      PC_SAY("[%u] Windows or the BIOS opened that window; only this ISA8888 is behind it, so it is replaced (to undo: pci-cfgwrite %u %u %u 0x20 4 0x%08X)",
+             k, nd[k].bus, nd[k].dev, nd[k].fn, rd32u(p, 0x20));
+  }
+  for (k = 0; k < n; ++k) {
+    uint16_t c;
+    if (!pc_dump(h, nd[k].bus, nd[k].dev, nd[k].fn, p)) { PC_SAY("cannot read %u:%u.%u; stopping", nd[k].bus, nd[k].dev, nd[k].fn); goto out; }
+    c = rd16u(p, 4);
+    if (!isa8888_path_subtractive(&nd[k], p[0x40]) && !isa8888_path_passes_mem(rd32u(p, 4) | 2u, rd32u(p, 0x20), host, end)) {
+      v = isa8888_cfg_bridge_memwin(host, end);
+      PC_SAY("[%u] %s memory window %08X-%08X (20h = %08X)", k, dry ? "would open" : "opening", host, end, v);
+      if (!dry) { if (!bp_cfgw(h, &nd[k], ISA8888_BRIDGE_MEM, 4, v)) goto out; ++writes; }
+    }
+    if (!(c & 2)) {
+      PC_SAY("[%u] %s command %04X -> %04X (memory on)", k, dry ? "would write" : "writing", c, c | 2);
+      if (!dry) { if (!bp_cfgw(h, &nd[k], 0x04, 2, (uint32_t)(c | 2))) goto out; ++writes; }
+    }
+  }
+  PC_SAY("IT8888 window 70h: %s %08X (1 MB at %08X, slow)", dry ? "would write" : "writing", word, host);
+  if (dry) { rc = 0; goto out; }
+  {
+    IT8888_CFG_ACCESS a;
+    DWORD r = 0;
+    memset(&a, 0, sizeof(a));
+    a.Offset = ISA8888_CFG_POS_MEM0; a.Width = 4; a.Value = word;
+    if (!ioctl(h, IOCTL_IT8888_CFG_WRITE, &a, sizeof(a), NULL, 0, &r)) goto out;
+    a.Value = 0;
+    if (!ioctl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r)) goto out;
+    if (a.Value != word) { PC_SAY("70h reads back %08X, not %08X: the window is not set", (unsigned)a.Value, word); goto out; }
+    a.Offset = 0x04; a.Width = 2; a.Value = 0;
+    if (!ioctl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r)) goto out;
+    if (a.Value == 0xFFFF || !(a.Value & 2)) { PC_SAY("the IT8888's command register is %04X: memory is off. Run init first", (unsigned)a.Value); goto out; }
+  }
+  if ((e = mo_map(h, host, 0, &m)) != 0) {
+    PC_SAY("the driver refused the block (error %d%s)", e, e == ERROR_INVALID_ADDRESS ? ": no bridge above the IT8888 has it in its open window" : "");
+    goto out;
+  }
+  PC_SAY("mem-open done: ISA %05X-%05X at PCI %08X-%08X, %u bridge write(s)", (unsigned)m.First, (unsigned)m.Last,
+         (unsigned)(host + m.First), (unsigned)(host + m.Last), writes);
+  rc = 0;
+out:
+  if (rc) PC_SAY("mem-open FAILED");
+  bp_log_close(logpath);
+  return rc;
+}
+/* the core on the driver, with memory; 0 = open */
+static int mem_core(isa8888_backend *be) {
+  char err[400];
+  if (ctl_core_open(be, err, sizeof(err)) != 0) { fprintf(stderr, "refusing: %s\n", err); return 1; }
+  if (!be->mem_read) {
+    fprintf(stderr, "ISA memory is not open: run `it8888ctl mem-open` in the card setup, before any card access (needs driver feature 20000h)\n");
+    ctl_core_close(be);
+    return 1;
+  }
+  return 0;
+}
+/* first last (the last address, not a length), 5 or 6 hex digits with 0x */
+static int mem_span(int ac, char **av, uint32_t *a, uint32_t *b, uint32_t unit) {
+  if (ac < 4) return 0;
+  *a = u32(av[2]); *b = u32(av[3]);
+  if (*a < IT8888_MEM_FIRST || *b > IT8888_MEM_LAST || *a > *b || *a % unit || (*b + 1u) % unit) {
+    fprintf(stderr, "%s: <first> <last> inside 0xA0000-0xFFFFF, on %u-byte boundaries, e.g. 0xD0000 0xD3FFF\n", av[1], (unsigned)unit);
+    return 0;
+  }
+  return 1;
+}
+static int cmd_mem_scan(HANDLE h, int ac, char **av) {
+  isa8888_backend be;
+  isa8888_mem_area a[32];
+  uint32_t first = 0xA0000, last = 0xFFFFF;
+  int n, i;
+  (void)h;
+  if (ac > 2 && !mem_span(ac, av, &first, &last, ISA8888_MEM_STEP)) {
+    puts("mem-scan [first last]   what is in memory on the ISA bus (default 0xA0000 0xFFFFF); reads only");
+    return 2;
+  }
+  if (mem_core(&be)) return 1;
+  n = isa8888_mem_scan(&be, first, last, a, 32);
+  ctl_core_close(&be);
+  if (n < 0) { puts("RESULT: STOPPED: a memory read failed: power off at the wall for 30 s before anything else"); return 3; }
+  for (i = 0; i < n; ++i) {
+    printf("%05X-%05X %3u KB  ", (unsigned)a[i].first, (unsigned)a[i].last, (unsigned)((a[i].last - a[i].first + 1) / 1024));
+    if (a[i].kind == ISA8888_MEM_ROM)
+      printf("card BIOS, %u bytes, checksum %s\n", (unsigned)a[i].rom_bytes, a[i].rom_sum_ok ? "OK" : "WRONG");
+    else
+      puts(a[i].kind == ISA8888_MEM_DATA ? "something answers" : "nothing (FF)");
+  }
+  puts("RESULT: OK");
+  return 0;
+}
+static int cmd_mem_read(HANDLE h, int ac, char **av) {
+  isa8888_backend be;
+  uint32_t first, last, n, i;
+  uint8_t *b;
+  const char *out = NULL;
+  int k, rc = 0;
+  (void)h;
+  for (k = 4; k < ac; ++k) if (!strncmp(av[k], "out=", 4)) out = av[k] + 4;
+  if (!mem_span(ac, av, &first, &last, 1)) { puts("mem-read <first> <last> [out=file.bin]   e.g. mem-read 0xC0000 0xC7FFF out=vgabios.bin"); return 2; }
+  n = last - first + 1;
+  b = (uint8_t *)malloc(n);
+  if (!b) return 1;
+  if (mem_core(&be)) { free(b); return 1; }
+  if (be.mem_read(be.ctx, first, 1, b, n) != 0) {
+    puts("RESULT: STOPPED: a memory read failed: power off at the wall for 30 s before anything else");
+    rc = 3;
+  }
+  ctl_core_close(&be);
+  if (!rc && out) {
+    FILE *f = fopen(out, "wb");
+    size_t w = f ? fwrite(b, 1, n, f) : 0;
+    if (f && fclose(f) != 0) w = 0;
+    if (w != n) { fprintf(stderr, "could not write %s\n", out); rc = 1; }
+    else printf("wrote %u bytes to %s\n", (unsigned)n, out);
+  } else if (!rc) {
+    for (i = 0; i < n; i += 16) {
+      uint32_t j;
+      printf("%05X:", (unsigned)(first + i));
+      for (j = i; j < i + 16 && j < n; ++j) printf(" %02X", b[j]);
+      printf("  ");
+      for (j = i; j < i + 16 && j < n; ++j) putchar(b[j] >= 0x20 && b[j] < 0x7F ? b[j] : '.');
+      putchar('\n');
+    }
+  }
+  free(b);
+  return rc;
+}
+static int cmd_mem_test(HANDLE h, int ac, char **av) {
+  isa8888_backend be;
+  isa8888_mem_test t;
+  uint32_t first, last, n;
+  uint8_t *save;
+  unsigned w;
+  int k, rc = 0;
+  (void)h;
+  if (!mem_span(ac, av, &first, &last, 4)) {
+    puts("mem-test <first> <last>   e.g. mem-test 0xD0000 0xD3FFF\n"
+         "  Writes patterns to RAM on the card (1, 2 and 4 bytes at a time), reads them back and puts the old bytes back.\n"
+         "  Only for an address where the card has RAM: a write can switch something on another card.");
+    return 2;
+  }
+  n = last - first + 1;
+  save = (uint8_t *)malloc(n);
+  if (!save) return 1;
+  if (mem_core(&be)) { free(save); return 1; }
+  for (w = 1; w <= 4 && rc != 3; w *= 2) {
+    k = isa8888_mem_ram_test(&be, first, n, w, save, &t);
+    if (k < 0) { puts("RESULT: STOPPED: a memory access failed: power off at the wall for 30 s before anything else"); rc = 3; break; }
+    printf("%u byte(s) at a time: %u bytes, %u wrong%s\n", w, (unsigned)t.tested, (unsigned)t.bad, t.restored ? "" : ", old contents NOT back");
+    if (t.bad) printf("  first at %05X: wrote %02X, read %02X\n", (unsigned)t.first_bad, t.wrote, t.read);
+    if (k) rc = 1;
+  }
+  ctl_core_close(&be);
+  free(save);
+  if (rc != 3) puts(rc ? "RESULT: FAIL" : "RESULT: PASS");
+  return rc;
+}
+
 /*
  * ddma-precheck first-read [reps] (added 2026-12-12): which access makes the
  * next IT8888 config read fail once?  Each trial:
@@ -10286,6 +10570,7 @@ static void usage(void) {
        " several cards: it8888ctl card=<which> <command>, or set IT8888_CARD; <which> = number, slot (28.3), asm1083 or it8893\n"
        " bridge-path (read-only: the bridges above the IT8888)  bridge-open (open the alias block on them, once per boot)\n"
        " alias (print, auto or set the alias block)  bridge-reset (ASM1083: bus reset, gets config access back)\n"
+       " mem-open (memory on the ISA bus, for VGA cards and the PicoMEM; once per boot)  mem-scan  mem-read  mem-test\n"
        "other:\n"
        " info alive aspm (show, off, restore, auto) ddma-precheck ddma-step-test sb-step-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
        "Gravis / PicoGUS:\n"
@@ -10437,6 +10722,14 @@ int main(int ac, char **av) {
     rc = cmd_alias(h, ac, av);
   else if (IS("channels"))
     rc = cmd_channels(h, ac, av);
+  else if (IS("mem-open"))
+    rc = cmd_mem_open(h, ac, av);
+  else if (IS("mem-scan"))
+    rc = cmd_mem_scan(h, ac, av);
+  else if (IS("mem-read"))
+    rc = cmd_mem_read(h, ac, av);
+  else if (IS("mem-test"))
+    rc = cmd_mem_test(h, ac, av);
   else if (IS("bridge-reset"))
     rc = cmd_bridge_reset(h, ac, av);
   else if (IS("ddma-precheck"))

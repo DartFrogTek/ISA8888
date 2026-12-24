@@ -116,6 +116,28 @@ if (Select-String -Path $vcx -Pattern "isa8888_share.c" -SimpleMatch -Quiet) {
     } finally { Pop-Location }
     Say "share build entries applied"
 }
+# boot card = true (2026-12-24): one hook in the BIOS, to boot from a card
+if (Select-String -Path (Join-Path $dbx "src\ints\bios.cpp") -Pattern "ISA8888_BootCard" -SimpleMatch -Quiet) {
+    Say "boot card hook already applied"
+} else {
+    Push-Location $dbx
+    try {
+        git apply --ignore-whitespace (Join-Path $here "patches\dosbox-x-bootcard.patch")
+        if ($LASTEXITCODE -ne 0) { throw "patches\dosbox-x-bootcard.patch did not apply" }
+    } finally { Pop-Location }
+    Say "boot card hook applied"
+}
+# a PicoMEM with DOSBox-X's own DOS (2026-12-24): its boot code comes back here
+if (Select-String -Path (Join-Path $dbx "src\ints\bios.cpp") -Pattern "ISA8888_LegacyBoot" -SimpleMatch -Quiet) {
+    Say "legacy boot hook already applied"
+} else {
+    Push-Location $dbx
+    try {
+        git apply --ignore-whitespace (Join-Path $here "patches\dosbox-x-legacyboot.patch")
+        if ($LASTEXITCODE -ne 0) { throw "patches\dosbox-x-legacyboot.patch did not apply" }
+    } finally { Pop-Location }
+    Say "legacy boot hook applied"
+}
 
 # 3. bridge files
 $files = @(
@@ -128,6 +150,10 @@ $files = @(
     @{ Src = Join-Path $core "backends\win32\isa8888_backend_win32.h";        Dst = "isa8888_backend_win32.h" },
     @{ Src = Join-Path $core "backends\sim\isa8888_backend_sim.c";            Dst = "isa8888_backend_sim.c" },
     @{ Src = Join-Path $core "backends\sim\isa8888_backend_sim.h";            Dst = "isa8888_backend_sim.h" },
+    @{ Src = Join-Path $core "backends\sim\isa8888_vga_sim.c";            Dst = "isa8888_vga_sim.c" },
+    @{ Src = Join-Path $core "backends\sim\isa8888_vga_sim.h";            Dst = "isa8888_vga_sim.h" },
+    @{ Src = Join-Path $core "backends\sim\isa8888_picomem_sim.c";            Dst = "isa8888_picomem_sim.c" },
+    @{ Src = Join-Path $core "backends\sim\isa8888_picomem_sim.h";            Dst = "isa8888_picomem_sim.h" },
     @{ Src = Join-Path $drv  "public.h";                                      Dst = "it8888_public.h" },
     # the floppy core keeps its folder layout (its includes are relative)
     @{ Src = Join-Path $core "cards\isa8888_floppy.c";                       Dst = "isa8888core\cards\isa8888_floppy.c" },

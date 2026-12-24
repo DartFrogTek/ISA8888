@@ -7,5 +7,6 @@ it8888_dma.c
 vdma8237.c
 ddma.c
 aspm.c
+mem.c
 cards.c
 trace.c
