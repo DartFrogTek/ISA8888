@@ -80,6 +80,23 @@ Each ISA8888 gets its own driver state, its own device name and its own 4 KB por
 - If one card is missing from `cards`, or `alive` reads FFFFFFFF, power off and reseat it first. On 2026-12-23 a badly seated card dropped out this way, with a parity error in its PCI status (8A80 instead of 0280).
 - Two cards behind the same bridge or root port are not supported yet: the bridge needs one window for both blocks.
 
+## Two cards on one ISA8888
+
+Through a passive ISA backplane, for example: the ISA8888's own slot goes to the backplane with a male-to-male connector that keeps row A on A and row B on B. On the M93p on 2026-12-23, with an ISA8888 behind the ASM1083, a floppy controller and a PicoGUS on the backplane each passed `regress.ps1` with the other one fitted.
+
+`one_card.ps1` uses both in the same run. It reads the whole floppy and compares it with the known-good image. After each track it uploads to the PicoGUS by DMA and reads every byte back. From a quarter of the disk on it also uses the PicoGUS's ports while a track comes in, every 50 ms, then 10 ms, then 3 ms. Passed on the M93p on 2026-12-23: all 720 sectors the same as the known-good image, 80 uploads and 1524 PicoGUS checks during floppy DMA with none bad, slowest access 129 us, 43 s in all.
+
+```powershell
+cd software\testbed
+.\one_card.ps1 -Disk dos33 -DryRun         # print the steps, touch nothing
+.\one_card.ps1 -Disk dos33                 # needs a boot after a full power-off
+.\one_card.ps1 -Disk dos33 -Pace 0,0,0,0   # leave the PicoGUS alone while a track comes in
+```
+
+- It does its own card setup, with a window for each card: 340h in cfg5C, 240h in cfg60 and 3F0h in cfg64. The setups for one card both use cfg60, so a boot set up by `regress.ps1` or a run script is refused.
+- Allow both channels first: `it8888ctl channels 1,2 save`. The two are never armed at the same time.
+- DOSBox-X can use both in the same boot: [both cards on one ISA8888](dosbox-x.md#both-cards-on-one-isa8888).
+
 ## Checking audio without listening
 
 Record the card's line-out on the PC's line-in with `software/tools/audiocap`, and compare levels and timing between runs with `levels.ps1`.

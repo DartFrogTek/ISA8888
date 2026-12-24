@@ -48,6 +48,16 @@ typedef struct fs_ctx {
   uint32_t arm_off, arm_count;
   int since_arm_ok;          /* only MSR reads since the arm so far */
   int last_was_result;
+  /* the PicoGUS (gus_base) and channel 1 */
+  uint8_t *dram;
+  uint8_t g_reg, g_lo;
+  uint16_t g_dma;            /* 42h */
+  uint32_t g_addr;           /* 43h, 44h */
+  uint32_t g_reads;          /* DRAM data port reads */
+  int g_run;                 /* 41h bit 0 written: transfer going or done */
+  uint64_t g_done;           /* its TC time */
+  int armed1, last_was_read;
+  uint32_t arm1_count;
   uint64_t busy_until;       /* READ DATA in its execution phase until then */       /* the last card access was a FIFO result read or an MSR read */
 } fs_ctx;
 
@@ -107,7 +117,10 @@ static int fs_access(fs_ctx *s)
     return -1;
   }
   ++s->accesses;
-  s->vclock += (s->o.slow_at && s->accesses == s->o.slow_at) ? 25000u : 2u;
+  if (s->o.slow_at && s->accesses == s->o.slow_at)
+    s->vclock += 25000u;
+  else if (!s->o.real_time)
+    s->vclock += 2u;
   return 0;
 }
 
@@ -474,6 +487,60 @@ static uint8_t msr(fs_ctx *s)
   return 0x80;
 }
 
+#define FS_DRAM 0x100000u
+
+static int is_gus(const fs_ctx *s, uint16_t port)
+{
+  return s->o.gus_base && port >= s->o.gus_base && port < s->o.gus_base + 0x110u;
+}
+
+static uint8_t gus_access(fs_ctx *s, int wr, unsigned reg, uint8_t v)
+{
+  ++s->st.gus_accesses;
+  if (s->armed)
+    ++s->st.gus_while_fdc;
+  if (s->armed && s->since_arm_ok) {
+    s->since_arm_ok = 0;
+    rule_break(s, "a PicoGUS access between the arm and the FDC command");
+  }
+  s->last_was_result = 0;
+  if (!wr) {
+    if (reg == 0x006u)
+      return 0x00;
+    if (reg == 0x105u && s->g_reg == 0x41u)
+      return (uint8_t)(s->g_run && !s->o.gus_dead && fs_now(s) >= s->g_done ? 0x41 : s->g_run ? 0x01 : 0x00);
+    if (reg == 0x107u)
+      return (uint8_t)(s->dram[s->g_addr % FS_DRAM] ^ (++s->g_reads == s->o.gus_flip_at ? 0x10 : 0));
+    return 0x00;
+  }
+  if (reg == 0x103u)
+    s->g_reg = v;
+  else if (reg == 0x104u)
+    s->g_lo = v;
+  else if (reg == 0x107u)
+    s->dram[s->g_addr % FS_DRAM] = v;
+  else if (reg == 0x105u) {
+    if (s->g_reg == 0x42u)
+      s->g_dma = (uint16_t)(s->g_lo | (unsigned)v << 8);
+    else if (s->g_reg == 0x43u)
+      s->g_addr = (s->g_addr & 0xFF0000u) | s->g_lo | (uint32_t)v << 8;
+    else if (s->g_reg == 0x44u)
+      s->g_addr = (s->g_addr & 0xFFFFu) | (uint32_t)v << 16;
+    else if (s->g_reg == 0x41u) {
+      s->g_run = v & 1;
+      if (s->g_run && !s->armed1)
+        rule_break(s, "PicoGUS DMA started with channel 1 not armed");
+      else if (s->g_run) {
+        uint32_t i;
+        for (i = 0; i < s->arm1_count && !s->o.gus_dead; ++i)
+          s->dram[(((uint32_t)s->g_dma << 4) + i) % FS_DRAM] = s->hbuf[i];
+        s->g_done = fs_now(s) + s->arm1_count * 1000u / 85u; /* 85 KB/s */
+      }
+    }
+  }
+  return 0;
+}
+
 static int fs_port_read(void *c, uint16_t port, uint8_t *v)
 {
   fs_ctx *s = (fs_ctx *)c;
@@ -481,6 +548,11 @@ static int fs_port_read(void *c, uint16_t port, uint8_t *v)
   if (fs_access(s))
     return -1;
   ++s->st.port_reads;
+  s->last_was_read = 1;
+  if (is_gus(s, port)) {
+    *v = gus_access(s, 0, (unsigned)(port - s->o.gus_base), 0);
+    return 0;
+  }
   *v = 0xFF;
   if (s->o.dead || port < s->base || reg > 7u) {
     s->last_was_result = 0;
@@ -516,6 +588,11 @@ static int fs_port_write(void *c, uint16_t port, uint8_t v)
   if (fs_access(s))
     return -1;
   ++s->st.port_writes;
+  s->last_was_read = 0;
+  if (is_gus(s, port)) {
+    gus_access(s, 1, (unsigned)(port - s->o.gus_base), v);
+    return 0;
+  }
   s->last_was_result = 0;
   if (port < s->base || reg > 7u)
     return 0;
@@ -601,7 +678,7 @@ static int fs_arm(fs_ctx *s, int to_isa, unsigned ch, uint32_t off, uint32_t cou
   }
   if (ch != 2u || off > FS_BUF || count == 0 || count > FS_BUF - off)
     return -1;
-  if (s->armed)
+  if (s->armed || s->armed1)
     rule_break(s, "arm while armed");
   if (!s->last_was_result)
     rule_break(s, "arm with a card write as the last access");
@@ -611,6 +688,27 @@ static int fs_arm(fs_ctx *s, int to_isa, unsigned ch, uint32_t off, uint32_t cou
   s->arm_off = off;
   s->arm_count = count;
   s->since_arm_ok = 1;
+  return 0;
+}
+
+/* RAM->ISA from buffer offset 0 for the PicoGUS */
+static int fs_arm_start(void *c, unsigned ch, uint32_t count, uint64_t deadline)
+{
+  fs_ctx *s = (fs_ctx *)c;
+  (void)deadline;
+  if (s->st.stopped) {
+    ++s->st.accesses_after_stop;
+    return -1;
+  }
+  if (ch != 1u || !s->dram || count == 0 || count > FS_BUF)
+    return -1;
+  if (s->armed || s->armed1)
+    rule_break(s, "arm while armed");
+  if (!s->last_was_read)
+    rule_break(s, "channel 1 arm with a card write as the last access");
+  ++s->st.gus_uploads;
+  s->armed1 = 1;
+  s->arm1_count = count;
   return 0;
 }
 
@@ -627,6 +725,7 @@ static int fs_finish(void *c, int *gone)
     rule_break(s, "finish with a card write as the last access");
   ++s->st.finishes;
   s->armed = 0;
+  s->armed1 = 0;
   return 0;
 }
 
@@ -635,6 +734,7 @@ static void fs_stop_all(void *c)
   fs_ctx *s = (fs_ctx *)c;
   s->st.stopped = 1;
   s->armed = 0;
+  s->armed1 = 0;
 }
 
 /* ---- public ---- */
@@ -663,6 +763,12 @@ int isa8888_fdc_sim_open(isa8888_backend *be, const isa8888_fdc_sim_opts *o, cha
     free(s);
     return -1;
   }
+  if (o->gus_base && !(s->dram = (uint8_t *)calloc(1, FS_DRAM))) {
+    snprintf(err, errlen, "fdc sim: out of memory");
+    free(s->img);
+    free(s);
+    return -1;
+  }
   s->nfaults = o->nfaults < FS_MAXFAULT ? o->nfaults : FS_MAXFAULT;
   for (i = 0; i < s->nfaults; ++i)
     s->faults[i] = o->faults[i];
@@ -676,6 +782,8 @@ int isa8888_fdc_sim_open(isa8888_backend *be, const isa8888_fdc_sim_opts *o, cha
   be->dma_isa_offset = fs_isa_offset;
   be->ddma_arm_read = fs_arm_read;
   be->ddma_arm_write = fs_arm_write;
+  if (s->dram)
+    be->ddma_arm_start = fs_arm_start;
   be->ddma_finish = fs_finish;
   be->now_us = fs_now;
   be->sleep_ms = fs_sleep;
@@ -689,6 +797,7 @@ void isa8888_fdc_sim_close(isa8888_backend *be)
   if (!s)
     return;
   free(s->img);
+  free(s->dram);
   free(s);
   be->ctx = NULL;
 }

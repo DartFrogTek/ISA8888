@@ -1,0 +1,361 @@
+/* SPDX-License-Identifier: MIT */
+/* Host tests for cards/isa8888_share: the bridge core in GUS mode and the
+   floppy reader on one simulated ISA8888 (isa8888_fdc_sim with gus_base), each
+   from its own thread, with uploads on a third (gus_async).  The simulated
+   bridge checks the rules: one channel armed at a time, a read as the last
+   access before an arm and a finish, nothing between an arm and its FDC
+   command, nothing after a stop. */
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "../cards/isa8888_share.h"
+#include "../cards/isa8888_floppy.h"
+#include "../backends/sim/isa8888_fdc_sim.h"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+
+#define SECT 720u
+static uint8_t disk[SECT * 512u];
+static int verbose;
+
+/* the raw backend: the simulated one, with what only the driver has added */
+static isa8888_backend sim;
+static uint64_t last_end, min_gap;   /* PicoGUS accesses while the floppy's DMA runs */
+static int fdc_armed;
+static unsigned batches, wide;
+static void note(uint16_t p)
+{
+  uint64_t t = sim.now_us(sim.ctx);
+  if (fdc_armed && p < 0x8700u && last_end && t - last_end < min_gap)
+    min_gap = t - last_end;
+}
+static int r_rd(void *c, uint16_t p, uint8_t *v)
+{
+  int rc;
+  note(p);
+  rc = sim.port_read(c, p, v);
+  last_end = sim.now_us(c);
+  return rc;
+}
+static int r_wr(void *c, uint16_t p, uint8_t v)
+{
+  int rc;
+  note(p);
+  rc = sim.port_write(c, p, v);
+  last_end = sim.now_us(c);
+  return rc;
+}
+static int r_wr16(void *c, uint16_t p, uint16_t v)
+{
+  ++wide;
+  return r_wr(c, p, (uint8_t)v) || sim.port_write(c, (uint16_t)(p + 1), (uint8_t)(v >> 8));
+}
+static int r_batch(void *c, const isa8888_port_op *o, unsigned n)
+{
+  ++batches;
+  while (n--) {
+    if (r_wr(c, o->port, (uint8_t)o->value)) return -1;
+    ++o;
+  }
+  return 0;
+}
+static int r_arm(void *c, unsigned ch, uint32_t off, uint32_t n, uint64_t dl)
+{
+  int rc = sim.ddma_arm_read(c, ch, off, n, dl);
+  CHECK(off >= ISA8888_DMA_MAX - ISA8888_SHARE_FDC_BUF);
+  fdc_armed = rc == 0;
+  return rc;
+}
+static int fin_dead;
+static int r_fin(void *c, int *gone)
+{
+  int rc = sim.ddma_finish(c, gone);
+  fdc_armed = 0;
+  if (fin_dead) { *gone = 1; return -1; }
+  return rc;
+}
+static void r_spin(void *c, uint32_t us)
+{
+  uint64_t t = sim.now_us(c);
+  while (sim.now_us(c) - t < us) { }
+}
+static uint32_t odd_off(void *c, uint32_t n) { (void)c; return n > 0x8000u ? 0xFFFFFFFFu : 0u; }
+
+static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+static void lock_(void *c) { pthread_mutex_lock((pthread_mutex_t *)c); }
+static void unlock_(void *c) { pthread_mutex_unlock((pthread_mutex_t *)c); }
+
+static isa8888_backend raw, card, fdc;
+static isa8888_share *sh;
+
+static int open_all(int real_time, uint32_t slow_at)
+{
+  isa8888_fdc_sim_opts so;
+  isa8888_share_opts o;
+  char err[160] = "";
+  memset(&so, 0, sizeof(so));
+  so.data = disk; so.data_len = sizeof(disk); so.gus_base = 0x8240; so.real_time = real_time; so.slow_at = slow_at;
+  if (isa8888_fdc_sim_open(&sim, &so, err, sizeof(err))) { printf("  sim: %s\n", err); ++fails; return -1; }
+  raw = sim;
+  raw.port_read = r_rd; raw.port_write = r_wr; raw.port_write16 = r_wr16; raw.port_batch = r_batch;
+  raw.ddma_arm_read = r_arm; raw.ddma_finish = r_fin;
+  raw.spin_us = real_time ? r_spin : NULL;
+  last_end = 0; min_gap = 1000000; fdc_armed = 0; batches = wide = 0; fin_dead = 0;
+  memset(&o, 0, sizeof(o));
+  o.fdc_base = 0x87F0; o.lock_ctx = &mx; o.lock = lock_; o.unlock = unlock_;
+  if (isa8888_share_open(&sh, &raw, &o, &card, &fdc, err, sizeof(err))) { printf("  share: %s\n", err); ++fails; return -1; }
+  return 0;
+}
+static void close_all(void) { isa8888_share_close(sh); isa8888_fdc_sim_close(&sim); }
+
+static void logf_(void *c, const char *m) { (void)c; if (verbose) printf("    | %s\n", m); }
+static isa8888_floppy *floppy_new(void)
+{
+  isa8888_floppy_opts fo;
+  char err[160] = "";
+  isa8888_floppy *f;
+  memset(&fo, 0, sizeof(fo));
+  fo.base = 0x87F0; fo.geometry = "360k"; fo.retries = 5; fo.motor_off_ms = 3000; fo.log = logf_;
+  f = isa8888_floppy_create(&fdc, &fo, err, sizeof(err));
+  if (!f) { printf("  floppy: %s\n", err); ++fails; }
+  return f;
+}
+
+/* ---- the emulator around the bridge ---- */
+static uint8_t ram[0x20000];
+static isa8888_dma_state dma;
+static int h_get(void *c, unsigned ch, isa8888_dma_state *st) { (void)c; (void)ch; *st = dma; return 0; }
+static void h_set(void *c, unsigned ch, const isa8888_dma_state *st) { (void)c; (void)ch; dma = *st; }
+static void h_mem(void *c, uint32_t a, uint8_t *d, uint32_t n) { (void)c; memcpy(d, ram + a, n); }
+static void h_irq(void *c, unsigned i) { (void)c; (void)i; }
+static void h_log(void *c, int l, const char *m) { (void)c; if (verbose || l == ISA8888_LOG_ERROR) printf("    > %s\n", m); }
+static pthread_t jt;
+static pthread_mutex_t jm = PTHREAD_MUTEX_INITIALIZER;
+static int jrun, jended;
+static void (*jfn)(void *);
+static void *jarg;
+static void *jmain(void *a)
+{
+  (void)a;
+  jfn(jarg);
+  pthread_mutex_lock(&jm); jended = 1; pthread_mutex_unlock(&jm);
+  return NULL;
+}
+static int h_start(void *c, void (*fn)(void *), void *arg)
+{
+  (void)c;
+  jfn = fn; jarg = arg; jended = 0;
+  if (pthread_create(&jt, NULL, jmain, NULL)) return -1;
+  jrun = 1;
+  return 0;
+}
+static int h_done(void *c, int wait)
+{
+  int e;
+  (void)c;
+  if (!jrun) return 1;
+  pthread_mutex_lock(&jm); e = jended; pthread_mutex_unlock(&jm);
+  if (!e && !wait) return 0;
+  pthread_join(jt, NULL);
+  jrun = 0;
+  return 1;
+}
+
+static volatile int fl_done;
+static uint32_t fl_bad;
+static uint32_t fl_sectors;
+static void *floppy_main(void *a)
+{
+  isa8888_floppy *f = (isa8888_floppy *)a;
+  uint8_t b[512];
+  uint32_t i;
+  for (i = 0; i < fl_sectors; ++i)
+    if (isa8888_floppy_read(f, i, b) != ISA8888_FLOPPY_OK || memcmp(b, disk + i * 512u, 512))
+      ++fl_bad;
+  __atomic_store_n(&fl_done, 1, __ATOMIC_SEQ_CST);
+  return NULL;
+}
+
+static void gf1(isa8888_bridge *br, uint8_t reg, uint16_t v)
+{
+  isa8888_io_write(br, 0x343, reg);
+  isa8888_io_write(br, 0x344, (uint8_t)v);
+  isa8888_io_write(br, 0x345, (uint8_t)(v >> 8));
+}
+static uint8_t peek(isa8888_bridge *br, uint32_t a)
+{
+  gf1(br, 0x43, (uint16_t)a);
+  isa8888_io_write(br, 0x343, 0x44);
+  isa8888_io_write(br, 0x345, (uint8_t)(a >> 16));
+  return isa8888_io_read(br, 0x347);
+}
+
+/* A game with 512-byte uploads and register traffic, while a disk is read. */
+static void test_threads(int async)
+{
+  isa8888_config cfg;
+  isa8888_host host;
+  isa8888_bridge *br;
+  isa8888_floppy *f;
+  isa8888_fdc_sim_stats st;
+  isa8888_share_stats ss;
+  isa8888_stats bs;
+  pthread_t ft;
+  unsigned ups = 0, i, bad = 0;
+  if (open_all(1, 0)) return;
+  f = floppy_new();
+  isa8888_config_defaults(&cfg, ISA8888_CARD_GUS);
+  cfg.dma = 1; cfg.gus_upload_ddma = 1; cfg.gus_async = async;
+  CHECK(isa8888_config_parse_ports(&cfg, "240-24f,340-347", 0x8000) == 0);
+  memset(&host, 0, sizeof(host));
+  host.raise_irq = h_irq; host.lower_irq = h_irq; host.dma_get = h_get; host.dma_set = h_set;
+  host.mem_read = h_mem; host.log = h_log; host.job_start = h_start; host.job_done = h_done;
+  br = isa8888_create(&cfg, &card, &host);
+  CHECK(br != NULL && f != NULL);
+  if (!br || !f) return;
+  fl_done = 0; fl_bad = 0; fl_sectors = async ? 54 : 18;
+  pthread_create(&ft, NULL, floppy_main, f);
+  while (!__atomic_load_n(&fl_done, __ATOMIC_SEQ_CST)) {
+    uint32_t a = (ups % 64u) * 512u;
+    for (i = 0; i < 512; ++i) ram[0x1000 + i] = (uint8_t)(ups * 31u + i * 7u);
+    isa8888_dma_mask_event(br, 1, 1);  /* the last upload ends here at the latest */
+    memset(&dma, 0, sizeof(dma));
+    dma.dir = 2;
+    dma.base_addr = dma.cur_addr = 0x1000;
+    dma.base_count = dma.cur_count = 511;
+    gf1(br, 0x42, (uint16_t)(a >> 4));
+    isa8888_io_write(br, 0x343, 0x41);
+    isa8888_io_write(br, 0x345, 0x21);
+    ++ups;
+    for (i = 0; i < 8; ++i) {   /* the game goes on: voice registers and a status read */
+      isa8888_io_write(br, 0x342, (uint8_t)i);
+      gf1(br, 0x09, (uint16_t)(ups * 16u));
+      isa8888_tick(br);
+      raw.sleep_ms(raw.ctx, 1);
+    }
+    isa8888_io_read(br, 0x246);
+    for (i = 0; i < 512; i += 73)
+      if (peek(br, a + i) != (uint8_t)(ups * 31u - 31u + i * 7u)) ++bad;
+  }
+  pthread_join(ft, NULL);
+  isa8888_finish_upload(br);
+  isa8888_get_stats(br, &bs);
+  CHECK(!isa8888_is_dead(br));
+  isa8888_destroy(br);
+  isa8888_floppy_destroy(f);
+  isa8888_share_get_stats(sh, &ss);
+  isa8888_fdc_sim_get_stats(&sim, &st);
+  if (st.rule_breaks) printf("  rule break: %s\n", st.first_break);
+  printf("  share, %s: %u uploads (%u waited for the floppy, longest %u ms), %u track reads, %u card accesses during them "
+         "(%u paced, smallest gap %u us), %u floppy accesses waited, %u guard reads\n", async ? "uploads in the background" : "game waits",
+         ups, ss.card_waits, ss.card_wait_max_ms, ss.fdc_turns, ss.card_during_fdc, ss.paced, (unsigned)min_gap, ss.fdc_waits, ss.guard_reads);
+  CHECK(fl_bad == 0 && bad == 0);
+  CHECK(st.rule_breaks == 0 && st.accesses_after_stop == 0 && !st.stopped && !ss.stopped);
+  CHECK(bs.ddma_arms == ups && bs.ddma_fallbacks == 0 && bs.ddma_timeouts == 0 && ss.card_turns == ups);
+  CHECK(ups > 20 && ss.card_waits > 0 && ss.fdc_waits > 0 && ss.card_during_fdc > 0);
+  CHECK(st.finishes == st.arms + st.gus_uploads);
+  CHECK(min_gap >= 20);
+  close_all();
+}
+
+int main(int ac, char **av)
+{
+  uint32_t i;
+  uint8_t v = 0, b[512];
+  int gone = 0;
+  isa8888_floppy *f;
+  isa8888_share_stats ss;
+  isa8888_fdc_sim_stats st;
+  isa8888_port_op op[3] = {{0x8342, 1, 0, 1}, {0x8344, 2, 0, 0x1234}, {0x8343, 1, 0, 2}};
+  (void)av;
+  verbose = ac > 1;
+  for (i = 0; i < sizeof(disk); ++i) disk[i] = (uint8_t)(i / 512u * 7u + i);
+
+  test_threads(1);
+  test_threads(0);
+
+  /* one thread, virtual time: turns, buffer parts, a finish without the turn */
+  if (open_all(0, 0) == 0) {
+    CHECK(card.dma_buf_size(card.ctx) == 56320 && fdc.dma_buf_size(fdc.ctx) == 9216);
+    CHECK(card.dma_write(card.ctx, 56000, disk, 512) == -1 && fdc.dma_write(fdc.ctx, 9000, disk, 512) == -1);
+    CHECK(fdc.dma_isa_offset(fdc.ctx, 9216) == 0 && fdc.dma_isa_offset(fdc.ctx, 9217) == 0xFFFFFFFFu);
+    CHECK(fdc.dma_write(fdc.ctx, 0, disk + 512, 512) == 0 && card.dma_write(card.ctx, 0, disk, 512) == 0);
+    CHECK(fdc.dma_read(fdc.ctx, 0, b, 512) == 0 && !memcmp(b, disk + 512, 512));
+    card.port_write(card.ctx, 0x8246, 0);
+    CHECK(card.ddma_arm_start(card.ctx, 1, 512, 0) == 0);         /* the guard read went first */
+    CHECK(fdc.ddma_finish(fdc.ctx, &gone) == 0);                  /* not the floppy's to finish */
+    isa8888_fdc_sim_get_stats(&sim, &st);
+    CHECK(st.finishes == 0 && st.rule_breaks == 0);
+    CHECK(card.ddma_finish(card.ctx, &gone) == 0 && !gone);
+    CHECK(card.port_batch(card.ctx, op, 1) == 0 && batches == 1);
+    /* a batch while a track comes in: single writes */
+    fdc.port_write(fdc.ctx, 0x87F2, 0x0C);
+    CHECK(fdc.ddma_arm_read(fdc.ctx, 2, 0, 512, 0) == 0);
+    fdc.port_write(fdc.ctx, 0x87F5, 0x08);
+    fdc.sleep_ms(fdc.ctx, 1);
+    CHECK(card.port_batch(card.ctx, op, 3) == 0 && batches == 1 && wide == 1);
+    CHECK(card.ddma_finish(card.ctx, &gone) == 0);
+    CHECK(fdc.ddma_finish(fdc.ctx, &gone) == 0 && !gone);         /* after card writes: a guard read first */
+    isa8888_fdc_sim_get_stats(&sim, &st);
+    isa8888_share_get_stats(sh, &ss);
+    CHECK(st.rule_breaks == 0 && st.finishes == 2 && ss.guard_reads == 3);
+    /* a stop from one side stops both */
+    card.stop_all(card.ctx);
+    CHECK(fdc.port_read(fdc.ctx, 0x87F4, &v) == -1 && card.port_read(card.ctx, 0x8246, &v) == -1);
+    CHECK(card.ddma_arm_start(card.ctx, 1, 512, 0) == -1 && fdc.ddma_arm_read(fdc.ctx, 2, 0, 512, 0) == -1);
+    isa8888_fdc_sim_get_stats(&sim, &st);
+    CHECK(st.stopped && st.accesses_after_stop == 0);
+    close_all();
+  }
+
+  /* a finish the IT8888 does not answer */
+  if (open_all(0, 0) == 0) {
+    card.port_read(card.ctx, 0x8246, &v);
+    CHECK(card.ddma_arm_start(card.ctx, 1, 512, 0) == 0);
+    fin_dead = 1;
+    CHECK(card.ddma_finish(card.ctx, &gone) != 0 && gone);
+    CHECK(fdc.port_read(fdc.ctx, 0x87F4, &v) == -1);
+    isa8888_fdc_sim_get_stats(&sim, &st);
+    CHECK(st.stopped && st.accesses_after_stop == 0);
+    close_all();
+  }
+
+  /* a slow access anywhere in a floppy read stops both, with nothing after it */
+  for (i = 1; i < 400; i += 7) {
+    if (open_all(0, i)) break;
+    f = floppy_new();
+    if (f) {
+      int rc = isa8888_floppy_read(f, 0, b);
+      isa8888_fdc_sim_get_stats(&sim, &st);
+      CHECK(rc == ISA8888_FLOPPY_STOPPED || !st.stopped);
+      CHECK(!st.stopped || card.port_read(card.ctx, 0x8246, &v) == -1);
+      isa8888_floppy_destroy(f);
+      isa8888_fdc_sim_get_stats(&sim, &st);
+      CHECK(st.accesses_after_stop == 0 && st.rule_breaks == 0);
+    }
+    close_all();
+  }
+
+  /* a buffer that is not on a 64 KB boundary: refused */
+  {
+    isa8888_fdc_sim_opts so;
+    isa8888_share_opts o;
+    isa8888_share *s2;
+    isa8888_backend c2, f2;
+    char err[160] = "";
+    memset(&so, 0, sizeof(so)); memset(&o, 0, sizeof(o));
+    so.data = disk; so.data_len = sizeof(disk);
+    CHECK(isa8888_fdc_sim_open(&sim, &so, err, sizeof(err)) == 0);
+    raw = sim; raw.dma_isa_offset = odd_off;
+    CHECK(isa8888_share_open(&s2, &raw, &o, &c2, &f2, err, sizeof(err)) == -1);
+    raw = sim; raw.ddma_arm_start = NULL;
+    CHECK(isa8888_share_open(&s2, &raw, &o, &c2, &f2, err, sizeof(err)) == -1);
+    isa8888_fdc_sim_close(&sim);
+  }
+  printf(fails ? "test_share: %d FAILED\n" : "test_share: all passed\n", fails);
+  return fails != 0;
+}

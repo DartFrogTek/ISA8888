@@ -92,25 +92,52 @@ function Set-IsaMark($Card, [string]$Boot, [string]$What) {
 # The real floppy as A: next to another card in one DOSBox-X (-FloppySlot of the
 # dev_ scripts): the ISA8888 with the floppy controller, checked, and what
 # DOSBox-X needs to be told.  $Main is the card from Select-IsaCard; it stays
-# the one in $env:IT8888_CARD.  .Args are DOSBox-X arguments.
-function Select-IsaFloppy([string]$Ctl, [string]$FloppySlot, $Main, [string]$Boot) {
-    $r = [pscustomobject]@{ Ok = $false; Why = ""; Text = ""; Card = $null; Args = @() }
+# the one in $env:IT8888_CARD.  .Args are DOSBox-X arguments.  -Share: the two
+# may be on one ISA8888 (a backplane; PicoGUS in GUS mode only), set up for both
+# this boot (marker "fdc+gus"); .Shared says so.
+function Select-IsaFloppy([string]$Ctl, [string]$FloppySlot, $Main, [string]$Boot, [switch]$Share) {
+    $r = [pscustomobject]@{ Ok = $false; Why = ""; Text = ""; Card = $null; Shared = $false; Args = @() }
     $keep = $env:IT8888_CARD, $env:ISA8888_PICKED_IN
     $f = Select-IsaCard $Ctl $FloppySlot
     $env:IT8888_CARD, $env:ISA8888_PICKED_IN = $keep
     if (-not $f.Ok) { $r.Why = "-FloppySlot: $($f.Why)"; return $r }
-    if ($f.Number -eq $Main.Number) { $r.Why = "-FloppySlot $FloppySlot is the ISA8888 this script already uses for its own card: the floppy controller needs the other one."; return $r }
+    $r.Shared = ($f.Number -eq $Main.Number)
+    if ($r.Shared -and -not $Share) { $r.Why = "-FloppySlot $FloppySlot is the ISA8888 this script already uses for its own card: the floppy controller needs the other one."; return $r }
     $no = Protect-IsaCard $Ctl $f
     if ($no) { $r.Why = $no; return $r }
     $fs = $(if ($f.Slot) { $f.Slot } else { "$($f.Number)" })
-    if ((Get-IsaMark $f $Boot) -ne "fdc") {
+    $what = Get-IsaMark $f $Boot
+    if ($r.Shared -and $what -ne "fdc+gus") {
+        $r.Why = "This boot's card setup has no window for the floppy controller next to the PicoGUS$(if ($what) { " (it was set up for '$what')" }). One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this again."
+        return $r
+    }
+    if (-not $r.Shared -and $what -ne "fdc" -and $what -ne "fdc+gus") {
         $r.Why = "The floppy's ISA8888 is not set up this boot. Run this first (once per boot):`r`n  $PSScriptRoot\dev_fdc_readid.ps1 -Slot $fs"
         return $r
     }
-    $r.Ok = $true; $r.Card = $f; $r.Text = "floppy A: $($f.Text)"
+    $r.Ok = $true; $r.Card = $f; $r.Text = "floppy A: $(if ($r.Shared) { 'on the same ISA8888' } else { $f.Text })"
     $r.Args = @("-set", "isa8888 slot=$(if ($Main.Slot) { $Main.Slot } else { $Main.Number })",
                 "-set", "isa8888 floppy=true", "-set", "isa8888 fdc slot=$fs", "-set", "isa8888 fdc automount=true")
     return $r
+}
+
+# Is -FloppySlot the ISA8888 of $Main?  No bus access.
+function Test-IsaSameCard([string]$Ctl, [string]$FloppySlot, $Main) {
+    $keep = $env:IT8888_CARD, $env:ISA8888_PICKED_IN
+    $f = Select-IsaCard $Ctl $FloppySlot
+    $env:IT8888_CARD, $env:ISA8888_PICKED_IN = $keep
+    return ($f.Ok -and $f.Number -eq $Main.Number)
+}
+
+# Both cards on one ISA8888 need DMA channels 1 and 2.  Returns why not, "" =
+# allowed.  Driver state only, no bus cycle.
+function Test-IsaBothChannels([string]$Ctl, $Card) {
+    $ErrorActionPreference = "Continue"
+    $which = $(if ($Card.Slot) { $Card.Slot } else { "$($Card.Number)" })
+    $t = (@(& $Ctl "card=$which" state 2>&1 | ForEach-Object { "$_" }) -join "`n")
+    if ($t -notmatch 'channel allow mask ([0-9A-Fa-f]{2})') { return "Could not read the driver's DMA channel mask (it8888ctl card=$which state)." }
+    if (([Convert]::ToInt32($Matches[1], 16) -band 6) -ne 6) { return "DMA channels 1 and 2 are not both allowed (mask $($Matches[1])). Run  $Ctl card=$which channels 1,2 save  and then this again." }
+    return ""
 }
 
 # The card's Windows device (the first IT8888 if the driver could not say where the card is).

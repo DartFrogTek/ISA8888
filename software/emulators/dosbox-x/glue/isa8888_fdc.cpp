@@ -8,7 +8,9 @@
  * one-track cache.
  *
  * floppy = true with another card: the same, from a second ISA8888 (fdc slot),
- * while that card's bridge runs in isa8888.cpp.
+ * while that card's bridge runs in isa8888.cpp.  With card = gus, fdc slot can
+ * be the card's own ISA8888 (both on a backplane): then isa8888.cpp opens the
+ * driver and hands this file its side of it (isa8888_share).
  *
  * The first read takes about 3-4 s (FDC reset, motor spin-up, two
  * recalibrates), then each new track roughly 0.3 s.  A thread of its own does
@@ -65,6 +67,7 @@ static struct {
     isa8888_backend be;
     bool open = false;
     bool sim = false;
+    bool shared = false;         /* be is a side of the other card's driver handle: never closed here */
     isa8888_floppy *f = NULL;
     bool tick = false;
     unsigned ticks = 0;
@@ -482,7 +485,8 @@ void ISA8888_FDC_Stop(void) {
         fdc.f = NULL;
     }
     if (fdc.open) {
-        if (fdc.sim) isa8888_fdc_sim_close(&fdc.be); else isa8888_win32_close(&fdc.be);
+        if (fdc.sim) isa8888_fdc_sim_close(&fdc.be); else if (!fdc.shared) isa8888_win32_close(&fdc.be);
+        memset(&fdc.be, 0, sizeof(fdc.be));
         fdc.open = false;
     }
     /* a mounted A: stays until DOS drops it; its reads now answer "not ready" */
@@ -500,8 +504,35 @@ void ISA8888_FDC_Refuse(const char *why) {
     fdc.start_err = why;
 }
 
-/* slot: which ISA8888 (empty: IT8888_CARD, or the only one) */
-void ISA8888_FDC_Start(Section_prop *section, const char *slot) {
+/* The FDC's real base port, if a window of the IT8888 opens it; 0 and the
+   reason in why if not.  The setup scripts set the window once per boot: cfg60
+   for the floppy controller alone (dev_fdc_readid.ps1), cfg64 next to a
+   PicoGUS, which has cfg60.  Config reads only. */
+unsigned ISA8888_FDC_Window(Section_prop *section, const isa8888_backend *be, std::string &why) {
+    unsigned base = (unsigned)section->Get_hex("fdc base");
+    if (base == 0) {
+        /* 3F0h in this card's own port block (8000h, or 9000h for a second card) */
+        uint16_t alias = 0;
+        if (isa8888_win32_alias(be, &alias) != 0) {
+            why = "could not ask the driver for the card's port block";
+            return 0;
+        }
+        base = alias + 0x7F0u;
+    }
+    uint32_t c60 = 0, c64 = 0;
+    if (isa8888_win32_cfg_read(be, 0x60, &c60) == 0 && isa8888_cfg_pos_matches(c60, (uint16_t)base, 3)) return base;
+    if (isa8888_win32_cfg_read(be, 0x64, &c64) == 0 && isa8888_cfg_pos_matches(c64, (uint16_t)base, 3)) return base;
+    char m[200];
+    sprintf(m, "the FDC window is not open (cfg60 = %08X, cfg64 = %08X, neither is E300%04X): set the card up once this boot",
+            (unsigned)c60, (unsigned)c64, base);
+    why = m;
+    return 0;
+}
+
+/* slot: which ISA8888 (empty: IT8888_CARD, or the only one).  With side, the
+   floppy controller is on the other card's ISA8888: side is its half of that
+   driver handle and side_base the FDC's port from ISA8888_FDC_Window. */
+void ISA8888_FDC_Start(Section_prop *section, const char *slot, const isa8888_backend *side, unsigned side_base) {
     char err[400];
     ISA8888_FDC_Stop();
     fdc.stop_reported = false;
@@ -513,12 +544,15 @@ void ISA8888_FDC_Start(Section_prop *section, const char *slot) {
     fdc.automount = section->Get_bool("fdc automount");
     bg.on = section->Get_bool("fdc background");
     bg.background = bg.blocking = 0;
-    unsigned base = (unsigned)section->Get_hex("fdc base");
-    const bool base_auto = base == 0;
-    if (base_auto) base = 0x87F0u;
-    fdc.sim = std::string(section->Get_string("backend")) == "sim";
+    unsigned base = side_base;
+    fdc.sim = side == NULL && std::string(section->Get_string("backend")) == "sim";
+    fdc.shared = side != NULL;
     memset(&fdc.be, 0, sizeof(fdc.be));
-    if (fdc.sim) {
+    if (side != NULL) {
+        fdc.be = *side;
+    } else if (fdc.sim) {
+        base = (unsigned)section->Get_hex("fdc base");
+        if (base == 0) base = 0x87F0u;
         isa8888_fdc_sim_opts so;
         memset(&so, 0, sizeof(so));
         std::string image = section->Get_string("fdc image");
@@ -548,23 +582,11 @@ void ISA8888_FDC_Start(Section_prop *section, const char *slot) {
             if (isa8888_win32_driver_version(&fdc.be, ver, sizeof(ver)) == 0)
                 LOG_MSG("ISA8888 FDC: %s", ver);
         }
-        /* 3F0h in this card's own port block (8000h, or 9000h for a second card) */
-        if (base_auto) {
-            uint16_t alias = 0;
-            if (isa8888_win32_alias(&fdc.be, &alias) != 0) {
-                ISA8888_FDC_Refuse("could not ask the driver for the card's port block");
-                isa8888_win32_close(&fdc.be);
-                fdc.open = false;
-                return;
-            }
-            base = alias + 0x7F0u;
-        }
-        /* the FDC's window: cfg60 = E30087F0 (dev_fdc_readid.ps1 sets it once per boot) */
-        uint32_t c60 = 0;
-        if (isa8888_win32_cfg_read(&fdc.be, 0x60, &c60) != 0 || !isa8888_cfg_pos_matches(c60, (uint16_t)base, 3)) {
-            LOG_MSG("ISA8888 FDC: cfg60 = %08X does not open %04Xh (want E300%04X): run dev_fdc_readid.ps1 once this boot. No floppy.",
-                    (unsigned)c60, base, base);
-            fdc.start_err = "the FDC window is not open (cfg60): run dev_fdc_readid.ps1 once this boot";
+        std::string why;
+        base = ISA8888_FDC_Window(section, &fdc.be, why);
+        if (base == 0) {
+            why += " (dev_fdc_readid.ps1)";
+            ISA8888_FDC_Refuse(why.c_str());
             isa8888_win32_close(&fdc.be);
             fdc.open = false;
             return;
@@ -605,8 +627,8 @@ void ISA8888_FDC_Start(Section_prop *section, const char *slot) {
     }
     TIMER_AddTickHandler(fdc_tick);
     fdc.tick = true;
-    LOG_MSG("ISA8888 FDC: floppy reader ready (%s FDC at %04Xh, geometry %s): %c: %s", fdc.sim ? "simulated" : "real",
-            base, geom.c_str(), fdc.letter, fdc.automount ? "mounts when DOS starts" : "mount it with ISAFLOP");
+    LOG_MSG("ISA8888 FDC: floppy reader ready (%s FDC at %04Xh%s, geometry %s): %c: %s", fdc.sim ? "simulated" : "real",
+            base, fdc.shared ? " on the card's own ISA8888" : "", geom.c_str(), fdc.letter, fdc.automount ? "mounts when DOS starts" : "mount it with ISAFLOP");
 }
 
 /* ISAFLOP.COM on Z:\SYSTEM.  Called from Add_VFiles (dosbox-x-fdc.patch), so
@@ -633,11 +655,12 @@ void ISA8888_FDC_AddConfig(Section_prop *secprop) {
 
     Pstring = secprop->Add_string("fdc slot", Property::Changeable::OnlyAtStart, "");
     Pstring->Set_help("card=fdc or floppy=true: which ISA8888 has the floppy controller (as for slot).\n"
-                      "Needed with floppy=true; with card=fdc, empty = slot.");
+                      "Needed with floppy=true; with card=fdc, empty = slot. With card=gus it can be the same\n"
+                      "ISA8888 as slot, when both cards sit on one backplane.");
 
     Phex = secprop->Add_hex("fdc base", Property::Changeable::OnlyAtStart, 0);
-    Phex->Set_help("card=fdc: the real FDC's base port (0 = 7F0 in the card's port block: 87F0, opened by cfg60 = E30087F0; dev_fdc_readid.ps1\n"
-                   "sets it once per boot).");
+    Phex->Set_help("card=fdc: the real FDC's base port (0 = 7F0 in the card's port block: 87F0, opened by cfg60 or cfg64 = E30087F0;\n"
+                   "the setup scripts set it once per boot).");
 
     const char *geoms[] = { "auto", "360k", "360k-250", "320k", "320k-250", "1200k", 0 };
     Pstring = secprop->Add_string("fdc geometry", Property::Changeable::OnlyAtStart, "auto");

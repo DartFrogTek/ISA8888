@@ -12,6 +12,8 @@ $tests = @(
     @{ Name = "test_vdma8237"; Src = @("tests/test_vdma8237.c", "hw/vdma8237.c");        Inc = @() },
     @{ Name = "test_fdc";      Src = @("tests/test_fdc.c", "fdc/fdc.c");                Inc = @() },
     @{ Name = "test_floppy";   Src = @("tests/test_floppy.c", "cards/isa8888_floppy.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @() },
+    @{ Name = "test_fdcgus";  Src = @("tests/test_fdcgus.c", "cards/isa8888_fdcgus.c", "cards/isa8888_floppy.c", "cards/isa8888_gf1.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @() },
+    @{ Name = "test_share";   Src = @("tests/test_share.c", "cards/isa8888_share.c", "cards/isa8888_bridge.c", "cards/isa8888_floppy.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @(); Pthread = $true },
     @{ Name = "test_ddma";     Src = @("tests/test_ddma.c", "hw/ddma.c");               Inc = @() },
     @{ Name = "test_safety";   Src = @("tests/test_safety.c", "hw/safety.c");           Inc = @() },
     @{ Name = "test_it8888_cfg"; Src = @("tests/test_it8888_cfg.c", "hw/it8888_cfg.c");  Inc = @() },
@@ -47,11 +49,12 @@ if (-not $cc -and -not $clCmd) {
 
 $failed = 0
 foreach ($t in $tests) {
-    $src = $t.Src | ForEach-Object { Join-Path $core $_ }
+    if ($t.Pthread -and -not $cc) { Write-Host "$($t.Name): skipped, it needs pthreads (gcc or clang)"; continue }
+    $src = @($t.Src | ForEach-Object { Join-Path $core $_ })
     $inc = $t.Inc | ForEach-Object { Join-Path $core $_ }
     if ($cc) {
         $exe = Join-Path $out $t.Name
-        & $cc -std=c99 -O1 -g -Wall -Wextra ($inc | ForEach-Object { "-I$_" }) @src -o $exe
+        & $cc -std=c99 -O1 -g -Wall -Wextra ($inc | ForEach-Object { "-I$_" }) @src -o $exe $(if ($t.Pthread) { "-lpthread" })
     } else {
         $exe = Join-Path $out "$($t.Name).exe"
         $clArgs = @("/nologo", "/W3", "/O1") + ($inc | ForEach-Object { "/I`"$_`"" }) + ($src | ForEach-Object { "`"$_`"" }) +

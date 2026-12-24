@@ -16,6 +16,12 @@ ${CC:-cc} $cflags \
   "$here/test_floppy.c" "$core/cards/isa8888_floppy.c" "$core/backends/sim/isa8888_fdc_sim.c" \
   "$core/fdc/fdc.c" -o "$out/test_floppy"
 ${CC:-cc} $cflags \
+  "$here/test_fdcgus.c" "$core/cards/isa8888_fdcgus.c" "$core/cards/isa8888_floppy.c" "$core/cards/isa8888_gf1.c" \
+  "$core/backends/sim/isa8888_fdc_sim.c" "$core/fdc/fdc.c" -o "$out/test_fdcgus"
+${CC:-cc} $cflags \
+  "$here/test_share.c" "$core/cards/isa8888_share.c" "$core/cards/isa8888_bridge.c" "$core/cards/isa8888_floppy.c" \
+  "$core/backends/sim/isa8888_fdc_sim.c" "$core/fdc/fdc.c" -lpthread -o "$out/test_share"
+${CC:-cc} $cflags \
   "$here/test_ddma.c" "$core/hw/ddma.c" -o "$out/test_ddma"
 ${CC:-cc} $cflags \
   "$here/test_safety.c" "$core/hw/safety.c" -o "$out/test_safety"
@@ -36,6 +42,8 @@ ${CC:-cc} $cflags -I"$core/cards" \
 "$out/test_vdma8237"
 "$out/test_fdc"
 "$out/test_floppy"
+"$out/test_fdcgus"
+"$out/test_share"
 "$out/test_ddma"
 "$out/test_safety"
 "$out/test_it8888_cfg"

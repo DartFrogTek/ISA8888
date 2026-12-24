@@ -105,6 +105,17 @@ if (Select-String -Path $vcx -Pattern "it8888_cfg.c" -SimpleMatch -Quiet) {
     } finally { Pop-Location }
     Say "core build entries applied"
 }
+# a PicoGUS and the floppy on one ISA8888 (2026-12-23): core isa8888_share.c
+if (Select-String -Path $vcx -Pattern "isa8888_share.c" -SimpleMatch -Quiet) {
+    Say "share build entries already applied"
+} else {
+    Push-Location $dbx
+    try {
+        git apply --ignore-whitespace (Join-Path $here "patches\dosbox-x-share.patch")
+        if ($LASTEXITCODE -ne 0) { throw "patches\dosbox-x-share.patch did not apply" }
+    } finally { Pop-Location }
+    Say "share build entries applied"
+}
 
 # 3. bridge files
 $files = @(
@@ -122,6 +133,8 @@ $files = @(
     @{ Src = Join-Path $core "cards\isa8888_floppy.c";                       Dst = "isa8888core\cards\isa8888_floppy.c" },
     @{ Src = Join-Path $core "cards\isa8888_floppy.h";                       Dst = "isa8888core\cards\isa8888_floppy.h" },
     @{ Src = Join-Path $core "cards\isa8888_bridge.h";                       Dst = "isa8888core\cards\isa8888_bridge.h" },
+    @{ Src = Join-Path $core "cards\isa8888_share.c";                        Dst = "isa8888core\cards\isa8888_share.c" },
+    @{ Src = Join-Path $core "cards\isa8888_share.h";                        Dst = "isa8888core\cards\isa8888_share.h" },
     @{ Src = Join-Path $core "fdc\fdc.c";                                    Dst = "isa8888core\fdc\fdc.c" },
     @{ Src = Join-Path $core "include\isa8888\fdc.h";                        Dst = "isa8888core\include\isa8888\fdc.h" },
     @{ Src = Join-Path $core "include\isa8888\types.h";                      Dst = "isa8888core\include\isa8888\types.h" },

@@ -51,6 +51,13 @@ else
   git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-core.patch"
   echo "core build entries applied"
 fi
+# a PicoGUS and the floppy on one ISA8888 (2026-12-23): core isa8888_share.c
+if grep -q isa8888_share.c "$dbx/vs/dosbox-x.vcxproj"; then
+  echo "share build entries already applied"
+else
+  git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-share.patch"
+  echo "share build entries applied"
+fi
 
 cp "$here/glue/isa8888.cpp" "$here/glue/isa8888_fdc.cpp" "$hw/"
 cp "$core/cards/isa8888_bridge.c" "$core/cards/isa8888_bridge.h" "$core/cards/isa8888_gf1.h" "$hw/"
@@ -61,6 +68,7 @@ cp "$drv/public.h" "$hw/it8888_public.h"
 ic="$hw/isa8888core"
 mkdir -p "$ic/cards" "$ic/fdc" "$ic/hw" "$ic/include/isa8888" "$ic/backends/sim"
 cp "$core/cards/isa8888_floppy.c" "$core/cards/isa8888_floppy.h" "$core/cards/isa8888_bridge.h" "$ic/cards/"
+cp "$core/cards/isa8888_share.c" "$core/cards/isa8888_share.h" "$ic/cards/"
 cp "$core/fdc/fdc.c" "$ic/fdc/"
 cp "$core/include/isa8888/fdc.h" "$core/include/isa8888/types.h" "$core/include/isa8888/it8888_cfg.h" "$ic/include/isa8888/"
 cp "$core/hw/it8888_cfg.c" "$ic/hw/"

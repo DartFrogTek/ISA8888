@@ -19,6 +19,8 @@
 #   .\dev_gus_doom.ps1 -App duke3d       # Duke Nukem 3D shareware 1.3D (GUS sound by DMA, music)
 #   .\dev_gus_doom.ps1 -App rott         # Rise of the Triad shareware 1.3 (GUS sound by DMA, music)
 #   .\dev_gus_doom.ps1 -Slot it8893 -FloppySlot asm1083   # and the real floppy as A:, on a second ISA8888
+#   .\dev_gus_doom.ps1 -Slot asm1083 -FloppySlot asm1083  # the same with both cards on ONE ISA8888 (a backplane)
+#   .\dev_gus_doom.ps1 -App gusflop -Slot asm1083 -FloppySlot asm1083  # test: sound DMA while a 360K disk is read (a minute or two, closes by itself)
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
@@ -42,7 +44,7 @@ param(
     [int]$MaxUploads = 0,    # 0 = no limit
     [string]$Cycles = "60000",  # a number = fixed; or any DOSBox-X cycles value, e.g. "max" or "auto limit 80000"
     [switch]$NoDoom,
-    [ValidateSet("", "st3", "secondreality", "duke3d", "rott")][string]$App = "",  # a DOS program from hdd\apps instead of Doom
+    [ValidateSet("", "st3", "secondreality", "duke3d", "rott", "gusflop")][string]$App = "",  # a DOS program from hdd\apps instead of Doom
     [switch]$NoMusic,       # Doom music is on by default (needs a Gravis patch set)
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated GUS on (no card access)
     [switch]$IrqTrace,      # isa8888 gus irq trace=true
@@ -61,7 +63,7 @@ param(
     [switch]$PioWord,       # accepted, no effect: 16-bit address writes are the default
     [switch]$NoPioWord,     # gus pio word=false: two byte writes per DRAM address
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
-    [string]$FloppySlot = "",  # also the real floppy as A:, on this other ISA8888 (e.g. asm1083)
+    [string]$FloppySlot = "",  # also the real floppy as A:, on this ISA8888 (e.g. asm1083): another one, or the same as -Slot when both cards are on its backplane
     [switch]$KeepAspm,      # do not turn the root port's ASPM off
     [switch]$KeepGameConfig, # -App duke3d/rott: leave the game's sound config as it is (default: set it to UltraSound)
     [switch]$ReportOnly,    # only write the report from the existing isa8888.log and trace.txt (runs nothing)
@@ -70,7 +72,7 @@ param(
 $ErrorActionPreference = "Stop"
 # The -App programs ran at ~60-67% speed at 60000 cycles even on DOSBox-X's own emulated GUS
 # (2026-12-11): this PC can't emulate them that fast.  30000 is plenty for them (a fast 486).
-if ($App -in @("st3", "secondreality") -and -not $PSBoundParameters.ContainsKey('Cycles')) { $Cycles = "30000" }
+if ($App -in @("st3", "secondreality", "gusflop") -and -not $PSBoundParameters.ContainsKey('Cycles')) { $Cycles = "30000" }
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $here "..\..\..\drivers\windows\win10-kmdf\it8888vdma\tests\card_pick.ps1")
@@ -177,6 +179,10 @@ $no = Protect-IsaCard $ctl $isa
 if ($no) { Say $no; Finish }
 
 if ($FloppySlot -and $Emulated) { Say "-FloppySlot needs the bridge: leave out -Emulated (dev_floppy.ps1 runs the floppy alone)."; Finish }
+# Both cards on one ISA8888: the card setup opens a window for each.
+$share = $false
+if ($FloppySlot) { $share = $(if ($DryRun) { $FloppySlot -eq $Slot } else { Test-IsaSameCard $ctl $FloppySlot $isa }) }
+if ($share -and -not $DryRun) { $no = Test-IsaBothChannels $ctl $isa; if ($no) { Say $no; Finish } }
 
 # Card setup, once per boot.
 # Power-on identity (2026-12-12): the newest Kernel-Boot event 27, written at
@@ -196,7 +202,13 @@ if ($bootType -gt 0 -and -not $Emulated) { Say $fastStartMsg; Say "(-Emulated st
 # an older GUS one).  Only one setup per boot, and only the matching one.
 $markWhat = Get-IsaMark $isa $boot
 $done = ($markWhat -ne "")
-if ($done -and $markWhat -ne "gus" -and -not $Emulated) {
+if ($done -and $share -and $markWhat -eq "gus") {
+    Say "This boot was set up for the PicoGUS alone: there is no window for the floppy controller."
+    Say "One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this again."
+    Finish
+}
+# "fdc+gus" (one_card.ps1, or this script with both on one ISA8888) has the GUS windows too
+if ($done -and $markWhat -notin @("gus", "fdc+gus") -and -not $Emulated) {
     Say "This boot was set up by $(if ($markWhat -eq 'sb') { 'dev_sb_setup.ps1 (Sound Blaster mode)' } else { 'pgus_set_sb_mode_safe.ps1 (card mode switch)' }), not for GUS."
     Say "No real-card GUS run this boot: shut down, power off fully, and boot again (-Emulated still works)."
     Finish
@@ -214,6 +226,7 @@ if (-not $Emulated) {
         if ($inst -and $inst -gt $bootT) {
             Say "NOTE: the it8888vdma driver was (re)installed at $inst, after this boot started ($bootT)."
             if ($Upload -eq "ddma") { Say "Using PIO uploads on this boot: no DDMA after a reinstall until a reboot (it blue-screened on 2026-12-11)."; $Upload = "pio" }
+            if ($share) { Say "The floppy needs DDMA too: reboot, then run this again."; Finish }
             Say "PIO is known to keep working after a reinstall; reboot before any DDMA test."
         }
     }
@@ -292,13 +305,17 @@ if ($Emulated) {
     }
     Ctl @("cfgwrite", "0x5C", "4", (Win "e3" 0x340)) | Out-Null
     Ctl @("cfgwrite", "0x60", "4", (Win "e4" 0x240)) | Out-Null
+    if ($share) {   # as one_card.ps1 (passed on 2026-12-23): cfg64 for the floppy controller, 3F0h-3F7h
+        Ctl @("window", "0x64", (P 0x7F0), "8") | Out-Null
+        Ctl @("dma-alloc-low", "65536") | Out-Null
+    }
     $st = Ctl @("in", (P 0x246), "1")
     if (-not $DryRun) {
         if ($st -notmatch "=0x([0-9a-fA-F]+)") { Say "Could not read the GUS status port. Stopping."; Finish }
         if ([Convert]::ToInt32($Matches[1], 16) -eq 0xFF) {
             Say "GUS status port reads 0xFF: the card is not answering. Stopping."; Finish
         }
-        Set-IsaMark $isa $boot "gus"
+        Set-IsaMark $isa $boot $(if ($share) { "fdc+gus" } else { "gus" })
     }
 }
 
@@ -389,13 +406,14 @@ foreach ($f in @($trace, $log)) {
     }
 }
 
-# The floppy on the other ISA8888 (its own once-per-boot setup: dev_fdc_readid.ps1).
+# The floppy: on the other ISA8888 (its own once-per-boot setup: dev_fdc_readid.ps1) or next to the PicoGUS.
 $floppyArgs = @()
 if ($FloppySlot -and -not $DryRun) {
-    $fl = Select-IsaFloppy $ctl $FloppySlot $isa $boot
+    $fl = Select-IsaFloppy $ctl $FloppySlot $isa $boot -Share
     if (-not $fl.Ok) { Say $fl.Why; Finish }
     Say $fl.Text
     Say "A program waits for the floppy (about 4 s for the first read, 0.3 s per track); its sound goes on."
+    if ($share) { Say "Both cards on one ISA8888: DMA runs in turn. A sound upload during a floppy track waits for the track's end (up to 0.4 s)." }
     $floppyArgs = $fl.Args
 }
 
@@ -437,6 +455,12 @@ if ($App) {
         Finish
     }
     switch ($App) {
+        "gusflop" {
+            if (-not $FloppySlot) { Say "-App gusflop reads the real floppy: name its ISA8888 with -FloppySlot."; Finish }
+            $appCmd = @("GUSFLOP", "exit")
+            if (-not $DryRun) { Remove-Item (Join-Path $appDir "RESULT.TXT") -ErrorAction SilentlyContinue }
+            Say "GUSFLOP: reads a 360K disk in A: twice, the second time with DMA uploads to the GUS 91 times a second, and checks every track and upload."
+        }
         "st3" {
             $appCmd = "ST3 -s2 -a240"
             Say "Scream Tracker 3.21 (-s2 = Gravis UltraSound, -a240 = port 240)."
@@ -507,6 +531,17 @@ if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()
 Say "DOSBox-X exited (code $($p.ExitCode))."
+if ($App -eq "gusflop") {
+    $res = Join-Path $appDir "RESULT.TXT"
+    $rt = $(if (Test-Path $res) { "$(Get-Content $res -Raw)".Trim() } else { "GUSFLOP: no RESULT.TXT, it did not finish" })
+    $lt = $(if (Test-Path $log) { "$(Get-Content $log -Raw)" } else { "" })
+    $w = $(if ($lt -match '(\d+) uploads waited for the floppy') { [int]$Matches[1] } else { 0 })
+    Say ""
+    Say $rt
+    if ($share) { Say "Uploads that came during a floppy DMA and waited for it: $w" }
+    $ok = $rt -like "GUSFLOP: PASS*" -and $lt -notmatch 'CARD ACCESS STOPPED|bridge disabled' -and (-not $share -or $w -gt 0)
+    Say "RESULT: $(if ($ok) { 'PASS' } else { 'FAIL' })"
+}
 # Automatic ASPM (2026-12-23): the bridge's last access is a card write (GF1
 # reset), and the driver puts ASPM back only after a card read (rule 6).  One
 # read of the IRQ status port, only while automatic mode waits for it.

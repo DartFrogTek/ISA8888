@@ -60,9 +60,26 @@ Set up each card once per boot, then name both:
 
 `dev_sb.ps1` and `dev_ne2k.ps1` take `-FloppySlot` too. In a conf file the same is `card = gus`, `slot = it8893`, `floppy = true` and `fdc slot = asm1083`.
 
-- The two must be different ISA8888s. If the floppy can't start, the DOSBox-X log and `ISAFLOP` say why, and the other card runs without it.
+- The two are different ISA8888s, except for a PicoGUS in GUS mode ([below](#both-cards-on-one-isa8888)). If the floppy can't start, the DOSBox-X log and `ISAFLOP` say why, and the other card runs without it.
 - Music goes on while a program waits for the floppy, as on a real PC. Passed on the M93p on 2026-12-23: Scream Tracker kept playing through 6 reads of A:. The exceptions: DOSBox-X's own shell commands (`dir a:`) and the first mount make all of DOSBox-X wait, a program that plays its sound from its main loop instead of from interrupts falls silent during the wait, and in V86 or protected mode (Windows 3.x) all of DOSBox-X still waits. `ISAFLOP /S` shows how many waits were of each kind.
 - One card with guest ports at a time: a sound card and the NE2000 together are not supported.
+
+### Both cards on one ISA8888
+
+A PicoGUS in GUS mode and the floppy controller can sit on one ISA8888, through a [backplane](testbed.md#two-cards-on-one-isa8888). Name the same card twice:
+
+```powershell
+# in software\emulators\dosbox-x\run, after a full power-off (or after one_card.ps1 in the same boot)
+.\dev_gus_doom.ps1 -Slot asm1083 -FloppySlot asm1083
+```
+
+Passed on the M93p on 2026-12-23, behind the ASM1083: Doom with 6849 DMA uploads, and Scream Tracker playing through floppy reads (4180 PicoGUS accesses while the floppy's DMA ran), slowest access 29 us. Uploads during floppy reads passed too: `-App gusflop` added to the command above reads a 360K disk twice, the second time with DMA uploads from a timer interrupt. All 80 track sides were the same, 2043 uploads had no wrong byte in the 16 checked of each, and 80 of them waited for a floppy track (0.34 s on average, longest 0.4 s).
+
+- The script's card setup opens a window for each card. It needs channels 1 and 2 (`it8888ctl channels 1,2 save`). A boot set up for the PicoGUS or the floppy alone is refused.
+- One DMA channel is armed at a time. A sound upload that comes during a floppy track waits for the end of the track, and DOSBox-X with it: up to about 0.4 s. Sounds already in the card play on.
+- The game's port accesses to the PicoGUS go on while a track comes in, at least 20 us apart, because port reads back to back during floppy DMA twice timed out behind the ASM1083.
+- A slow access on either card stops both. The DOSBox-X log ends with a line that counts the turns and the waits.
+- Not for Sound Blaster mode (its DMA channel stays armed for the whole session) or the NE2000 (no config cycles, which floppy DMA needs): those need a second ISA8888 for the floppy.
 
 ## PicoGUS uploads while the game runs
 

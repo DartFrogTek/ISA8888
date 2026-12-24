@@ -9681,6 +9681,14 @@ static void fdc_core_log(void *ctx, const char *m) {
   ddst_console = keep;
 }
 
+/* Log file only, a stop reason also on the console. */
+static void fdc_detail_log(void *ctx, const char *m) {
+  int keep = ddst_console;
+  ddst_console = 0;
+  fdc_core_log(ctx, m);
+  ddst_console = keep;
+}
+
 typedef struct fdc_run {
   isa8888_backend be;
   isa8888_floppy *f;
@@ -9703,11 +9711,11 @@ static void fdc_log_close(void) {
 }
 
 /* Preflight on it8888ctl's own handle (hardware-free calls only, so it never
-   becomes the driver's owner), then the core backend and the floppy engine.
-   0 = ready; nothing reached the card otherwise. */
-static int fdc_start(HANDLE h, fdc_run *r, const char *geo, unsigned base, unsigned retries, int force) {
+   becomes the driver's owner), then the core backend.  need = the DMA channels
+   the command arms (bit 2 = the floppy's).  0 = ready; nothing reached the card
+   otherwise. */
+static int fdc_preflight(HANDLE h, fdc_run *r, unsigned need, int force) {
   IT8888_STATE ds;
-  isa8888_floppy_opts fo;
   char msg[512], err[400];
   memset(r, 0, sizeof(*r));
   {
@@ -9717,14 +9725,25 @@ static int fdc_start(HANDLE h, fdc_run *r, const char *geo, unsigned base, unsig
     if (re != 0 && !force) { ddst_say("refusing: the driver was reinstalled after this power-on (or cannot tell); full shutdown and boot first (force=1 to run anyway)"); return 1; }
   }
   if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); return 1; }
-  if (!(ds.ChannelAllowMask & 0x04u)) {
+  if ((need & 0x04u) && !(ds.ChannelAllowMask & 0x04u)) {
     ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X): `it8888ctl channels 1,2,3 save` allows it, only with a floppy controller on DREQ2", (unsigned)ds.ChannelAllowMask);
     return 1;
   }
+  if ((ds.ChannelAllowMask & need) != need) {
+    ddst_say("refusing: the driver's allow mask is %02X and this needs %02X: `it8888ctl channels 1,2 save` allows both, only with the floppy controller on DREQ2 and the PicoGUS on DREQ1", (unsigned)ds.ChannelAllowMask, need);
+    return 1;
+  }
   if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); return 1; }
-  base = xl_real((uint16_t)base);   /* the core talks to the driver itself */
   if (ctl_core_open(&r->be, err, sizeof(err)) != 0) { ddst_say("refusing: %s", err); return 1; }
   r->be_open = 1;
+  return 0;
+}
+/* The same and the floppy engine. */
+static int fdc_start(HANDLE h, fdc_run *r, const char *geo, unsigned base, unsigned retries, int force) {
+  isa8888_floppy_opts fo;
+  char err[400];
+  if (fdc_preflight(h, r, 0x04u, force)) return 1;
+  base = xl_real((uint16_t)base);   /* the core talks to the driver itself */
   memset(&fo, 0, sizeof(fo));
   fo.base = (uint16_t)base;
   fo.geometry = geo;
@@ -9970,6 +9989,108 @@ out:
   return rc;
 }
 
+/* ---- fdc-gus-image: the whole disk while a PicoGUS on the SAME ISA8888 is
+   used (core cards/isa8888_fdcgus.c has the sequence) ---- */
+static int fgi_stop(void *c) { (void)c; return fdc_stop_req != 0; }
+static void fgi_log(void *c, const char *m) { (void)c; ddst_say("%s", m); }
+static int cmd_fdc_gus_image(HANDLE h, int ac, char **av) {
+  isa8888_fdcgus_opts o;
+  isa8888_fdcgus_result res;
+  const isa8888_fdc_geometry *g;
+  unsigned base = 0x87F0, gus = 0x8240, i, tr = 0, ok = 0, bad = 0, sh = 0, up = 0, ub = 0, gr = 0, gb_ = 0, slow = 0;
+  int force = 0, a, rc = 1, k;
+  uint8_t *img = NULL;
+  char logpath[MAX_PATH] = "", outpath[MAX_PATH] = "", geo[16] = "360k", err[400];
+  double t0;
+  fdc_run r;
+  memset(&r, 0, sizeof(r));
+  memset(&o, 0, sizeof(o));
+  o.pace[1] = 50; o.pace[2] = 10; o.pace[3] = 3;
+  for (a = 2; a < ac; ++a) {
+    if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
+    if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
+    else if (!strncmp(av[a], "gus=", 4)) gus = u32(av[a] + 4);
+    else if (!strncmp(av[a], "bytes=", 6)) o.upload_bytes = u32(av[a] + 6);
+    else if (!strncmp(av[a], "retries=", 8)) o.retries = u32(av[a] + 8);
+    else if (!strncmp(av[a], "pace=", 5) && sscanf(av[a] + 5, "%u,%u,%u,%u", &o.pace[0], &o.pace[1], &o.pace[2], &o.pace[3]) == 4) { }
+    else {
+      fprintf(stderr, "fdc-gus-image [out=disk.img] [geom=360k|360k-250|320k|320k-250|1200k] [pace=0,50,10,3] [bytes=512] [retries=5] [base=0x87F0] [gus=0x8240] [log=path]\n"
+                      "  a floppy controller and a PicoGUS (GUS mode) on ONE ISA8888: reads the whole disk (DMA channel 2) and, after each\n"
+                      "  track side, uploads bytes= to the PicoGUS (channel 1) and reads every byte back; never both channels armed\n"
+                      "  pace=: for each quarter of the disk, ms between PicoGUS port accesses while a track comes in (0 = none)\n"
+                      "  needs windows cfg5C 8340, cfg60 8240 (16 bytes), cfg64 87F0 and channels 1 and 2 allowed: software\\testbed\\one_card.ps1 does it all\n"
+                      "  Ctrl-C stops between tracks\n");
+      return 2;
+    }
+  }
+  g = isa8888_fdc_geometry_by_name(geo);
+  if (!g) { fprintf(stderr, "geom must be 360k, 360k-250, 320k, 320k-250 or 1200k\n"); return 2; }
+  for (i = 0; i < ISA8888_FDCGUS_PARTS; ++i) if (o.pace[i] > 1000) { fprintf(stderr, "pace= is 0-1000 ms\n"); return 2; }
+  if (o.retries > 50 || o.upload_bytes > 8192 || (o.upload_bytes & 15)) { fprintf(stderr, "retries 1-50, bytes a multiple of 16 up to 8192\n"); return 2; }
+  if (!outpath[0]) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(outpath, sizeof(outpath), "fdc-gus-image-%s-%04u%02u%02u-%02u%02u%02u.img", geo, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  }
+  if (!logpath[0]) snprintf(logpath, sizeof(logpath), "%s.log", outpath);
+  img = (uint8_t *)calloc(isa8888_fdc_total_sectors(g), 512);
+  if (!img) { fprintf(stderr, "out of memory\n"); return 1; }
+  if (fdc_log_open(logpath)) { free(img); return 1; }
+  ddst_say("fdc-gus-image: %s, FDC at %04X, PicoGUS at %04X, pace %u,%u,%u,%u ms, out %s, log %s", geo, base, gus, o.pace[0], o.pace[1], o.pace[2], o.pace[3], outpath, logpath);
+  if (fdc_preflight(h, &r, 0x06u, force)) goto out;
+  /* the three windows, before the first card access (any decode speed: behind
+     an ASM1083 the driver stores fast windows as slow).  Read on the core's
+     handle: it owns the driver now, h would be refused. */
+  {
+    static const struct { uint16_t reg, port; uint8_t sz; } w[3] = {{0x5C, 0x8340, 3}, {0x60, 0x8240, 4}, {0x64, 0x87F0, 3}};
+    int miss = 0;
+    for (i = 0; i < 3; ++i) {
+      uint32_t v = 0;
+      if (ctl_core_cfg_read(&r.be, w[i].reg, &v) != 0) { ddst_say("refusing: cannot read cfg%02X", w[i].reg); goto out; }
+      ddst_say("preflight: cfg%02X = %08X", w[i].reg, (unsigned)v);
+      if (!isa8888_cfg_pos_matches(v, xl_real(w[i].port), w[i].sz)) { ddst_say("cfg%02X should be a window at %04X, %u bytes", w[i].reg, xl_real(w[i].port), 1u << w[i].sz); miss = 1; }
+    }
+    if (miss) { ddst_say("refusing: the card setup for both cards was not run in this boot (software\\testbed\\one_card.ps1). Nothing was sent to the cards."); goto out; }
+  }
+  o.fdc_base = xl_real((uint16_t)base);
+  o.gus_base = xl_real((uint16_t)gus);
+  o.geometry = geo;
+  o.stop = fgi_stop;
+  o.log = fgi_log;
+  o.detail = fdc_detail_log;
+  ddst_say("core: floppy engine and GF1 code on %s", ctl_core_kind());
+  fdc_stop_req = 0;
+  SetConsoleCtrlHandler(fdc_ctrl, TRUE);
+  t0 = sbst_ms();
+  k = isa8888_fdcgus_run(&r.be, &o, img, &res, err, sizeof(err));
+  SetConsoleCtrlHandler(fdc_ctrl, FALSE);
+  if (k < 0) { ddst_say("RESULT: NOT RUN: %s", err); goto out; }
+  for (i = 0; i < ISA8888_FDCGUS_PARTS; ++i) {
+    const isa8888_fdcgus_part *p = &res.part[i];
+    if (!p->tracks && !p->groups && !p->sectors_ok && !p->sectors_bad) continue;
+    ddst_say("part %u (PicoGUS every %u ms): %u tracks, %u sectors good, %u bad, %u tracks not whole at first; %u uploads, %u bad; %u port checks during floppy DMA, %u bad, slowest access %u us",
+             i + 1, o.pace[i], p->tracks, p->sectors_ok, p->sectors_bad, p->short_tracks, p->uploads, p->upload_bad, p->groups, p->group_bad, p->slowest_us);
+    tr += p->tracks; ok += p->sectors_ok; bad += p->sectors_bad; sh += p->short_tracks; up += p->uploads; ub += p->upload_bad; gr += p->groups; gb_ += p->group_bad;
+    if (p->slowest_us > slow) slow = p->slowest_us;
+  }
+  if (k != 2) {
+    FILE *f = fopen(outpath, "wb");
+    size_t want = (size_t)res.sectors * 512, put = f ? fwrite(img, 1, want, f) : 0;
+    if (f) fclose(f);
+    ddst_say("image: %s %s (%u bytes)", put == want ? "wrote" : "could not write", outpath, (unsigned)want);
+    if (put != want) k = 1;
+  }
+  ddst_say("RESULT: %s, %u of %u sectors read, %u bad, %u tracks retried; %u uploads, %u bad; %u port checks during floppy DMA, %u bad, slowest %u us (%.0f s)%s",
+           k == 0 ? "OK" : k == 1 ? "FAIL" : "STOPPED", ok, (unsigned)res.sectors, bad, sh, up, ub, gr, gb_, slow, (sbst_ms() - t0) / 1000.0,
+           res.stopped ? ". " FDC_POWER_OFF : k == 2 ? ". The channels were finished cleanly, nothing to power off" : "");
+  rc = k == 0 ? 0 : k == 1 ? 1 : 3;
+out:
+  fdc_end(&r);
+  fdc_log_close();
+  free(img);
+  return rc;
+}
+
 /* ---- fdc-write-test: format + write + read back ONE scratch track ----
    It destroys that track: refused without wipe=yes and an explicit cyl=.
    READ ID before and after the format and after the write show what the
@@ -10158,6 +10279,7 @@ out:
 static void usage(void) {
   puts("it8888ctl commands:\n"
        " fdc-read (one floppy sector)  fdc-image (a whole floppy into an image file)\n"
+       " fdc-gus-image (the same while a PicoGUS on the same ISA8888 is used)\n"
        " fdc-write-test (format + write + read back ONE scratch track)  fdc-write-image (an image file back onto a disk)\n"
        " cards (list the ISA8888 cards), version, state, safety (driver only, no bus cycle)\n"
        " channels (show or set the DMA channels this card may use)\n"
@@ -10331,6 +10453,8 @@ int main(int ac, char **av) {
     rc = cmd_fdc_write_test(h, ac, av);
   else if (IS("fdc-image"))
     rc = cmd_fdc_image(h, ac, av);
+  else if (IS("fdc-gus-image"))
+    rc = cmd_fdc_gus_image(h, ac, av);
   else if (IS("fdc-read"))
     rc = cmd_fdc_read(h, ac, av);
   else if (IS("port-cfg-probe"))

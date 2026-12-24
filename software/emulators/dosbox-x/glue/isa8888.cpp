@@ -47,11 +47,13 @@
 #include "isa8888_backend_win32.h"
 #include "isa8888_backend_sim.h"
 #include "isa8888core/include/isa8888/it8888_cfg.h" /* window words: core hw/it8888_cfg.c */
+#include "isa8888core/cards/isa8888_share.h" /* the floppy on this card's ISA8888 */
 
 void Null_Init(Section *sec);
 
 /* isa8888_fdc.cpp: card = fdc, a real floppy drive as A: */
-void ISA8888_FDC_Start(Section_prop *section, const char *slot);
+void ISA8888_FDC_Start(Section_prop *section, const char *slot, const isa8888_backend *side = NULL, unsigned side_base = 0);
+unsigned ISA8888_FDC_Window(Section_prop *section, const isa8888_backend *be, std::string &why);
 void ISA8888_FDC_Refuse(const char *why);
 void ISA8888_FDC_Stop(void);
 void ISA8888_FDC_ShellReady(Section *);
@@ -59,7 +61,10 @@ void ISA8888_FDC_AddConfig(Section_prop *secprop);
 
 static struct {
     isa8888_bridge *br = NULL;
-    isa8888_backend be;
+    isa8888_backend be;       /* the driver; with share, the bridge gets its side of it instead */
+    isa8888_share *share = NULL; /* card = gus and the floppy on one ISA8888 */
+    std::mutex *share_mx = NULL;
+    unsigned share_ticks = 0;
     isa8888_config cfg;
     bool backend_open = false;
     bool sim = false;         /* backend=sim: simulated card, the driver is never opened */
@@ -506,6 +511,15 @@ static void isa8888_tick_handler(void) {
         isa.dead_reported = true;
         LOG_MSG("ISA8888: bridge disabled. Close DOSBox-X and reboot before using the card again.");
     }
+    if (isa.share && !isa.dead_reported && ++isa.share_ticks % 256u == 0u) {
+        isa8888_share_stats hs;
+        isa8888_share_get_stats(isa.share, &hs);
+        if (hs.stopped) {
+            isa.dead_reported = true;
+            LOG_MSG("ISA8888: all card access stopped, for the PicoGUS and the floppy (a slow or refused access, see the lines above). "
+                    "Close DOSBox-X and power the PC off at the wall for 30 s before using the cards again.");
+        }
+    }
 }
 
 /* ---- lifetime ---- */
@@ -534,6 +548,7 @@ static void isa8888_stop(void) {
    the DDMA finish), backend close, trace.  No DOSBox-X structure is touched,
    so it also runs from the atexit handler below. */
 static void isa8888_close_bridge(void) {
+    if (isa.share) ISA8888_FDC_Stop(); /* from atexit it can still be open: it uses isa.be */
     if (isa.br) {
         isa8888_stats st;
         isa8888_finish_upload(isa.br);
@@ -670,6 +685,20 @@ static void isa8888_close_bridge(void) {
         isa.br = NULL;
         upl_stop();
     }
+    if (isa.share) {
+        isa8888_share_stats hs;
+        isa8888_share_get_stats(isa.share, &hs);
+        LOG_MSG("ISA8888: one ISA8888 for the PicoGUS and the floppy: %u PicoGUS DMA uploads and %u floppy DMA transfers in turn; "
+                "%u uploads waited for the floppy (%llu ms in all, longest %u ms), %u floppy accesses waited for an upload; "
+                "%u PicoGUS accesses while the floppy's DMA ran (%u spaced out), %u FDC status reads added before DMA%s",
+                (unsigned)hs.card_turns, (unsigned)hs.fdc_turns, (unsigned)hs.card_waits, (unsigned long long)hs.card_wait_ms,
+                (unsigned)hs.card_wait_max_ms, (unsigned)hs.fdc_waits, (unsigned)hs.card_during_fdc, (unsigned)hs.paced,
+                (unsigned)hs.guard_reads, hs.stopped ? "; CARD ACCESS STOPPED" : "");
+        isa8888_share_close(isa.share);
+        isa.share = NULL;
+        delete isa.share_mx;
+        isa.share_mx = NULL;
+    }
     if (isa.backend_open && isa.sim) {
         isa8888_sim_stats ss;
         isa8888_sim_get_stats(&isa.be, &ss);
@@ -739,33 +768,70 @@ static void isa8888_atexit(void) {
     isa8888_close_bridge();
 }
 
-/* floppy = true: the floppy drive behind another ISA8888, next to the card.
-   The two must be different ISA8888s: one driver handle owns a card at a time,
-   and the floppy's DMA channel 2 is allowed only where a floppy controller is
-   fitted.  Checked here before anything is opened for use (no bus cycle).  A
-   floppy that cannot start never keeps the card from starting. */
-static void isa8888_start_floppy_too(Section_prop *section, const std::string &slot, const std::string &fdc_slot) {
+/* floppy = true: the floppy drive next to the card, behind another ISA8888 or,
+   for a GUS, behind the same one.  Checked here before anything is opened for
+   use (no bus cycle).  A floppy that cannot start never keeps the card from
+   starting.  true = it is on the card's own ISA8888: isa8888_share_start
+   starts it once the driver is open.  Not for the other cards: a Sound Blaster
+   session keeps its DMA channel armed from start to end, and an NE2000 must
+   have no config cycle, which every floppy DMA needs. */
+static bool isa8888_start_floppy_too(Section_prop *section, int kind, const std::string &slot, const std::string &fdc_slot) {
 #ifndef ISA8888_NO_DRIVER
     if (std::string(section->Get_string("backend")) != "sim") {
         isa8888_card_id main_id, fdc_id;
         char err[400] = "";
         if (fdc_slot.empty()) {
             ISA8888_FDC_Refuse("floppy = true needs fdc slot: which ISA8888 has the floppy controller (28.1, asm1083, ...)");
-            return;
+            return false;
         }
         if (isa8888_win32_find_card(fdc_slot.c_str(), &fdc_id, err, sizeof(err)) != 0) {
             ISA8888_FDC_Refuse(err);
-            return;
+            return false;
         }
         /* a bad slot for the card itself is reported when the card is opened */
         if (isa8888_win32_find_card(slot.c_str(), &main_id, NULL, 0) == 0 && main_id.number == fdc_id.number) {
-            ISA8888_FDC_Refuse("slot and fdc slot name the same ISA8888: the floppy needs its own");
-            return;
+            if (kind == ISA8888_CARD_GUS) return true;
+            ISA8888_FDC_Refuse("slot and fdc slot name the same ISA8888: that works with card=gus only, this card needs its own");
+            return false;
         }
     }
 #endif
-    (void)slot;
+    (void)slot; (void)kind;
     ISA8888_FDC_Start(section, fdc_slot.c_str());
+    return false;
+}
+
+static void share_lock(void *m) { ((std::mutex *)m)->lock(); }
+static void share_unlock(void *m) { ((std::mutex *)m)->unlock(); }
+
+/* The floppy controller on the card's own ISA8888: splits the open driver in
+   two, one side for the bridge (card) and one for the floppy reader.  false:
+   no floppy (ISAFLOP says why), and the card has the driver to itself. */
+static bool isa8888_share_start(Section_prop *section, isa8888_backend *card) {
+    std::string why;
+    char err[200] = "";
+    isa8888_backend side;
+    isa8888_share_opts o;
+    const unsigned base = ISA8888_FDC_Window(section, &isa.be, why);
+    if (base == 0) {
+        ISA8888_FDC_Refuse(why.c_str());
+        return false;
+    }
+    memset(&o, 0, sizeof(o));
+    o.fdc_base = (uint16_t)base;
+    o.lock_ctx = isa.share_mx = new std::mutex;
+    o.lock = share_lock;
+    o.unlock = share_unlock;
+    if (isa8888_share_open(&isa.share, &isa.be, &o, card, &side, err, sizeof(err)) != 0) {
+        ISA8888_FDC_Refuse(err);
+        delete isa.share_mx;
+        isa.share_mx = NULL;
+        return false;
+    }
+    trace_line("the floppy controller shares this ISA8888: DMA in turn");
+    LOG_MSG("ISA8888: the PicoGUS and the floppy controller share this ISA8888: their DMA runs in turn");
+    ISA8888_FDC_Start(section, "", &side, base);
+    return true;
 }
 
 static void isa8888_start(Section *sec) {
@@ -780,13 +846,12 @@ static void isa8888_start(Section *sec) {
         ISA8888_FDC_Start(section, fdc_slot.empty() ? slot.c_str() : fdc_slot.c_str());
         return;
     }
-    if (section->Get_bool("floppy"))
-        isa8888_start_floppy_too(section, slot, fdc_slot);
     int kind = ISA8888_CARD_GENERIC;
     if (card == "gus") kind = ISA8888_CARD_GUS;
     else if (card == "sb") kind = ISA8888_CARD_SB;
     else if (card == "ne2k") kind = ISA8888_CARD_NE2K;
     else if (card != "generic") LOG_MSG("ISA8888: unknown card '%s', using generic", card.c_str());
+    const bool share = section->Get_bool("floppy") && isa8888_start_floppy_too(section, kind, slot, fdc_slot);
 
     isa8888_config_defaults(&isa.cfg, kind);
     const unsigned base = (unsigned)section->Get_hex("base");
@@ -911,6 +976,7 @@ static void isa8888_start(Section *sec) {
     trace_line(kind == ISA8888_CARD_NE2K ? "opening the it8888vdma driver (NE2000: no config cycles)" : "opening the it8888vdma driver");
     if (isa8888_win32_open_named(&isa.be, slot.c_str(), kind == ISA8888_CARD_NE2K, err, sizeof(err)) != 0) {
         LOG_MSG("ISA8888: %s. Bridge not started.", err);
+        if (share) ISA8888_FDC_Refuse(err);
         return;
     }
     isa.backend_open = true;
@@ -1051,8 +1117,10 @@ static void isa8888_start(Section *sec) {
     host.job_done = host_job_done;
     if (kind == ISA8888_CARD_GUS && isa.cfg.gus_async && isa.cfg.gus_upload_ddma && isa.cfg.dma >= 0) upl_start();
 
+    isa8888_backend be = isa.be;
+    if (share) isa8888_share_start(section, &be);
     trace_line("creating the bridge (allocates the DMA buffer if DMA is on)");
-    isa.br = isa8888_create(&isa.cfg, &isa.be, &host);
+    isa.br = isa8888_create(&isa.cfg, &be, &host);
     if (isa.br == NULL) {
         LOG_MSG("ISA8888: could not create the bridge");
         upl_stop();
@@ -1144,7 +1212,8 @@ void ISA8888_AddConfigSection(void) {
 
     Pbool = secprop->Add_bool("floppy", Property::Changeable::OnlyAtStart, false);
     Pbool->Set_help("With a card other than fdc: also the real floppy drive as A:, from a floppy controller\n"
-                    "behind a second ISA8888 (fdc slot). The fdc ... settings apply.");
+                    "behind the ISA8888 that fdc slot names: a second one or, with card=gus, the card's own\n"
+                    "(both on one backplane). The fdc ... settings apply.");
 
     Phex = secprop->Add_hex("base", Property::Changeable::OnlyAtStart, 0);
     Phex->Set_help("Base port the guest uses for the card (0 = 240 for gus, 220 for sb, 300 for ne2k).");

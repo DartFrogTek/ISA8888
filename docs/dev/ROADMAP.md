@@ -122,6 +122,7 @@ Added 2026-12-22.
 **Still to do:**
 
 - Doom sound effects on the PicoGUS came slightly late at times, because DOSBox-X waited about 4 ms for each DMA upload, about 83 times a second. Since 2026-12-23 the game runs on during an upload (`gus upload background`): DOSBox-X is typically 6 ms behind in Doom instead of 20 ms, and at worst 90 ms instead of 110 ms ([numbers](../isa8888/dosbox-x.md#picogus-uploads-while-the-game-runs)). Left: what causes the remaining delays, for example the card reads that still wait for an upload's end.
+- Two cards on one ISA8888, through a backplane. On 2026-12-23 a floppy controller and a PicoGUS each passed with the other one on the bus, and then both in one run ([how to](../isa8888/testbed.md#two-cards-on-one-isa8888)). DOSBox-X with both on the same ISA8888 passed the same day: Doom, Scream Tracker during floppy reads, and DMA uploads through a whole disk read. Low priority, when there is time: an upload that comes during a floppy track makes all of DOSBox-X wait for the track's end (0.34 s on average), which few programs will meet; see if only the upload can wait ([how to](../isa8888/dosbox-x.md#both-cards-on-one-isa8888)).
 - Two cards with guest ports in one DOSBox-X, for example a sound card and the NE2000. The bridge runs one today; the floppy is the exception, because its card needs no guest ports.
 - Two cards behind one bridge or root port: that bridge needs one I/O window that covers both port blocks.
 - Two cards behind one root port with automatic ASPM: each would switch the same port.

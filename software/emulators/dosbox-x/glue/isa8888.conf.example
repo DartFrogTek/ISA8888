@@ -63,3 +63,6 @@ gus = false
 # slot          = it8893   # the ISA8888 with the sound or network card
 # floppy        = true
 # fdc slot      = asm1083  # the ISA8888 with the floppy controller
+#
+# With card = gus both can name one ISA8888 (two cards on a backplane):
+# dev_gus_doom.ps1 -Slot asm1083 -FloppySlot asm1083 sets it up.

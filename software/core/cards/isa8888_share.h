@@ -1,0 +1,66 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ISA8888_SHARE_H
+#define ISA8888_SHARE_H
+/* One ISA8888 that carries two cards (a backplane): a card the bridge core
+   (isa8888_bridge) passes to the emulator, and a floppy controller that
+   isa8888_floppy reads.  Both run on one backend, from different threads.
+   This module makes two backends from it, one for each, and keeps the rules:
+
+   - One armed DMA channel at a time.  An arm waits for its turn; the turn ends
+     with the finish.  The floppy has it for one track read (0.2-0.4 s), the
+     card for one upload.  Whoever waits is next.
+   - During the card's upload the floppy's port accesses wait, so only the
+     bridge's own check for the end reaches the bus.
+   - During the floppy's DMA the card's ports go on, at least `pace_us` apart
+     (behind an ASM1083, back to back port reads during floppy DMA twice took
+     about 40 ms).  Between the arm and the end of the FDC command they wait.
+   - No card access lands inside an arm or a finish, and the access before
+     either is a read of the FDC's MSR when the other side wrote last (driver
+     rule 6).
+   - Each side has its own part of the 64 KB DMA buffer: the card the start,
+     the floppy the last ISA8888_SHARE_FDC_BUF bytes.
+   - A stop by either side stops both.
+
+   Time the floppy side spends waiting is left out of its clock, so the
+   floppy's check for slow accesses does not count it. */
+#include "isa8888_bridge.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ISA8888_SHARE_FDC_BUF 9216u /* 18 sectors, a whole track side */
+
+typedef struct isa8888_share_opts {
+  uint16_t fdc_base;     /* the FDC's real base port, e.g. 87F0h */
+  uint32_t pace_us;      /* 0 = 20 */
+  /* a plain (not recursive) mutex, valid until isa8888_share_close */
+  void *lock_ctx;
+  void (*lock)(void *ctx);
+  void (*unlock)(void *ctx);
+} isa8888_share_opts;
+
+typedef struct isa8888_share_stats {
+  uint32_t card_turns, fdc_turns;        /* DMA transfers of each side */
+  uint32_t card_waits, card_wait_max_ms; /* card uploads that waited for the floppy */
+  uint64_t card_wait_ms;
+  uint32_t fdc_waits;                    /* floppy accesses and arms that waited for an upload */
+  uint32_t card_during_fdc;              /* card port accesses while a track came in */
+  uint32_t paced;                        /* ... of them held back for pace_us */
+  uint32_t guard_reads;                  /* MSR reads added before an arm or a finish */
+  int stopped;
+} isa8888_share_stats;
+
+typedef struct isa8888_share isa8888_share;
+
+/* `raw` is copied; its owner closes it after isa8888_share_close.  Allocates
+   the DMA buffer.  0 = ok, -1 and the reason in err. */
+int isa8888_share_open(isa8888_share **sh, const isa8888_backend *raw, const isa8888_share_opts *o,
+                       isa8888_backend *card, isa8888_backend *fdc, char *err, size_t errlen);
+/* After the bridge and the floppy reader are gone. */
+void isa8888_share_close(isa8888_share *sh);
+void isa8888_share_get_stats(isa8888_share *sh, isa8888_share_stats *st);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
