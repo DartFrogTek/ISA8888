@@ -33,10 +33,21 @@ static void note(uint16_t p)
   if (fdc_armed && p < 0x8700u && last_end && t - last_end < min_gap)
     min_gap = t - last_end;
 }
+/* a third card at 8300h: 32 bytes of memory, never touched while the card's DMA runs */
+static uint8_t nic[32];
+static int card_armed;
+static unsigned nic_n, nic_bad;
+static int is_nic(uint16_t p) { return p >= 0x8300u && p < 0x8320u; }
+static void nic_note(void)
+{
+  ++nic_n;
+  if (__atomic_load_n(&card_armed, __ATOMIC_SEQ_CST)) ++nic_bad;
+}
 static int r_rd(void *c, uint16_t p, uint8_t *v)
 {
   int rc;
   note(p);
+  if (is_nic(p)) { nic_note(); *v = nic[p & 31]; last_end = sim.now_us(c); return 0; }
   rc = sim.port_read(c, p, v);
   last_end = sim.now_us(c);
   return rc;
@@ -45,6 +56,7 @@ static int r_wr(void *c, uint16_t p, uint8_t v)
 {
   int rc;
   note(p);
+  if (is_nic(p)) { nic_note(); nic[p & 31] = v; last_end = sim.now_us(c); return 0; }
   rc = sim.port_write(c, p, v);
   last_end = sim.now_us(c);
   return rc;
@@ -70,11 +82,18 @@ static int r_arm(void *c, unsigned ch, uint32_t off, uint32_t n, uint64_t dl)
   fdc_armed = rc == 0;
   return rc;
 }
+static int r_arm_start(void *c, unsigned ch, uint32_t n, uint64_t dl)
+{
+  int rc = sim.ddma_arm_start(c, ch, n, dl);
+  if (rc == 0) __atomic_store_n(&card_armed, 1, __ATOMIC_SEQ_CST);
+  return rc;
+}
 static int fin_dead;
 static int r_fin(void *c, int *gone)
 {
   int rc = sim.ddma_finish(c, gone);
   fdc_armed = 0;
+  __atomic_store_n(&card_armed, 0, __ATOMIC_SEQ_CST);
   if (fin_dead) { *gone = 1; return -1; }
   return rc;
 }
@@ -89,7 +108,7 @@ static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static void lock_(void *c) { pthread_mutex_lock((pthread_mutex_t *)c); }
 static void unlock_(void *c) { pthread_mutex_unlock((pthread_mutex_t *)c); }
 
-static isa8888_backend raw, card, fdc;
+static isa8888_backend raw, card, fdc, net;
 static isa8888_share *sh;
 
 static int open_all(int real_time, uint32_t slow_at)
@@ -102,12 +121,14 @@ static int open_all(int real_time, uint32_t slow_at)
   if (isa8888_fdc_sim_open(&sim, &so, err, sizeof(err))) { printf("  sim: %s\n", err); ++fails; return -1; }
   raw = sim;
   raw.port_read = r_rd; raw.port_write = r_wr; raw.port_write16 = r_wr16; raw.port_batch = r_batch;
-  raw.ddma_arm_read = r_arm; raw.ddma_finish = r_fin;
+  raw.ddma_arm_read = r_arm; raw.ddma_arm_start = r_arm_start; raw.ddma_finish = r_fin;
   raw.spin_us = real_time ? r_spin : NULL;
   last_end = 0; min_gap = 1000000; fdc_armed = 0; batches = wide = 0; fin_dead = 0;
+  card_armed = 0; nic_n = nic_bad = 0;
   memset(&o, 0, sizeof(o));
   o.fdc_base = 0x87F0; o.lock_ctx = &mx; o.lock = lock_; o.unlock = unlock_;
   if (isa8888_share_open(&sh, &raw, &o, &card, &fdc, err, sizeof(err))) { printf("  share: %s\n", err); ++fails; return -1; }
+  isa8888_share_net(sh, &net);
   return 0;
 }
 static void close_all(void) { isa8888_share_close(sh); isa8888_fdc_sim_close(&sim); }
@@ -194,6 +215,8 @@ static uint8_t peek(isa8888_bridge *br, uint32_t a)
   return isa8888_io_read(br, 0x347);
 }
 
+static unsigned busy_long;
+
 /* A game with 512-byte uploads and register traffic, while a disk is read. */
 static void test_threads(int async)
 {
@@ -205,7 +228,7 @@ static void test_threads(int async)
   isa8888_share_stats ss;
   isa8888_stats bs;
   pthread_t ft;
-  unsigned ups = 0, i, bad = 0;
+  unsigned ups = 0, i, bad = 0, busy = 0;
   if (open_all(1, 0)) return;
   f = floppy_new();
   isa8888_config_defaults(&cfg, ISA8888_CARD_GUS);
@@ -235,6 +258,15 @@ static void test_threads(int async)
       isa8888_io_write(br, 0x342, (uint8_t)i);
       gf1(br, 0x09, (uint16_t)(ups * 16u));
       isa8888_tick(br);
+      /* the network card: its polls are left out during an upload, a program's accesses wait */
+      if (net.busy(net.ctx)) ++busy;
+      if (!net.busy(net.ctx) || i == 3) {
+        uint8_t v = 0;
+        uint64_t t0 = net.now_us(net.ctx);
+        CHECK(net.port_write(net.ctx, (uint16_t)(0x8300 + i), (uint8_t)(ups + i)) == 0);
+        CHECK(net.port_read(net.ctx, (uint16_t)(0x8300 + i), &v) == 0 && v == (uint8_t)(ups + i));
+        if (net.now_us(net.ctx) - t0 > 3000u) ++busy_long;
+      }
       raw.sleep_ms(raw.ctx, 1);
     }
     isa8888_io_read(br, 0x246);
@@ -253,6 +285,11 @@ static void test_threads(int async)
   printf("  share, %s: %u uploads (%u waited for the floppy, longest %u ms), %u track reads, %u card accesses during them "
          "(%u paced, smallest gap %u us), %u floppy accesses waited, %u guard reads\n", async ? "uploads in the background" : "game waits",
          ups, ss.card_waits, ss.card_wait_max_ms, ss.fdc_turns, ss.card_during_fdc, ss.paced, (unsigned)min_gap, ss.fdc_waits, ss.guard_reads);
+  printf("  third card: %u accesses (%u during floppy DMA, %u waited for an upload), %u polls left out, %u of them slow by its own clock\n",
+         ss.net_accesses, ss.net_during_fdc, ss.net_waits, busy, busy_long);
+  CHECK(nic_n == ss.net_accesses && nic_bad == 0 && ss.net_during_fdc > 0);
+  CHECK(!async || (ss.net_waits > 0 && busy > 0));
+  CHECK(busy_long * 20u <= ss.net_accesses);
   CHECK(fl_bad == 0 && bad == 0);
   CHECK(st.rule_breaks == 0 && st.accesses_after_stop == 0 && !st.stopped && !ss.stopped);
   CHECK(bs.ddma_arms == ups && bs.ddma_fallbacks == 0 && bs.ddma_timeouts == 0 && ss.card_turns == ups);
@@ -306,6 +343,7 @@ int main(int ac, char **av)
     /* a stop from one side stops both */
     card.stop_all(card.ctx);
     CHECK(fdc.port_read(fdc.ctx, 0x87F4, &v) == -1 && card.port_read(card.ctx, 0x8246, &v) == -1);
+    CHECK(net.port_read(net.ctx, 0x8300, &v) == -1 && net.port_write(net.ctx, 0x8300, 0) == -1 && !net.busy(net.ctx));
     CHECK(card.ddma_arm_start(card.ctx, 1, 512, 0) == -1 && fdc.ddma_arm_read(fdc.ctx, 2, 0, 512, 0) == -1);
     isa8888_fdc_sim_get_stats(&sim, &st);
     CHECK(st.stopped && st.accesses_after_stop == 0);

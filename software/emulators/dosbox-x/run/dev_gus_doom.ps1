@@ -21,6 +21,8 @@
 #   .\dev_gus_doom.ps1 -Slot it8893 -FloppySlot asm1083   # and the real floppy as A:, on a second ISA8888
 #   .\dev_gus_doom.ps1 -Slot asm1083 -FloppySlot asm1083  # the same with both cards on ONE ISA8888 (a backplane)
 #   .\dev_gus_doom.ps1 -App gusflop -Slot asm1083 -FloppySlot asm1083  # test: sound DMA while a 360K disk is read (a minute or two, closes by itself)
+#   .\dev_gus_doom.ps1 -App gusflop -Net -Slot asm1083 -FloppySlot asm1083  # the same test with network traffic too: an NE2000 on the same backplane, its cable in
+#   .\dev_gus_doom.ps1 -Net -Slot asm1083 -FloppySlot asm1083  # Doom or -App, with that NE2000 and its packet driver (INT 60h, IRQ 3)
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
@@ -64,6 +66,7 @@ param(
     [switch]$NoPioWord,     # gus pio word=false: two byte writes per DRAM address
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [string]$FloppySlot = "",  # also the real floppy as A:, on this ISA8888 (e.g. asm1083): another one, or the same as -Slot when both cards are on its backplane
+    [switch]$Net,           # with -FloppySlot the same as -Slot: also an NE2000 at 300h on that backplane, packet driver loaded
     [switch]$KeepAspm,      # do not turn the root port's ASPM off
     [switch]$KeepGameConfig, # -App duke3d/rott: leave the game's sound config as it is (default: set it to UltraSound)
     [switch]$ReportOnly,    # only write the report from the existing isa8888.log and trace.txt (runs nothing)
@@ -86,6 +89,7 @@ $trace  = Join-Path $t "trace.txt"
 $log    = Join-Path $t "isa8888.log"
 $report = Join-Path $t $(if ($ReportOnly -or $SetupOnly) { "report-only.txt" } else { "last-report.txt" })  # -ReportOnly and -SetupOnly never replace the last run's report
 $doomDir = Join-Path $t "doom"            # mounted as C: in the guest
+$netDir = Join-Path $t "net"               # -Net: N: in the guest
 $ultra  = Join-Path $doomDir "ULTRASND"    # C:\ULTRASND in the guest
 
 $out = New-Object System.Collections.Generic.List[string]
@@ -182,6 +186,11 @@ if ($FloppySlot -and $Emulated) { Say "-FloppySlot needs the bridge: leave out -
 # Both cards on one ISA8888: the card setup opens a window for each.
 $share = $false
 if ($FloppySlot) { $share = $(if ($DryRun) { $FloppySlot -eq $Slot } else { Test-IsaSameCard $ctl $FloppySlot $isa }) }
+if ($Net) {
+    if (-not $share) { Say "-Net is for all three cards on one ISA8888: name it twice, for example -Slot asm1083 -FloppySlot asm1083."; Finish }
+    $lack = @(@("NE2000.COM") + $(if ($App -eq "gusflop") { @("DHCP.EXE") } else { @() }) | Where-Object { -not (Test-Path (Join-Path $netDir $_)) })
+    if ($lack.Count) { Say "-Net needs $($lack -join ' and ') in ${netDir}."; if (-not $DryRun) { Finish } }
+}
 if ($share -and -not $DryRun) { $no = Test-IsaBothChannels $ctl $isa; if ($no) { Say $no; Finish } }
 
 # Card setup, once per boot.
@@ -207,8 +216,13 @@ if ($done -and $share -and $markWhat -eq "gus") {
     Say "One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this again."
     Finish
 }
+if ($done -and $Net -and $markWhat -ne "fdc+gus+net") {
+    Say "This boot was set up for '$markWhat': there is no window for the network card next to the other two."
+    Say "One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this again."
+    Finish
+}
 # "fdc+gus" (one_card.ps1, or this script with both on one ISA8888) has the GUS windows too
-if ($done -and $markWhat -notin @("gus", "fdc+gus") -and -not $Emulated) {
+if ($done -and $markWhat -notin @("gus", "fdc+gus", "fdc+gus+net") -and -not $Emulated) {
     Say "This boot was set up by $(if ($markWhat -eq 'sb') { 'dev_sb_setup.ps1 (Sound Blaster mode)' } else { 'pgus_set_sb_mode_safe.ps1 (card mode switch)' }), not for GUS."
     Say "No real-card GUS run this boot: shut down, power off fully, and boot again (-Emulated still works)."
     Finish
@@ -307,6 +321,7 @@ if ($Emulated) {
     Ctl @("cfgwrite", "0x60", "4", (Win "e4" 0x240)) | Out-Null
     if ($share) {   # as one_card.ps1 (passed on 2026-12-23): cfg64 for the floppy controller, 3F0h-3F7h
         Ctl @("window", "0x64", (P 0x7F0), "8") | Out-Null
+        if ($Net) { Ctl @("window", "0x68", (P 0x300), "32") | Out-Null }   # the NE2000, 300h-31Fh
         Ctl @("dma-alloc-low", "65536") | Out-Null
     }
     $st = Ctl @("in", (P 0x246), "1")
@@ -315,7 +330,13 @@ if ($Emulated) {
         if ([Convert]::ToInt32($Matches[1], 16) -eq 0xFF) {
             Say "GUS status port reads 0xFF: the card is not answering. Stopping."; Finish
         }
-        Set-IsaMark $isa $boot $(if ($share) { "fdc+gus" } else { "gus" })
+        Set-IsaMark $isa $boot $(if ($Net) { "fdc+gus+net" } elseif ($share) { "fdc+gus" } else { "gus" })
+        if ($Net) {
+            $st = Ctl @("in", (P 0x300), "1")
+            if ($st -match "=0x([0-9a-fA-F]+)" -and [Convert]::ToInt32($Matches[1], 16) -eq 0xFF) {
+                Say "The network card's command register reads 0xFF: it is not answering at 300h. Stopping."; Finish
+            }
+        }
     }
 }
 
@@ -442,6 +463,18 @@ if ($Emulated) {} elseif ($NoPioWord) { $dbArgs += @("-set", "isa8888 gus pio wo
 else { $dbArgs += @("-set", "isa8888 gus pio word=true"); Say "16-bit address writes on (default)" }
 if ($MaxUploads -gt 0) { $dbArgs += @("-set", "isa8888 gus dma max uploads=$MaxUploads") }
 $dbArgs += $floppyArgs
+if ($Net) {
+    # mTCP's config file.  DHCP.EXE rewrites it, and a power-off just after that can leave it as zero bytes.
+    $mcfg = Join-Path $netDir "MTCP.CFG"
+    if (-not $DryRun -and -not ((Test-Path $mcfg) -and (Select-String -Path $mcfg -Pattern '^\s*PACKETINT\s' -Quiet))) {
+        [IO.File]::WriteAllText($mcfg, "PACKETINT 0x60`r`nHOSTNAME DOSBOX`r`n")
+        Say "MTCP.CFG had no PACKETINT line (missing or damaged): wrote a new one."
+    }
+    # mTCP's PING never ends with the DOS idle API on (conf\ne2k.conf)
+    $dbArgs += @("-set", "isa8888 net=true", "-set", "ne2000 ne2000=false", "-set", "dos dos idle api=false",
+                 "-c", "mount n $netDir", "-c", "SET MTCPCFG=N:\MTCP.CFG", "-c", "N:\NE2000 0x60 3 0x300")
+    Say "The NE2000 on the same ISA8888: 300h, IRQ 3, packet driver at INT 60h; N: = $netDir (mTCP)."
+}
 if ($Music) { $dbArgs += @("-c", "SET ULTRADIR=C:\ULTRASND") }
 if ($App) {
     # The program's folder is D: (C: stays the Doom folder from gus-doom.conf).
@@ -458,8 +491,10 @@ if ($App) {
         "gusflop" {
             if (-not $FloppySlot) { Say "-App gusflop reads the real floppy: name its ISA8888 with -FloppySlot."; Finish }
             $appCmd = @("GUSFLOP", "exit")
-            if (-not $DryRun) { Remove-Item (Join-Path $appDir "RESULT.TXT") -ErrorAction SilentlyContinue }
+            if ($Net) { $appCmd = @("N:\DHCP > DHCP.TXT", "GUSFLOP N:\MTCP.CFG", "exit") }
+            if (-not $DryRun) { "RESULT.TXT", "DHCP.TXT" | ForEach-Object { Remove-Item (Join-Path $appDir $_) -ErrorAction SilentlyContinue } }
             Say "GUSFLOP: reads a 360K disk in A: twice, the second time with DMA uploads to the GUS 91 times a second, and checks every track and upload."
+            if ($Net) { Say "With -Net: DHCP first, then ten 1000-byte pings a second to the gateway during the second read, every byte compared." }
         }
         "st3" {
             $appCmd = "ST3 -s2 -a240"
@@ -539,6 +574,13 @@ if ($App -eq "gusflop") {
     Say ""
     Say $rt
     if ($share) { Say "Uploads that came during a floppy DMA and waited for it: $w" }
+    if ($Net) {
+        $dt = Join-Path $appDir "DHCP.TXT"
+        if ($rt -notlike "GUSFLOP: PASS*" -and (Test-Path $dt)) { Say "DHCP said:"; Get-Content $dt | Where-Object { $_.Trim() } | ForEach-Object { Say "  $_" } }
+        $nf = $(if ($lt -match '(\d+) network accesses while the floppy') { [int]$Matches[1] } else { 0 })
+        Say "Network card accesses while the floppy's DMA ran: $nf"
+        if ($nf -eq 0 -or $rt -notmatch ', pings [1-9]') { if ($rt -like "GUSFLOP: PASS*") { $rt = "no network traffic: $rt" } }
+    }
     $ok = $rt -like "GUSFLOP: PASS*" -and $lt -notmatch 'CARD ACCESS STOPPED|bridge disabled' -and (-not $share -or $w -gt 0)
     Say "RESULT: $(if ($ok) { 'PASS' } else { 'FAIL' })"
 }

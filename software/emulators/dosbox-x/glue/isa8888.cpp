@@ -89,6 +89,17 @@ static struct {
     uint32_t stall_ms, stall_every_ms, stalls; double stall_last;
 } isa;
 
+/* net = true: an NE2000 on the PicoGUS's ISA8888, next to it and the floppy.
+   A bridge of its own on the share's third view; driven by the emulator's
+   thread only. */
+static struct {
+    isa8888_bridge *br = NULL;
+    isa8888_config cfg;
+    int irq_poll_us = 0;
+    IO_ReadHandleObject rd;
+    IO_WriteHandleObject wr;
+} isanet;
+
 /* ---- emulator side of the bridge ---- */
 
 static void trace_line(const char *msg, bool commit);
@@ -414,6 +425,29 @@ static void isa8888_port_write(Bitu port, Bitu val, Bitu iolen) {
 
 }
 
+static Bitu isa8888_net_read(Bitu port, Bitu iolen) {
+    if (!isanet.br) return iolen == 2 ? 0xFFFF : 0xFF;
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "NET in  %03X w%u ...", (unsigned)port, (unsigned)iolen); trace_line(m, false); }
+    const Bitu v = iolen == 2 ? (Bitu)isa8888_io_read16(isanet.br, (uint16_t)port) : (Bitu)isa8888_io_read(isanet.br, (uint16_t)port);
+    if (isa.trace_io) { sprintf(m, "NET in  %03X = %0*X", (unsigned)port, iolen == 2 ? 4 : 2, (unsigned)v); trace_line(m, false); }
+    return v;
+}
+
+static void isa8888_net_write(Bitu port, Bitu val, Bitu iolen) {
+    if (!isanet.br) return;
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "NET out %03X w%u = %0*X ...", (unsigned)port, (unsigned)iolen, iolen == 2 ? 4 : 2, (unsigned)val); trace_line(m, false); }
+    if (iolen == 2) isa8888_io_write16(isanet.br, (uint16_t)port, (uint16_t)val);
+    else isa8888_io_write(isanet.br, (uint16_t)port, (uint8_t)val);
+}
+
+static void isa8888_net_poll_event(Bitu /*val*/) {
+    if (!isanet.br || isanet.irq_poll_us <= 0) return;
+    isa8888_poll_irq(isanet.br);
+    PIC_AddEvent(isa8888_net_poll_event, (double)isanet.irq_poll_us / 1000.0);
+}
+
 static void isa8888_dma_callback(DmaChannel *chan, DMAEvent event) {
     if (!isa.br) return;
     if (event == DMA_MASKED)
@@ -507,6 +541,7 @@ static void isa8888_tick_handler(void) {
         }
     }
     isa8888_tick(isa.br);
+    if (isanet.br) isa8888_tick(isanet.br);
     if (!isa.dead_reported && isa8888_is_dead(isa.br)) {
         isa.dead_reported = true;
         LOG_MSG("ISA8888: bridge disabled. Close DOSBox-X and reboot before using the card again.");
@@ -516,7 +551,7 @@ static void isa8888_tick_handler(void) {
         isa8888_share_get_stats(isa.share, &hs);
         if (hs.stopped) {
             isa.dead_reported = true;
-            LOG_MSG("ISA8888: all card access stopped, for the PicoGUS and the floppy (a slow or refused access, see the lines above). "
+            LOG_MSG("ISA8888: all card access stopped, for every card on this ISA8888 (a slow or refused access, see the lines above). "
                     "Close DOSBox-X and power the PC off at the wall for 30 s before using the cards again.");
         }
     }
@@ -528,6 +563,9 @@ static void isa8888_close_bridge(void);
 static void isa8888_stop(void) {
     ISA8888_FDC_Stop();
     PIC_RemoveEvents(isa8888_poll_event);
+    PIC_RemoveEvents(isa8888_net_poll_event);
+    isanet.rd.Uninstall();
+    isanet.wr.Uninstall();
     if (isa.tick_added) {
         TIMER_DelTickHandler(isa8888_tick_handler);
         isa.tick_added = false;
@@ -547,7 +585,23 @@ static void isa8888_stop(void) {
 /* The bridge's own shutdown: exit report, isa8888_destroy (the ring exit and
    the DDMA finish), backend close, trace.  No DOSBox-X structure is touched,
    so it also runs from the atexit handler below. */
+static void isa8888_net_report(const isa8888_bridge *br, const isa8888_stats &st) {
+    LOG_MSG("ISA8888: NE2000 (%s): %llu 16-bit data port reads, %llu writes; %u ISR polls by the bridge (%u skipped: guest on page 1-3), %u resets; slowest port access %u us",
+            isa8888_ne_8bit(br) ? "8-bit slot" : "16-bit slot",
+            (unsigned long long)st.ne_word_reads, (unsigned long long)st.ne_word_writes,
+            (unsigned)st.ne_isr_polls, (unsigned)st.ne_poll_skips, (unsigned)st.ne_resets, (unsigned)st.io_us_max);
+}
+
 static void isa8888_close_bridge(void) {
+    if (isanet.br) {
+        isa8888_stats st;
+        isa8888_get_stats(isanet.br, &st);
+        LOG_MSG("ISA8888: network card: %llu port reads, %llu port writes, %u IRQs raised to the guest",
+                (unsigned long long)st.port_reads, (unsigned long long)st.port_writes, (unsigned)st.irqs_raised);
+        isa8888_net_report(isanet.br, st);
+        isa8888_destroy(isanet.br); /* stops the NIC */
+        isanet.br = NULL;
+    }
     if (isa.share) ISA8888_FDC_Stop(); /* from atexit it can still be open: it uses isa.be */
     if (isa.br) {
         isa8888_stats st;
@@ -558,10 +612,7 @@ static void isa8888_close_bridge(void) {
                 (unsigned)st.ddma_arms, (unsigned long long)st.dma_bytes, (unsigned)st.ddma_timeouts,
                 (unsigned)st.ddma_fallbacks, (unsigned)st.gus_skips,
                 (unsigned)st.irqs_raised, isa.sim ? 0u : (unsigned)isa8888_win32_watchdog_count(&isa.be));
-        if (isa.cfg.card == ISA8888_CARD_NE2K)
-            LOG_MSG("ISA8888: NE2000: %llu 16-bit data port reads, %llu writes; %u ISR polls by the bridge (%u skipped: guest on page 1-3), %u resets; slowest port access %u us",
-                    (unsigned long long)st.ne_word_reads, (unsigned long long)st.ne_word_writes,
-                    (unsigned)st.ne_isr_polls, (unsigned)st.ne_poll_skips, (unsigned)st.ne_resets, (unsigned)st.io_us_max);
+        if (isa.cfg.card == ISA8888_CARD_NE2K) isa8888_net_report(isa.br, st);
         if (st.watch_samples)
             LOG_MSG("ISA8888: GUS voice watch: %u positions read, %u found a voice over 1 KB past its end",
                     (unsigned)st.watch_samples, (unsigned)st.watch_escapes);
@@ -694,6 +745,9 @@ static void isa8888_close_bridge(void) {
                 (unsigned)hs.card_turns, (unsigned)hs.fdc_turns, (unsigned)hs.card_waits, (unsigned long long)hs.card_wait_ms,
                 (unsigned)hs.card_wait_max_ms, (unsigned)hs.fdc_waits, (unsigned)hs.card_during_fdc, (unsigned)hs.paced,
                 (unsigned)hs.guard_reads, hs.stopped ? "; CARD ACCESS STOPPED" : "");
+        if (hs.net_accesses)
+            LOG_MSG("ISA8888: the network card on the same ISA8888: %u port accesses, %u network accesses while the floppy's DMA ran, %u waited for a PicoGUS upload",
+                    (unsigned)hs.net_accesses, (unsigned)hs.net_during_fdc, (unsigned)hs.net_waits);
         isa8888_share_close(isa.share);
         isa.share = NULL;
         delete isa.share_mx;
@@ -834,6 +888,58 @@ static bool isa8888_share_start(Section_prop *section, isa8888_backend *card) {
     return true;
 }
 
+static uint16_t isa8888_net_port(Section_prop *section, const char *name, unsigned dflt) {
+    const unsigned v = (unsigned)section->Get_hex(name);
+    return (uint16_t)(v ? v : dflt);
+}
+
+/* net = true, after isa8888_share_start: the NE2000 through the share's third
+   view.  Its window is cfg68.  Without one the other two run on. */
+static void isa8888_net_start(Section_prop *section, uint16_t alias, const isa8888_host &host) {
+    char ports[32];
+    uint32_t c68 = 0;
+    isa8888_backend be;
+    isa8888_config_defaults(&isanet.cfg, ISA8888_CARD_NE2K);
+    isanet.cfg.base = isa8888_net_port(section, "net base", 0x300);
+    isanet.cfg.irq = section->Get_int("net irq");
+    isanet.cfg.dma = -1;
+    isanet.cfg.status_poll_ticks = 1;
+    const std::string nb = section->Get_string("ne2k bus");
+    isanet.cfg.ne_bus = nb == "8" ? 8 : nb == "16" ? 16 : 0;
+    if (isanet.cfg.irq == isa.cfg.irq) {
+        LOG_MSG("ISA8888: net irq and irq are both %d: each card needs its own. No network card.", isanet.cfg.irq);
+        return;
+    }
+    if (isa8888_win32_cfg_read(&isa.be, 0x68, &c68) != 0 ||
+        !isa8888_cfg_pos_matches(c68, (uint16_t)(alias + isanet.cfg.base), 5)) {
+        LOG_MSG("ISA8888: the network card's window is not open (cfg68 = %08X, not E500%04X): set all three cards up once this boot "
+                "(dev_gus_doom.ps1 -Net). No network card.", (unsigned)c68, (unsigned)(alias + isanet.cfg.base));
+        return;
+    }
+    sprintf(ports, "%x-%x", (unsigned)isanet.cfg.base, (unsigned)isanet.cfg.base + 0x1Fu);
+    if (isa8888_config_parse_ports(&isanet.cfg, ports, alias) != 0) {
+        LOG_MSG("ISA8888: bad net base %03X. No network card.", (unsigned)isanet.cfg.base);
+        return;
+    }
+    isa8888_share_net(isa.share, &be);
+    trace_line("creating the network card's bridge");
+    isanet.br = isa8888_create(&isanet.cfg, &be, &host);
+    if (isanet.br == NULL) {
+        LOG_MSG("ISA8888: could not create the network card's bridge");
+        return;
+    }
+    isanet.rd.Install(isanet.cfg.base, isa8888_net_read, IO_MB | IO_MW, 0x20);
+    isanet.wr.Install(isanet.cfg.base, isa8888_net_write, IO_MB | IO_MW, 0x20);
+    isanet.irq_poll_us = section->Get_int("ne2k irq poll us");
+    if (isanet.irq_poll_us > 0) {
+        if (isanet.irq_poll_us < 50) isanet.irq_poll_us = 50;
+        PIC_AddEvent(isa8888_net_poll_event, (double)isanet.irq_poll_us / 1000.0);
+    }
+    LOG_MSG("ISA8888: ne2k card at %03Xh, IRQ %d, on the same ISA8888: guest ports %03X-%03X -> real %04X-%04X",
+            (unsigned)isanet.cfg.base, isanet.cfg.irq, (unsigned)isanet.cfg.base, (unsigned)isanet.cfg.base + 0x1Fu,
+            (unsigned)(alias + isanet.cfg.base), (unsigned)(alias + isanet.cfg.base) + 0x1Fu);
+}
+
 static void isa8888_start(Section *sec) {
     Section_prop *section = static_cast<Section_prop *>(sec);
     if (!section->Get_bool("enabled")) return;
@@ -863,6 +969,10 @@ static void isa8888_start(Section *sec) {
     {
         const int poll = section->Get_int("status poll ms");
         isa.cfg.status_poll_ticks = poll > 0 ? (uint32_t)poll : 0;
+    }
+    {
+        const std::string nb = section->Get_string("ne2k bus");
+        isa.cfg.ne_bus = nb == "8" ? 8 : nb == "16" ? 16 : 0;
     }
     isa.cfg.gus_pass_latches = section->Get_bool("gus pass latches") ? 1 : 0;
     isa.cfg.sb_ring = section->Get_bool("sb ring") ? 1 : 0;
@@ -1118,7 +1228,7 @@ static void isa8888_start(Section *sec) {
     if (kind == ISA8888_CARD_GUS && isa.cfg.gus_async && isa.cfg.gus_upload_ddma && isa.cfg.dma >= 0) upl_start();
 
     isa8888_backend be = isa.be;
-    if (share) isa8888_share_start(section, &be);
+    const bool shared = share && isa8888_share_start(section, &be);
     trace_line("creating the bridge (allocates the DMA buffer if DMA is on)");
     isa.br = isa8888_create(&isa.cfg, &be, &host);
     if (isa.br == NULL) {
@@ -1155,6 +1265,10 @@ static void isa8888_start(Section *sec) {
         if (isa.irq_poll_us < 50) isa.irq_poll_us = 50;
         PIC_AddEvent(isa8888_poll_event, (double)isa.irq_poll_us / 1000.0);
         LOG_MSG("ISA8888: %s IRQ status also polled every %d us", kind == ISA8888_CARD_NE2K ? "NE2000" : "GUS", isa.irq_poll_us);
+    }
+    if (section->Get_bool("net")) {
+        if (shared) isa8888_net_start(section, alias, host);
+        else LOG_MSG("ISA8888: net = true needs card=gus with floppy = true and all three cards on one ISA8888. No network card.");
     }
     LOG_MSG("ISA8888: %s card at %03Xh, IRQ %d, DMA %d%s", card.c_str(), isa.cfg.base, isa.cfg.irq, isa.cfg.dma,
             kind == ISA8888_CARD_GUS && isa.cfg.dma >= 0 ? (isa8888_gus_uploads_ddma(isa.br) ?
@@ -1214,6 +1328,14 @@ void ISA8888_AddConfigSection(void) {
     Pbool->Set_help("With a card other than fdc: also the real floppy drive as A:, from a floppy controller\n"
                     "behind the ISA8888 that fdc slot names: a second one or, with card=gus, the card's own\n"
                     "(both on one backplane). The fdc ... settings apply.");
+
+    Pbool = secprop->Add_bool("net", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("With card=gus and the floppy on one ISA8888: also an NE2000 network card on the same\n"
+                    "backplane. Its IT8888 window must be set up (dev_gus_doom.ps1 -Net does it).");
+    Phex = secprop->Add_hex("net base", Property::Changeable::OnlyAtStart, 0);
+    Phex->Set_help("net = true: the network card's base port (0 = 300).");
+    Pint = secprop->Add_int("net irq", Property::Changeable::OnlyAtStart, 3);
+    Pint->Set_help("net = true: the IRQ the guest sees for the network card (not the one in irq).");
 
     Phex = secprop->Add_hex("base", Property::Changeable::OnlyAtStart, 0);
     Phex->Set_help("Base port the guest uses for the card (0 = 240 for gus, 220 for sb, 300 for ne2k).");
@@ -1438,6 +1560,13 @@ void ISA8888_AddConfigSection(void) {
     Pint = secprop->Add_int("ne2k irq poll us", Property::Changeable::OnlyAtStart, 0);
     Pint->Set_help("card=ne2k: also read the 8390 ISR every this many us of emulated time, between\n"
                    "the 1 ms status polls, so a received frame reaches the packet driver sooner (0 = off).");
+
+    const char *buses[] = { "auto", "8", "16", 0 };
+    Pstring = secprop->Add_string("ne2k bus", Property::Changeable::OnlyAtStart, "auto");
+    Pstring->Set_values(buses);
+    Pstring->Set_help("card=ne2k: the slot the network card is in. 8 = an 8-bit slot (or a backplane fed by the\n"
+                      "8-bit half of the connector): the card runs in byte mode with 8 KB of buffer, and DOS\n"
+                      "still sees a 16-bit NE2000. auto = a Realtek RTL8019 is asked, other chips are taken for 16.");
 
     ISA8888_FDC_AddConfig(secprop);
 }

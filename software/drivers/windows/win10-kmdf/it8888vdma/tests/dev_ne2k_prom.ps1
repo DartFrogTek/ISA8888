@@ -147,6 +147,12 @@ function OutW([int]$port, [int]$val) {
 }
 function Hex([int[]]$a) { return (($a | ForEach-Object { "{0:X2}" -f $_ }) -join ' ') }
 
+# An RTL8019 in an 8-bit slot (ID 50h 70h, PROM signature 42h) only takes byte
+# transfers and has 8 KB of buffer RAM: DCR 48h, ring end 60h.  The IT8888
+# splits our 16-bit cycle at base+10h into byte cycles at +10h and +11h, both
+# the data port, so InW and OutW work there too.  Set after the PROM read.
+$script:slot8 = $false; $script:dcrw = 0x49; $script:pstop = 0x80
+
 # ---- buffer RAM test (-Ram).  Word mode (DCR 49h), 16-bit data port. ----
 # The NIC stays in monitor receive (RCR 20h) and internal loopback (TCR 02h),
 # so nothing is received into the ring and nothing goes on the wire.
@@ -166,12 +172,12 @@ function Set-Remote([int]$addr, [int]$bytes, [int]$cmd) {
     OutB $CR $cmd                   # 12h remote write / 0Ah remote read
 }
 function Test-Ram() {
-    Say "--- step 5: buffer RAM, word mode (DCR 49h), 16 words at 4000h, 6000h, 7FE0h, two patterns ---"
-    OutB $CR 0x21
-    OutB $DCR 0x49
+        OutB $CR 0x21
+    OutB $DCR $script:dcrw
     OutB $RCR 0x20
     OutB $TCR 0x02
-    $blocks = @(0x4000, 0x6000, 0x7FE0)
+    $blocks = $(if ($script:slot8) { @(0x4000, 0x5000, 0x5FE0) } else { @(0x4000, 0x6000, 0x7FE0) })
+    Say ("--- step 5: buffer RAM, DCR {0:X2}h, 16 words at {1}, two patterns ---" -f $script:dcrw, (($blocks | ForEach-Object { '{0:X4}h' -f $_ }) -join ', '))
     $n = 16
     $bad = 0; $total = 0
     foreach ($pass in 0, 1) {
@@ -202,7 +208,7 @@ function Test-Ram() {
     OutB $CR 0x21                   # stop, no DMA
     $null = InB $ISR                # last access a read
     if ($DryRun) { return $true }
-    if ($bad -eq 0) { Say "end: buffer RAM OK ($total words, 16 KB range 4000h-7FFFh, 16-bit transfers). Next: a polled loopback frame, still nothing on the wire."; return $true }
+    if ($bad -eq 0) { Say "end: buffer RAM OK ($total words, $(if ($script:slot8) { '8 KB range 4000h-5FFFh, each 16-bit host cycle split into two byte cycles' } else { '16 KB range 4000h-7FFFh, 16-bit transfers' })). Next: a polled loopback frame, still nothing on the wire."; return $true }
     Say "end: $bad problems. If 6000h reads back the 4000h pattern, the RAM is only 8 KB or the card is in 8-bit mode. Otherwise reseat/clean the card and run again."
     return $false
 }
@@ -237,14 +243,14 @@ function Test-Loop() {
 
     # NIC setup, as 8390.c NS8390_init: stopped while the rings are set
     OutB $CR 0x21
-    OutB $DCR 0x49                  # word mode, 4-word FIFO threshold
+    OutB $DCR $script:dcrw                  # word mode, 4-word FIFO threshold
     OutB $RBCR0 0x00
     OutB $RBCR1 0x00
     OutB $RCR 0x20                  # monitor while setting up
     OutB $TCR 0x02                  # internal loopback
     OutB ($B + 0x04) 0x40           # TPSR: transmit page 40h (4000h)
     OutB ($B + 0x01) 0x46           # PSTART
-    OutB ($B + 0x02) 0x80           # PSTOP
+    OutB ($B + 0x02) $script:pstop   # PSTOP
     OutB ($B + 0x03) 0x46           # BNRY
     OutB $ISR 0xFF
     OutB $IMR 0x00
@@ -318,9 +324,9 @@ function Test-Rx() {
     $rcrv = $(if ($Promisc) { 0x14 } else { 0x04 })
     Say ("--- step 7: listen on the cable for {0} s, RCR {1:X2} ({2}), polled; nothing is transmitted ---" -f $Seconds, $rcrv, $(if ($Promisc) { 'promiscuous' } else { 'our MAC + broadcast' }))
     $m = $script:mac
-    $PST = 0x46; $PSP = 0x80
+    $PST = 0x46; $PSP = $script:pstop
     OutB $CR 0x21
-    OutB $DCR 0x49
+    OutB $DCR $script:dcrw
     OutB $RBCR0 0x00
     OutB $RBCR1 0x00
     OutB $RCR 0x20
@@ -408,9 +414,9 @@ function Test-Arp() {
     $fr[20] = 0x00; $fr[21] = 0x01                # request
     # 28-31 sender IP 0.0.0.0, 32-37 target MAC 0
     for ($i = 0; $i -lt 4; $i++) { $fr[38 + $i] = $tip[$i] }
-    $PST = 0x46; $PSP = 0x80
+    $PST = 0x46; $PSP = $script:pstop
     OutB $CR 0x21
-    OutB $DCR 0x49
+    OutB $DCR $script:dcrw
     OutB $RBCR0 0x00
     OutB $RBCR1 0x00
     OutB $RCR 0x20
@@ -631,6 +637,12 @@ $macs = ($mac | ForEach-Object { "{0:X2}" -f $_ }) -join ':'
 Say ("  width: {0}" -f $(if ($doubled) { '16-bit card (each PROM byte doubled)' } else { '8-bit style PROM (NE1000-like) or no doubling' }))
 Say ("  MAC:   $macs")
 Say ("  signature bytes: {0} ({1})" -f (Hex $sig), $(if ($sig[0] -eq 0x57 -and $sig[1] -eq 0x57) { 'WW: NE2000' } elseif ($sig[0] -eq 0x42 -and $sig[1] -eq 0x42) { 'BB: NE2000 clone (some)' } else { 'not WW: a clone, the MAC can still be right' }))
+$rtl = ($regs[0x0A] -eq 0x50 -and $regs[0x0B] -eq 0x70)
+if ($rtl) {
+    $script:slot8 = ($sig[0] -eq 0x42 -and $sig[1] -eq 0x42)
+    if ($script:slot8) { $script:dcrw = 0x48; $script:pstop = 0x60 }
+    Say ("  chip:  Realtek RTL8019 type, in {0}" -f $(if ($script:slot8) { 'an 8-bit slot (byte transfers, 8 KB of buffer RAM)' } else { 'a 16-bit slot' }))
+}
 $allSame = (($prom | Select-Object -Unique).Count -le 1)
 if ($allSame) { Say "end: every PROM byte is the same ($(Hex @($prom[0]))). The data port is not returning PROM data; the card may be in a mode that needs its setup utility, or the reads are not reaching it." ; Finish 1 }
 $oui = ($mac[0..2] | ForEach-Object { "{0:X2}" -f $_ }) -join '-'

@@ -62,7 +62,7 @@ Set up each card once per boot, then name both:
 
 - The two are different ISA8888s, except for a PicoGUS in GUS mode ([below](#both-cards-on-one-isa8888)). If the floppy can't start, the DOSBox-X log and `ISAFLOP` say why, and the other card runs without it.
 - Music goes on while a program waits for the floppy, as on a real PC. Passed on the M93p on 2026-12-23: Scream Tracker kept playing through 6 reads of A:. The exceptions: DOSBox-X's own shell commands (`dir a:`) and the first mount make all of DOSBox-X wait, a program that plays its sound from its main loop instead of from interrupts falls silent during the wait, and in V86 or protected mode (Windows 3.x) all of DOSBox-X still waits. `ISAFLOP /S` shows how many waits were of each kind.
-- One card with guest ports at a time: a sound card and the NE2000 together are not supported.
+- A sound card and the NE2000 together: only a PicoGUS in GUS mode, with all three cards on one ISA8888 ([below](#three-cards-on-one-isa8888)).
 
 ### Both cards on one ISA8888
 
@@ -79,7 +79,31 @@ Passed on the M93p on 2026-12-23, behind the ASM1083: Doom with 6849 DMA uploads
 - One DMA channel is armed at a time. A sound upload that comes during a floppy track waits for the end of the track, and DOSBox-X with it: up to about 0.4 s. Sounds already in the card play on.
 - The game's port accesses to the PicoGUS go on while a track comes in, at least 20 us apart, because port reads back to back during floppy DMA twice timed out behind the ASM1083.
 - A slow access on either card stops both. The DOSBox-X log ends with a line that counts the turns and the waits.
-- Not for Sound Blaster mode (its DMA channel stays armed for the whole session) or the NE2000 (no config cycles, which floppy DMA needs): those need a second ISA8888 for the floppy.
+- Not for Sound Blaster mode (its DMA channel stays armed for the whole session) or for the NE2000 without the PicoGUS: those need a second ISA8888 for the floppy.
+
+### Three cards on one ISA8888
+
+An NE2000 can join the PicoGUS and the floppy controller on the backplane, at 300h and IRQ 3. Add `-Net`:
+
+```powershell
+# in software\emulators\dosbox-x\run, after a full power-off, with the network cable in
+.\dev_gus_doom.ps1 -App gusflop -Net -Slot asm1083 -FloppySlot asm1083   # the test
+.\dev_gus_doom.ps1 -Net -Slot asm1083 -FloppySlot asm1083                # Doom, with the packet driver loaded
+```
+
+Passed on the M93p on 2026-12-23, behind the ASM1083, with an Edimax EN-2000PXA in 8-bit mode. While the second read of a 360K disk ran, `gusflop` made 2049 DMA uploads and sent 227 pings of 1000 bytes. All 80 track sides were the same, every ping was answered with every byte right, and no upload had a wrong byte in the 16 checked of each. The network card was used 30456 times while the floppy's DMA ran. 80 uploads waited for a floppy track (0.34 s on average, longest 0.4 s). Doom with the packet driver loaded ran in the same boot, with 5360 uploads.
+
+- The card setup opens a third window, 300h-31Fh. A boot set up without it is refused, also one set up by `one_card.ps1`.
+- `N:` in the guest is `software\testbed\hdd\net`: the packet driver (INT 60h) and mTCP. It needs `NE2000.COM` and `DHCP.EXE` there.
+- With `-Net`, `gusflop` first gets an address by DHCP. During the second read of the disk it also pings the gateway ten times a second with 1000 bytes and compares every byte that comes back.
+- Network accesses wait for the end of a PicoGUS upload, and are at least 20 us apart while a floppy track comes in.
+- In a conf file: `net = true`, with `net base` (default 300) and `net irq` (default 3), next to `card = gus` and `floppy = true`.
+
+### A 16-bit NE2000 in an 8-bit slot
+
+A Realtek RTL8019 type card checks the slot width at reset. In an 8-bit slot it moves only bytes and has 8 KB of buffer RAM instead of 16 KB. DOS packet drivers expect a 16-bit card, so the bridge shows them one: it moves each word as two bytes and keeps the receive ring inside the 8 KB. `ne2k bus = auto` (the default) finds the width from the card's PROM; `8` and `16` set it by hand. Passed on the M93p on 2026-12-23 with DHCP, the pings above and a TELNET session to telehack.com (`dev_ne2k.ps1 -Internet`).
+
+If DHCP stops at once with only its version text, look at `software\testbed\hdd\net\MTCP.CFG`: it needs the line `PACKETINT 0x60`. The scripts write a new file when that line is missing.
 
 ## PicoGUS uploads while the game runs
 

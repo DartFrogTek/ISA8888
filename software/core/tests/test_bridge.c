@@ -4188,6 +4188,245 @@ static void test_ne2k(void) {
   free(n);
 }
 
+/* ------------------------------------------------- NE2000, 8-bit slot */
+
+/* An RTL8019 in an 8-bit slot: byte-wide data port, 8 KB at 4000h-5FFFh, a
+   receive ring that the card runs itself, remote DMA that wraps at PSTOP. */
+typedef struct ne8_sim {
+  uint64_t now;
+  uint8_t cr, isr, imr, dcr, rsar[2], rbcr[2], pstart, pstop, bnry, curr;
+  uint8_t mem[0x2000], prom[32];
+  uint16_t rptr, rcnt;
+  int split;                 /* 1: a 16-bit cycle becomes two byte cycles */
+  int id;                    /* 1: RTL8019 ID at 0Ah/0Bh */
+  unsigned bad, cycles16, dropped;
+  int last_was_write;
+} ne8_sim;
+
+static uint8_t ne8_get(ne8_sim *n) {
+  uint8_t v = 0xEE;
+  if (!n->rcnt || n->dcr & 1) { n->bad++; return v; }
+  if (n->rptr < 0x20) v = n->prom[n->rptr];
+  else if (n->rptr >= 0x4000 && n->rptr < 0x6000) v = n->mem[n->rptr - 0x4000];
+  else n->bad++;
+  n->rptr++;
+  if (n->rptr == n->pstop << 8) n->rptr = (uint16_t)(n->pstart << 8);
+  if (!--n->rcnt) n->isr |= 0x40;
+  return v;
+}
+static void ne8_put(ne8_sim *n, uint8_t v) {
+  if (!n->rcnt || n->dcr & 1 || n->rptr < 0x4000 || n->rptr >= 0x6000) { n->bad++; return; }
+  n->mem[n->rptr++ - 0x4000] = v;
+  if (!--n->rcnt) n->isr |= 0x40;
+}
+static int ne8_rd(void *c, uint16_t port, uint8_t *v) {
+  ne8_sim *n = (ne8_sim *)c;
+  uint16_t o = ne_off(port);
+  int page = n->cr >> 6;
+  n->last_was_write = 0;
+  if (o >= 0x18) { n->cr = 0x21; n->isr |= 0x80; *v = 0; }
+  else if (o >= 0x10) *v = ne8_get(n);
+  else if (o == 0) *v = n->cr;
+  else if (page == 0) *v = o == 3 ? n->bnry : o == 7 ? n->isr : o == 0xA ? (n->id ? 0x50 : 0) : o == 0xB ? (n->id ? 0x70 : 0) : 0;
+  else if (page == 1) *v = o == 7 ? n->curr : 0;
+  else *v = o == 1 ? n->pstart : o == 2 ? n->pstop : o == 0xE ? n->dcr : 0;
+  return 0;
+}
+static int ne8_wr(void *c, uint16_t port, uint8_t v) {
+  ne8_sim *n = (ne8_sim *)c;
+  uint16_t o = ne_off(port);
+  int page = n->cr >> 6;
+  n->last_was_write = 1;
+  if (o >= 0x18) { n->cr = 0x21; n->isr |= 0x80; return 0; }
+  if (o >= 0x10) { ne8_put(n, v); return 0; }
+  if (o == 0) {
+    n->cr = v;
+    if ((v & 0x38) == 0x08 || (v & 0x38) == 0x10) {
+      n->rptr = (uint16_t)(n->rsar[0] | (n->rsar[1] << 8));
+      n->rcnt = (uint16_t)(n->rbcr[0] | (n->rbcr[1] << 8));
+    }
+    return 0;
+  }
+  if (page == 1 && o == 7) n->curr = v;
+  if (page) return 0;
+  switch (o) {
+  case 1: n->pstart = v; break;
+  case 2: n->pstop = v; if (v > 0x60) n->bad++; break;
+  case 3: n->bnry = v; if (v >= 0x60) n->bad++; break;
+  case 7: n->isr &= (uint8_t)~v; break;
+  case 8: case 9: n->rsar[o - 8] = v; break;
+  case 0xA: case 0xB: n->rbcr[o - 0xA] = v; break;
+  case 0xE: n->dcr = v; if (v & 1) n->bad++; break;
+  case 0xF: n->imr = v; break;
+  }
+  return 0;
+}
+static int ne8_rd16(void *c, uint16_t port, uint16_t *v) {
+  ne8_sim *n = (ne8_sim *)c;
+  uint8_t a = 0xFF, b = 0xFF;
+  n->cycles16++;
+  ne8_rd(c, port, &a);
+  if (n->split) ne8_rd(c, (uint16_t)(port + 1), &b);
+  *v = (uint16_t)(a | (b << 8));
+  return 0;
+}
+static int ne8_wr16(void *c, uint16_t port, uint16_t v) {
+  ne8_sim *n = (ne8_sim *)c;
+  n->cycles16++;
+  ne8_wr(c, port, (uint8_t)v);
+  if (n->split) ne8_wr(c, (uint16_t)(port + 1), (uint8_t)(v >> 8));
+  return 0;
+}
+static uint64_t ne8_now(void *c) { return ((ne8_sim *)c)->now += 5; }
+static void ne8_irq(void *c, unsigned irq) { (void)c; (void)irq; }
+
+/* A frame off the wire into the ring, as the card does it. */
+static int ne8_frame(ne8_sim *n, const uint8_t *d, unsigned len) {
+  unsigned pages = (len + 4 + 255) / 256, ring = (unsigned)(n->pstop - n->pstart), i;
+  unsigned room = (unsigned)(n->bnry - n->curr + ring) % ring;
+  unsigned at = n->curr, next = at + pages;
+  if (!room) room = ring;
+  if (pages >= room) { n->isr |= 0x10; n->dropped++; return 0; }
+  if (next >= n->pstop) next -= ring;
+  for (i = 0; i < len + 4; ++i) {
+    unsigned a = (at << 8) + i;
+    uint8_t v = i == 0 ? 1 : i == 1 ? (uint8_t)next : i == 2 ? (uint8_t)(len + 4) : i == 3 ? (uint8_t)((len + 4) >> 8) : d[i - 4];
+    if (a >= (unsigned)n->pstop << 8) a -= ring << 8;
+    n->mem[a - 0x4000] = v;
+  }
+  n->curr = (uint8_t)next;
+  n->isr |= 0x01;
+  return 1;
+}
+
+static isa8888_bridge *ne8_make(ne8_sim *n, int split, int id, int bus) {
+  isa8888_config cfg;
+  isa8888_backend be;
+  isa8888_host host;
+  static const uint8_t mac[6] = {0x00, 0x00, 0xB4, 0xB2, 0x5E, 0x48};
+  unsigned i;
+  memset(n, 0, sizeof(*n));
+  n->now = 1000000;
+  n->cr = 0x21;
+  n->split = split;
+  n->id = id;
+  for (i = 0; i < 32; ++i) n->prom[i] = i < 12 ? mac[i / 2] : i < 28 ? 0x20 : 0x42;
+  isa8888_config_defaults(&cfg, ISA8888_CARD_NE2K);
+  cfg.ne_bus = bus;
+  if (isa8888_config_parse_ports(&cfg, "300-31f", ALIAS) != 0) return NULL;
+  memset(&be, 0, sizeof(be));
+  be.ctx = n;
+  be.port_read = ne8_rd;
+  be.port_write = ne8_wr;
+  be.port_read16 = ne8_rd16;
+  be.port_write16 = ne8_wr16;
+  be.now_us = ne8_now;
+  be.sleep_ms = ne_b_sleep;
+  memset(&host, 0, sizeof(host));
+  host.ctx = n;
+  host.raise_irq = ne8_irq;
+  host.lower_irq = ne8_irq;
+  host.log = ne_h_log;
+  return isa8888_create(&cfg, &be, &host);
+}
+
+static uint8_t ne8_byte(unsigned f, unsigned i) { return (uint8_t)(f * 37u + i * 11u + (i >> 8)); }
+
+static void test_ne2k_8bit(int split) {
+  ne8_sim *n = (ne8_sim *)malloc(sizeof(ne8_sim));
+  isa8888_bridge *br = ne8_make(n, split, 1, 0);
+  uint8_t mac[16], f[1518], got[1520];
+  unsigned i, k, sent = 0, taken = 0, wrong = 0, pages80 = 0, c16;
+  uint8_t next;
+  printf("ne2000 in an 8-bit slot, 16-bit host cycles %s\n", split ? "split" : "not split");
+  CHECK(br != NULL && isa8888_ne_8bit(br), "the RTL8019 says 8-bit");
+  if (!br) { free(n); return; }
+  CHECK(n->bad == (split ? 0u : 16u) || !split, "detection only does what the card takes (%u bad)", n->bad);
+  CHECK(!n->last_was_write && n->cr == 0x21, "detection leaves the NIC stopped, last access a read");
+  n->bad = 0;
+  n->cycles16 = 0;
+
+  /* the Crynwr driver's start: PROM in word mode, 16 byte reads for 32 bytes */
+  isa8888_io_write(br, 0x30E, 0x49);
+  ne_remote(br, 0x0000, 32, 0x0A);
+  for (i = 0; i < 16; ++i) mac[i] = isa8888_io_read(br, 0x310);
+  CHECK(mac[2] == 0xB4 && mac[5] == 0x48 && mac[14] == 0x57 && mac[15] == 0x57, "PROM by bytes in word mode: MAC, 57 57");
+  isa8888_io_write(br, 0x30E, 0x48);
+  ne_remote(br, 0x0000, 32, 0x0A);
+  for (i = 0, k = 0; i < 32; ++i) k += isa8888_io_read(br, 0x310) == (i < 28 ? n->prom[i] : 0x57);
+  CHECK(k == 32, "PROM in byte mode: doubled, 57h at the end (%u of 32)", k);
+  isa8888_io_write(br, 0x30E, 0x49);
+  isa8888_io_write(br, 0x301, 0x46);
+  isa8888_io_write(br, 0x302, 0x80);
+  isa8888_io_write(br, 0x303, 0x46);
+  isa8888_io_write(br, 0x300, 0x61);
+  isa8888_io_write(br, 0x307, 0x47);
+  isa8888_io_write(br, 0x300, 0xA2);
+  CHECK(isa8888_io_read(br, 0x302) == 0x80 && isa8888_io_read(br, 0x30E) == 0x49 && n->pstop == 0x60 && n->dcr == 0x48,
+        "page 2 shows the guest its own PSTOP and DCR");
+  isa8888_io_write(br, 0x300, 0x22);
+  isa8888_io_write(br, 0x303, 0x7F);
+  CHECK(n->bnry == 0x5F && isa8888_io_read(br, 0x303) == 0x7F, "BNRY: the guest's last page is the card's");
+  isa8888_io_write(br, 0x303, 0x46);
+
+  /* a frame out: an odd length, rounded up by the driver */
+  ne_remote(br, 0x4000, 62, 0x12);
+  for (i = 0; i < 62; i += 2) isa8888_io_write16(br, 0x310, (uint16_t)(ne8_byte(1, i) | (ne8_byte(1, i + 1) << 8)));
+  for (i = 0, k = 0; i < 62; ++i) k += n->mem[i] == ne8_byte(1, i);
+  CHECK(k == 62 && (isa8888_io_read(br, 0x307) & 0x40), "transmit data in order, RDC seen (%u of 62)", k);
+
+  /* frames in, many times round the ring, taken as the Crynwr driver does */
+  next = 0x47;
+  c16 = n->cycles16;
+  while (sent < 400) {
+    static const unsigned lens[] = {60, 1514, 590, 333, 1514, 64, 1031, 251, 252, 253};
+    unsigned len = lens[sent % 10];
+    for (i = 0; i < len; ++i) f[i] = ne8_byte(sent, i);
+    if (ne8_frame(n, f, len)) sent++;
+    if (sent % 3 && sent < 400) continue;
+    for (;;) {
+      uint8_t curr, h[26];
+      uint16_t w;
+      unsigned rl, bn;
+      isa8888_io_write(br, 0x300, 0x62);
+      curr = isa8888_io_read(br, 0x307);
+      isa8888_io_write(br, 0x300, 0x22);
+      if (curr == next) break;
+      ne_remote(br, (uint16_t)(next << 8), 26, 0x0A);
+      for (i = 0; i < 26; i += 2) { w = isa8888_io_read16(br, 0x310); h[i] = (uint8_t)w; h[i + 1] = (uint8_t)(w >> 8); }
+      rl = (unsigned)(h[2] | (h[3] << 8)) - 4u;
+      if (!(h[0] & 1) || h[1] < 0x46 || h[1] >= 0x80 || rl > 1514) { wrong++; break; }
+      if (h[1] >= 0x60) pages80++;
+      ne_remote(br, (uint16_t)((next << 8) + 4), (uint16_t)rl, 0x0A);
+      for (i = 0; i + 1 < rl; i += 2) { w = isa8888_io_read16(br, 0x310); got[i] = (uint8_t)w; got[i + 1] = (uint8_t)(w >> 8); }
+      if (rl & 1) got[rl - 1] = (uint8_t)isa8888_io_read16(br, 0x310); /* one more byte than RBCR */
+      for (i = 0; i < rl; ++i) if (got[i] != ne8_byte(taken, i)) { wrong++; break; }
+      taken++;
+      next = h[1];
+      bn = next - 1u;
+      if (bn < 0x46) bn = 0x7F;
+      isa8888_io_write(br, 0x303, (uint8_t)bn);
+    }
+    if (wrong) break;
+  }
+  CHECK(taken == 400 && !wrong && !pages80, "400 frames through the 26-page ring, every byte right (%u taken, %u wrong)", taken, wrong);
+  CHECK(!n->bad, "nothing the 8-bit card does not take (%u)", n->bad);
+  CHECK(split ? n->cycles16 > c16 : n->cycles16 == c16, "data port: %u 16-bit cycles", n->cycles16 - c16);
+  isa8888_destroy(br);
+  CHECK(!n->last_was_write && n->cr == 0x21, "exit stops the NIC and ends on a read");
+
+  br = ne8_make(n, split, 0, 0);
+  CHECK(br && !isa8888_ne_8bit(br), "another chip is taken for 16-bit");
+  isa8888_destroy(br);
+  br = ne8_make(n, split, 0, 8);
+  CHECK(br && isa8888_ne_8bit(br), "unless told 8");
+  isa8888_destroy(br);
+  br = ne8_make(n, split, 1, 16);
+  CHECK(br && !isa8888_ne_8bit(br), "told 16: not asked");
+  isa8888_destroy(br);
+  free(n);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "steer")) {
     g_steer_all = 1;
@@ -4231,6 +4470,8 @@ int main(int argc, char **argv) {
   test_sb_sc_loop();
   test_refuse_channel();
   test_ne2k();
+  test_ne2k_8bit(1);
+  test_ne2k_8bit(0);
   printf("\nSB card writes during DMA over all tests: %u by the bridge on its own, %u by the guest\n", g_bw_dma, g_gw_dma);
   CHECK(g_bw_dma == 0, "no bridge-originated card write while the SB is in DMA (%u seen)", g_bw_dma);
   printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);

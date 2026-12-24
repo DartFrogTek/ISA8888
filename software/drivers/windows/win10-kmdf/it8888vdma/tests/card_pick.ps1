@@ -94,7 +94,8 @@ function Set-IsaMark($Card, [string]$Boot, [string]$What) {
 # DOSBox-X needs to be told.  $Main is the card from Select-IsaCard; it stays
 # the one in $env:IT8888_CARD.  .Args are DOSBox-X arguments.  -Share: the two
 # may be on one ISA8888 (a backplane; PicoGUS in GUS mode only), set up for both
-# this boot (marker "fdc+gus"); .Shared says so.
+# this boot (marker "fdc+gus", or "fdc+gus+net" with an NE2000
+# there too); .Shared says so.
 function Select-IsaFloppy([string]$Ctl, [string]$FloppySlot, $Main, [string]$Boot, [switch]$Share) {
     $r = [pscustomobject]@{ Ok = $false; Why = ""; Text = ""; Card = $null; Shared = $false; Args = @() }
     $keep = $env:IT8888_CARD, $env:ISA8888_PICKED_IN
@@ -107,11 +108,11 @@ function Select-IsaFloppy([string]$Ctl, [string]$FloppySlot, $Main, [string]$Boo
     if ($no) { $r.Why = $no; return $r }
     $fs = $(if ($f.Slot) { $f.Slot } else { "$($f.Number)" })
     $what = Get-IsaMark $f $Boot
-    if ($r.Shared -and $what -ne "fdc+gus") {
+    if ($r.Shared -and $what -notlike "fdc+gus*") {
         $r.Why = "This boot's card setup has no window for the floppy controller next to the PicoGUS$(if ($what) { " (it was set up for '$what')" }). One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this again."
         return $r
     }
-    if (-not $r.Shared -and $what -ne "fdc" -and $what -ne "fdc+gus") {
+    if (-not $r.Shared -and $what -ne "fdc" -and $what -notlike "fdc+gus*") {
         $r.Why = "The floppy's ISA8888 is not set up this boot. Run this first (once per boot):`r`n  $PSScriptRoot\dev_fdc_readid.ps1 -Slot $fs"
         return $r
     }

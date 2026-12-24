@@ -97,6 +97,13 @@ cd software\testbed
 - Allow both channels first: `it8888ctl channels 1,2 save`. The two are never armed at the same time.
 - DOSBox-X can use both in the same boot: [both cards on one ISA8888](dosbox-x.md#both-cards-on-one-isa8888).
 
+A third card can sit on the same backplane. On the M93p on 2026-12-23, with an NE2000 (Edimax EN-2000PXA) next to the floppy controller and the PicoGUS, each of these passed in its own boot:
+
+- `dev_ne2k_prom.ps1`: the NE2000 answered at 300h with the same station address as in a slot of its own.
+- `one_card.ps1`, with the NE2000 fitted but not used: all 720 sectors the same as known-good, 80 uploads and 1196 PicoGUS checks during floppy DMA with none bad.
+
+The male-to-male connector carries only the 8-bit part of the slot, so the NE2000, a 16-bit card, ran as an 8-bit one. Its chip is a Realtek RTL8019 type (page 0 registers 0Ah and 0Bh read 50h 70h), which checks the slot width at reset. The last PROM bytes read 42h 42h there and 57h 57h in a 16-bit slot. With `dev_ne2k_prom.ps1`, only the PROM read has been tested this way. The script's other tests move bytes in an 8-bit slot too, but have not run on the card that way yet. [DOSBox-X](dosbox-x.md#three-cards-on-one-isa8888) has: `-App gusflop -Net` used all three cards at once and passed on 2026-12-23.
+
 ## Checking audio without listening
 
 Record the card's line-out on the PC's line-in with `software/tools/audiocap`, and compare levels and timing between runs with `levels.ps1`.

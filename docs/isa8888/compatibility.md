@@ -14,6 +14,7 @@ What has been run, on which board revision and software version. Unless the Note
 | PicoGUS v4.1.1 | Sound Blaster 2.0 | isa8888-rev0 | 0.4.0 | yes | yes: DOOM, music and SFX | behind an ASM1083; music needs `dev_sb.ps1 -CardOpl` |
 | NE2000 | network | isa8888-rev0 | 0.4.0 | yes (PROM read) | yes: mTCP DHCP, ping, telnet | behind an ASM1083 |
 | DTK PII-101, TEAC FD-55GFR | floppy | isa8888-rev0 | 0.4.0 | yes (READ ID at 250, 300, 500 kbps) | yes: 360K disk as A:, read only | behind an ASM1083; channel allow mask 0E (DMA 2) |
+| NE2000 (Edimax EN-2000PXA, Realtek RTL8019 type) | network, 8-bit slot | isa8888-rev0 | 0.4.0 | yes (PROM read) | yes: mTCP DHCP, ping, telnet | behind an ASM1083, on a backplane with a floppy controller and a PicoGUS; see [testbed](testbed.md#two-cards-on-one-isa8888) |
 
 ## Behind an ASM1083 or ASM1085
 

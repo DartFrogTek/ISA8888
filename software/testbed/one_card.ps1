@@ -56,7 +56,7 @@ if (-not $DryRun) {
     else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o'); $bootType = -1 }
     if ($bootType -gt 0) { Quit 'This power-on was a Windows Fast Startup resume. Run  shutdown /s /t 0 , switch off at the wall for 30 s, and boot.' }
     $what = Get-IsaMark $isa $boot
-    if ($what -and $what -ne 'fdc+gus') { Quit "This boot was already set up for '$what'. One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this first." }
+    if ($what -and $what -notlike 'fdc+gus*') { Quit "This boot was already set up for '$what'. One card setup per boot: shut down, power off at the wall for 30 s, boot, then run this first." }
     $fresh = -not $what
     $runDir = Join-Path $here ("regress\runs\{0}-one" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $null = New-Item -ItemType Directory -Force $runDir

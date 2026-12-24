@@ -190,6 +190,15 @@ struct isa8888_bridge {
   uint8_t ne_imr;          /* IMR (page 0 reg 0Fh write) */
   uint8_t ne_irq_level;    /* guest IRQ line as the bridge drives it */
   uint32_t ne_poll_phase;
+  /* the card in an 8-bit slot, shown to the guest as the 16-bit card it is */
+  uint8_t ne8;             /* 1: DCR stays in byte mode on the card */
+  uint8_t ne8_word;        /* 1: a 16-bit host cycle at the data port moves two bytes */
+  uint8_t ne_dcr;          /* DCR as the guest wrote it */
+  uint8_t ne_pstop;        /* PSTOP as the guest wrote it */
+  uint8_t ne_rsar[2];
+  uint8_t ne_rbcr[2];
+  uint16_t ne_raddr;       /* remote DMA address of the next data byte */
+  uint16_t ne_left;        /* remote DMA bytes the card still has to move */
   uint64_t t_last_finish;  /* host us when the last DDMA finish returned (0 = none) */
   uint32_t gus_uploads;    /* GUS uploads armed so far */
   uint16_t gus_r42, gus_r43, gus_r44; /* guest's DMA start / DRAM address regs */
@@ -1806,9 +1815,194 @@ static void ne_poll(isa8888_bridge *br) {
     ne_update_irq(br, isr);
 }
 
+/* An RTL8019 looks at IOCS16# when it is reset: in an 8-bit slot it only
+   takes byte transfers (DCR WTS = 0), has 8 KB of its buffer RAM at 4000h
+   (PSTOP at most 60h) and gives 42h 42h at the end of its PROM instead of
+   57h 57h.  DOS drivers expect the 16-bit card: WTS = 1, a ring up to 7Fh.
+   In ne8 mode the bridge keeps the guest's view and changes only these:
+   - DCR goes to the card with WTS = 0; one guest access at the data port
+     moves two bytes when the guest has WTS = 1, as on the 16-bit card.
+   - PSTOP over 60h goes to the card as 60h, and BNRY = the guest's last page
+     as 5Fh, both back on reads.  The card itself makes the page numbers in
+     the packet headers and wraps its remote DMA at PSTOP, so the guest never
+     sees a page past 5Fh.
+   - The PROM signature reads 57h.
+   - A data port access past the remote byte count (the last word of an odd
+     length) does not go to the card: it has nothing left to move, and an 8390
+     may hold the bus until it does. */
+#define NE_PSTOP 0x02
+#define NE_BNRY 0x03
+#define NE_DCR 0x0E
+#define NE_WTS 0x01
+#define NE8_STOP 0x60
+
+static uint8_t ne8_data_read(isa8888_bridge *br) {
+  uint8_t v;
+  if (!br->ne_left)
+    return 0xFF;
+  br->ne_left--;
+  v = raw_read(br, (uint16_t)(br->cfg.base + NE_DATA));
+  if (br->ne_raddr >= 0x1Cu && br->ne_raddr <= 0x1Fu && v == 0x42)
+    v = 0x57;
+  br->ne_raddr++;
+  return v;
+}
+static uint16_t ne8_data_read16(isa8888_bridge *br) {
+  uint16_t v;
+  if (!br->ne8_word || br->ne_raddr < 0x20u || br->ne_left < 2) {
+    v = ne8_data_read(br);
+    return (uint16_t)(v | ((uint16_t)ne8_data_read(br) << 8));
+  }
+  v = raw_read16(br, (uint16_t)(br->cfg.base + NE_DATA));
+  br->ne_raddr = (uint16_t)(br->ne_raddr + 2u);
+  br->ne_left = (uint16_t)(br->ne_left - 2u);
+  return v;
+}
+static void ne8_data_write(isa8888_bridge *br, uint8_t v) {
+  if (!br->ne_left)
+    return;
+  if (br->ne_raddr >= 0x6000u)
+    warn_once(br, 0x20000000u, "NE2000 in an 8-bit slot: the program writes to buffer RAM past 5FFFh, "
+                               "which the card does not have there");
+  br->ne_left--;
+  br->ne_raddr++;
+  raw_write(br, (uint16_t)(br->cfg.base + NE_DATA), v);
+}
+static void ne8_data_write16(isa8888_bridge *br, uint16_t v) {
+  if (!br->ne8_word || br->ne_left < 2 || br->ne_raddr >= 0x6000u) {
+    ne8_data_write(br, (uint8_t)v);
+    ne8_data_write(br, (uint8_t)(v >> 8));
+    return;
+  }
+  raw_write16(br, (uint16_t)(br->cfg.base + NE_DATA), v);
+  br->ne_raddr = (uint16_t)(br->ne_raddr + 2u);
+  br->ne_left = (uint16_t)(br->ne_left - 2u);
+}
+
+/* What the card gets for a guest register write in ne8 mode. */
+static uint8_t ne8_to_card(isa8888_bridge *br, uint16_t off, uint8_t val) {
+  if (br->ne_page != 0)
+    return val;
+  if (off == NE_DCR) {
+    br->ne_dcr = val;
+    return (uint8_t)(val & ~NE_WTS);
+  }
+  if (off == NE_PSTOP) {
+    br->ne_pstop = val;
+    return val > NE8_STOP ? NE8_STOP : val;
+  }
+  if (off == NE_BNRY && br->ne_pstop > NE8_STOP && val >= NE8_STOP)
+    return NE8_STOP - 1;
+  if (off == 0x08 || off == 0x09)
+    br->ne_rsar[off - 0x08] = val;
+  if (off == 0x0A || off == 0x0B)
+    br->ne_rbcr[off - 0x0A] = val;
+  return val;
+}
+static uint8_t ne8_from_card(const isa8888_bridge *br, uint16_t off, uint8_t v) {
+  if (br->ne_page == 0 && off == NE_BNRY && br->ne_pstop > NE8_STOP && v == NE8_STOP - 1)
+    return (uint8_t)(br->ne_pstop - 1u);
+  if (br->ne_page == 2 && off == NE_DCR)
+    return (uint8_t)((v & ~NE_WTS) | (br->ne_dcr & NE_WTS));
+  if (br->ne_page == 2 && off == NE_PSTOP && br->ne_pstop > NE8_STOP && v == NE8_STOP)
+    return br->ne_pstop;
+  return v;
+}
+
+static void ne_remote_start(isa8888_bridge *br, uint16_t addr, uint16_t n, uint8_t cmd) {
+  uint16_t b = br->cfg.base;
+  raw_write(br, b, 0x22);
+  raw_write(br, (uint16_t)(b + 0x07), 0x40);
+  raw_write(br, (uint16_t)(b + 0x0A), (uint8_t)n);
+  raw_write(br, (uint16_t)(b + 0x0B), (uint8_t)(n >> 8));
+  raw_write(br, (uint16_t)(b + 0x08), (uint8_t)addr);
+  raw_write(br, (uint16_t)(b + 0x09), (uint8_t)(addr >> 8));
+  raw_write(br, b, cmd);
+}
+
+/* Before the guest runs: is the card in an 8-bit slot?  Only an RTL8019 says
+   so (ID 50h 70h at 0Ah/0Bh on page 0); any other chip is taken for 16-bit
+   unless `ne_bus` is 8.  Then a pattern goes to the buffer RAM and back, to
+   see whether the IT8888 splits a 16-bit cycle here into two byte cycles
+   (ports +10h and +11h, both the data port): one driver call for two bytes.
+   Leaves the NIC stopped, as after a reset. */
+static void ne_detect(isa8888_bridge *br) {
+  uint16_t b = br->cfg.base, dp = (uint16_t)(b + NE_DATA);
+  uint8_t id0, id1, prom[32], back[16];
+  unsigned i;
+  if (br->cfg.ne_bus == 16)
+    return;
+  raw_write(br, b, 0x21);
+  id0 = raw_read(br, (uint16_t)(b + 0x0A));
+  id1 = raw_read(br, (uint16_t)(b + 0x0B));
+  if (br->dead)
+    return;
+  if (br->cfg.ne_bus != 8 && !(id0 == 0x50 && id1 == 0x70)) {
+    logf_(br, ISA8888_LOG_INFO, "NE2000: chip ID %02X %02X, not an RTL8019: taken for a card in a 16-bit slot (ne2k bus)", id0, id1);
+    return;
+  }
+  raw_write(br, (uint16_t)(b + NE_IMR), 0x00);
+  raw_write(br, (uint16_t)(b + NE_DCR), 0x48);
+  raw_write(br, (uint16_t)(b + 0x0C), 0x20); /* RCR: monitor */
+  raw_write(br, (uint16_t)(b + 0x0D), 0x02); /* TCR: internal loopback */
+  ne_remote_start(br, 0x0000, sizeof(prom), 0x0A);
+  for (i = 0; i < sizeof(prom); ++i)
+    prom[i] = raw_read(br, dp);
+  if (br->dead)
+    return;
+  if (br->cfg.ne_bus == 8 || (prom[28] == 0x42 && prom[30] == 0x42)) {
+    br->ne8 = 1;
+    if (br->be.port_read16 && br->be.port_write16) {
+      int ok = 1;
+      ne_remote_start(br, 0x4000, sizeof(back), 0x12);
+      for (i = 0; i < sizeof(back); i += 2)
+        raw_write16(br, dp, (uint16_t)((0xA0u + i) | ((0x51u + i) << 8)));
+      (void)raw_read(br, (uint16_t)(b + NE_ISR));
+      ne_remote_start(br, 0x4000, sizeof(back), 0x0A);
+      for (i = 0; i < sizeof(back); ++i)
+        back[i] = raw_read(br, dp);
+      for (i = 0; i < sizeof(back); i += 2)
+        ok = ok && back[i] == (uint8_t)(0xA0u + i) && back[i + 1] == (uint8_t)(0x51u + i);
+      ne_remote_start(br, 0x4000, sizeof(back), 0x0A);
+      for (i = 0; i < sizeof(back); i += 2)
+        ok = raw_read16(br, dp) == (uint16_t)((0xA0u + i) | ((0x51u + i) << 8)) && ok;
+      br->ne8_word = (uint8_t)(ok && !br->dead);
+    }
+    logf_(br, ISA8888_LOG_INFO, "NE2000: the card is in an 8-bit slot: byte mode, 8 KB buffer, shown to DOS as the 16-bit card; %s",
+          br->ne8_word ? "two bytes per driver call" : "one byte per driver call");
+  } else {
+    logf_(br, ISA8888_LOG_INFO, "NE2000: RTL8019 in a 16-bit slot");
+  }
+  raw_write(br, b, 0x21);
+  raw_write(br, (uint16_t)(b + 0x0A), 0x00);
+  raw_write(br, (uint16_t)(b + 0x0B), 0x00);
+  raw_write(br, (uint16_t)(b + NE_ISR), 0xFF);
+  (void)raw_read(br, (uint16_t)(b + NE_ISR));
+}
+
 static void ne_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
-  raw_write(br, port, val);
+  if (br->ne8) {
+    if (off >= NE_DATA && off < NE_RESET) {
+      if (br->ne_dcr & NE_WTS)
+        ne8_data_write16(br, val);
+      else
+        ne8_data_write(br, val);
+      return;
+    }
+    if (off < NE_DATA)
+      raw_write(br, port, ne8_to_card(br, off, val));
+    else
+      raw_write(br, port, val);
+    if (off == NE_CR && ((val & 0x38) == 0x08 || (val & 0x38) == 0x10)) {
+      br->ne_raddr = (uint16_t)(br->ne_rsar[0] | ((uint16_t)br->ne_rsar[1] << 8));
+      br->ne_left = (uint16_t)(br->ne_rbcr[0] | ((uint16_t)br->ne_rbcr[1] << 8));
+    } else if ((off == NE_CR && (val & 0x20)) || off >= NE_RESET) {
+      br->ne_left = 0; /* remote DMA ended or aborted */
+    }
+  } else {
+    raw_write(br, port, val);
+  }
   if (off >= NE_RESET && off <= 0x1F) {
     /* reset: the 8390 comes back stopped on page 0 with interrupts masked */
     br->stats.ne_resets++;
@@ -1831,9 +2025,14 @@ static void ne_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
 
 static uint8_t ne_read(isa8888_bridge *br, uint16_t port) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
-  uint8_t v = raw_read(br, port);
+  uint8_t v;
+  if (br->ne8 && off >= NE_DATA && off < NE_RESET)
+    return br->ne_dcr & NE_WTS ? (uint8_t)ne8_data_read16(br) : ne8_data_read(br);
+  v = raw_read(br, port);
   if (br->dead)
     return v;
+  if (br->ne8 && off < NE_DATA)
+    v = ne8_from_card(br, off, v);
   if (off >= NE_RESET && off <= 0x1F) {
     br->stats.ne_resets++;
     br->ne_page = 0;
@@ -1851,6 +2050,8 @@ static void ne_tick(isa8888_bridge *br) {
   if (br->cfg.irq < 0)
     return;
   if (br->ne_poll_phase++ % (br->cfg.status_poll_ticks ? br->cfg.status_poll_ticks : 1u) != 0)
+    return;
+  if (br->be.busy && br->be.busy(br->be.ctx))
     return;
   ne_poll(br);
 }
@@ -3921,6 +4122,8 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
       !map_port(br, (uint16_t)(br->cfg.base + SB_WRITE), NULL))
     warn_once(br, WARN_UNMAPPED,
               "SB profile: base+0Ch must be in the passthrough port list");
+  if (br->cfg.card == ISA8888_CARD_NE2K)
+    ne_detect(br);
   return br;
 }
 
@@ -4017,6 +4220,8 @@ void isa8888_destroy(isa8888_bridge *br) {
   free(br);
 }
 
+int isa8888_ne_8bit(const isa8888_bridge *br) { return br->ne8; }
+
 int isa8888_owns_port(const isa8888_bridge *br, uint16_t port) {
   return map_port(br, port, NULL);
 }
@@ -4045,7 +4250,7 @@ uint16_t isa8888_io_read16(isa8888_bridge *br, uint16_t port) {
     return 0xFFFF;
   if (ne_is_data(br, port)) {
     br->guest_io = 1;
-    v = raw_read16(br, port);
+    v = br->ne8 ? ne8_data_read16(br) : raw_read16(br, port);
     br->guest_io = 0;
     br->stats.ne_word_reads++;
     return v;
@@ -4059,7 +4264,10 @@ void isa8888_io_write16(isa8888_bridge *br, uint16_t port, uint16_t val) {
     return;
   if (ne_is_data(br, port)) {
     br->guest_io = 1;
-    raw_write16(br, port, val);
+    if (br->ne8)
+      ne8_data_write16(br, val);
+    else
+      raw_write16(br, port, val);
     br->guest_io = 0;
     br->stats.ne_word_writes++;
     return;
@@ -4126,6 +4334,8 @@ void isa8888_poll_irq(isa8888_bridge *br) {
   if (br && gus_async_busy(br, 0))
     return;
   if (br && !br->dead && br->cfg.card == ISA8888_CARD_NE2K && br->cfg.irq >= 0) {
+    if (br->be.busy && br->be.busy(br->be.ctx))
+      return;
     br->stats.irq_polls++;
     ne_poll(br);
     return;

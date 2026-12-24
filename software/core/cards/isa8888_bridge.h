@@ -97,6 +97,13 @@ typedef struct isa8888_config {
      tick can eat the emulator's whole time slice (0 = 2). */
   uint32_t status_poll_ticks;
 
+  /* NE2000: the slot the card is in.  0 = ask the card (an RTL8019 tells an
+     8-bit slot by its PROM; other chips are taken for 16-bit), 8 or 16 = as
+     told.  In an 8-bit slot, for example on a backplane fed through the 8-bit
+     half of the connector, the bridge keeps the card in byte mode and shows
+     the guest the 16-bit card its driver expects. */
+  int ne_bus;
+
   /* GUS: send the guest's IRQ/DMA latch writes (base+0Bh) to the card.  Off:
      the card keeps its own IRQ/DMA setup, as in the proven tests. */
   int gus_pass_latches;
@@ -323,6 +330,9 @@ typedef struct isa8888_backend {
      (port, DDMA, config, the close's finish and guard read).  Host-memory
      calls made before it still went through. */
   void (*stop_all)(void *ctx);
+  /* Optional: 1 = a port access now would wait for another card on the same
+     ISA8888 (isa8888_share).  The bridge leaves its own polls out then. */
+  int (*busy)(void *ctx);
   /* Optional (2026-12-14): how the last ddma_arm_ring set 8237 auto-init, for
      the "SB ring: armed" log line.  NULL = not reported. */
   const char *(*ddma_ring_path)(void *ctx);
@@ -504,6 +514,8 @@ void isa8888_quiesce(isa8888_bridge *br);
 
 /* 1 once the IT8888 stopped answering; all I/O is refused from then on. */
 int isa8888_is_dead(const isa8888_bridge *br);
+/* NE2000: 1 = the card runs in an 8-bit slot (see ne_bus). */
+int isa8888_ne_8bit(const isa8888_bridge *br);
 /* sb ring: bytes the card runs behind the guest's 8237 view in the current
    auto-init transfer (cfg.sb_lag_us); 0 otherwise. */
 uint32_t isa8888_sb_ring_lag(const isa8888_bridge *br);

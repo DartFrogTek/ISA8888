@@ -66,3 +66,7 @@ gus = false
 #
 # With card = gus both can name one ISA8888 (two cards on a backplane):
 # dev_gus_doom.ps1 -Slot asm1083 -FloppySlot asm1083 sets it up.
+# An NE2000 on that same ISA8888 too (-Net):
+# net           = true
+# net base      = 300
+# net irq       = 3

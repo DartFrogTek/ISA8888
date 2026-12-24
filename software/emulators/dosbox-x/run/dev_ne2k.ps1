@@ -62,7 +62,7 @@ if ($no) { Say $no; exit 1 }
 # the window must have been set up this boot by dev_ne2k_prom.ps1
 $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o") } else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o") }
-if ((Get-IsaMark $isa $boot) -ne "ne2k-300") {
+if ((Get-IsaMark $isa $boot) -notin @("ne2k-300", "fdc+gus+net")) {   # the second: dev_gus_doom.ps1 -Net
     Say "The NE2000 window is not set up this boot. Run .\dev_ne2k_prom.ps1 first (after a full power-off and boot), then this again."
     if (-not $DryRun) { exit 1 }
 }
@@ -86,6 +86,12 @@ if ($NoIdle) { $dbArgs += @("-set", "dos dos idle api=false"); Say "-NoIdle: INT
 if ($PollUs -gt 0) { $dbArgs += @("-set", "isa8888 ne2k irq poll us=$PollUs") }
 $tracef = Join-Path $t ("trace-ne2k-{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 if ($Trace) { $dbArgs += @("-set", "isa8888 trace file=$tracef", "-set", "isa8888 trace io=true"); Say "trace: $tracef (every card access, IRQ, and the guest CS:IP every 100 ms)" }
+# mTCP's config file.  DHCP.EXE rewrites it, and a power-off just after that can leave it as zero bytes.
+$mcfg = Join-Path $net "MTCP.CFG"
+if (-not $DryRun -and -not ((Test-Path $mcfg) -and (Select-String -Path $mcfg -Pattern '^\s*PACKETINT\s' -Quiet))) {
+    [IO.File]::WriteAllText($mcfg, "PACKETINT 0x60`r`nHOSTNAME DOSBOX`r`n")
+    Say "MTCP.CFG had no PACKETINT line (missing or damaged): wrote a new one."
+}
 $dbArgs += @("-c", "SET MTCPCFG=C:\MTCP.CFG")
 if ($MtcpLog) {
     $ml = Join-Path $net "MTCP.LOG"; if (Test-Path $ml) { Remove-Item $ml }
@@ -99,7 +105,8 @@ if ($Ping) {
     if (-not ($haveDrv -and $haveDhcp -and $havePing)) { Say "-Ping needs NE2000.COM, DHCP.EXE and PING.EXE in $net."; exit 1 }
     $gw = (Get-NetRoute -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).NextHop
     $dbArgs += @("-c", "DHCP")
-    if ($gw) { $dbArgs += @("-c", "PING $gw") }
+    # the second one: 1024 bytes each (the most mTCP's PING takes), five 256-byte buffers of the card each, round its whole receive ring
+    if ($gw) { $dbArgs += @("-c", "PING $gw", "-c", "PING -count 10 -size 1024 $gw") }
     if ($Internet) {
         $dbArgs += @("-c", "PING -count 4 1.1.1.1", "-c", "PING -count 4 google.com")
         if ($haveTelnet) { $dbArgs += @("-c", "TELNET $Telnet"); Say "-Internet: DHCP, pings, then TELNET $Telnet (leave the BBS, or Alt-X in mTCP TELNET, to get back to C:\>)" }

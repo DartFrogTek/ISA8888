@@ -20,9 +20,14 @@
    - Each side has its own part of the 64 KB DMA buffer: the card the start,
      the floppy the last ISA8888_SHARE_FDC_BUF bytes.
    - A stop by either side stops both.
+   - A third card without DMA (an NE2000) can have a view of its own
+     (isa8888_share_net), used from the thread that runs the bridge.  Its port
+     accesses wait for the end of the card's upload, and go on at the same pace
+     as the card's during the floppy's DMA.
 
    Time the floppy side spends waiting is left out of its clock, so the
-   floppy's check for slow accesses does not count it. */
+   floppy's check for slow accesses does not count it.  The same goes for the
+   third card. */
 #include "isa8888_bridge.h"
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +52,8 @@ typedef struct isa8888_share_stats {
   uint32_t card_during_fdc;              /* card port accesses while a track came in */
   uint32_t paced;                        /* ... of them held back for pace_us */
   uint32_t guard_reads;                  /* MSR reads added before an arm or a finish */
+  uint32_t net_accesses, net_during_fdc; /* the third card's port accesses, and those while a track came in */
+  uint32_t net_waits;                    /* ... that waited for an upload */
   int stopped;
 } isa8888_share_stats;
 
@@ -56,6 +63,8 @@ typedef struct isa8888_share isa8888_share;
    the DMA buffer.  0 = ok, -1 and the reason in err. */
 int isa8888_share_open(isa8888_share **sh, const isa8888_backend *raw, const isa8888_share_opts *o,
                        isa8888_backend *card, isa8888_backend *fdc, char *err, size_t errlen);
+/* The third card's view: port access only.  Gone with isa8888_share_close. */
+void isa8888_share_net(isa8888_share *sh, isa8888_backend *net);
 /* After the bridge and the floppy reader are gone. */
 void isa8888_share_close(isa8888_share *sh);
 void isa8888_share_get_stats(isa8888_share *sh, isa8888_share_stats *st);

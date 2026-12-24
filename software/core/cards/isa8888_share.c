@@ -18,7 +18,7 @@ struct isa8888_share {
   isa8888_backend raw;
   isa8888_share_opts o;
   uint32_t card_buf;           /* the card's part of the buffer, from offset 0 */
-  /* all below: under the lock, except fdc_waited */
+  /* all below: under the lock, except fdc_waited and net_waited */
   int turn;
   int fdc_wants;               /* the floppy waits: no new turn for the card */
   int hold;                    /* floppy armed, its FDC command not sent yet */
@@ -27,6 +27,7 @@ struct isa8888_share {
   int stopped;
   uint32_t fin_retries, fin_cfg54, fin_cmdstat; /* the card's last finish */
   uint64_t fdc_waited;         /* us; the floppy side only (one thread at a time) */
+  uint64_t net_waited;         /* us; the third card's side only */
   isa8888_share_stats st;
 };
 
@@ -280,6 +281,75 @@ static void b_stop(void *c)
   ul(s);
 }
 
+/* ---- the third card's side ---- */
+
+static uint64_t n_now(void *c) { isa8888_share *s = (isa8888_share *)c; return raw_now(s) - s->net_waited; }
+
+/* Takes the lock for one port access; -1 = stopped, not locked. */
+static int net_enter(isa8888_share *s)
+{
+  uint64_t t0 = raw_now(s);
+  int waited = 0;
+  lk(s);
+  while (!s->stopped && s->turn == TURN_CARD) {
+    waited = 1;
+    ul(s);
+    s->raw.sleep_ms(s->raw.ctx, 1);
+    lk(s);
+    if (raw_now(s) - t0 > SH_GIVEUP_US)
+      stop_locked(s);
+  }
+  s->st.net_waits += (uint32_t)waited;
+  while (!s->stopped && s->turn == TURN_FDC && s->hold && raw_now(s) - s->t_arm < SH_HOLD_US) {
+    ul(s);
+    if (s->raw.spin_us)
+      s->raw.spin_us(s->raw.ctx, 20);
+    else
+      s->raw.sleep_ms(s->raw.ctx, 1);
+    lk(s);
+  }
+  if (!s->stopped && s->turn == TURN_FDC) {
+    ++s->st.net_during_fdc;
+    pace(s);
+  }
+  s->net_waited += raw_now(s) - t0;
+  if (s->stopped) {
+    ul(s);
+    return -1;
+  }
+  ++s->st.net_accesses;
+  return 0;
+}
+static int n_rd(void *c, uint16_t p, uint8_t *v)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  return net_enter(s) ? -1 : card_leave(s, s->raw.port_read(s->raw.ctx, p, v), LAST_CARD_RD);
+}
+static int n_wr(void *c, uint16_t p, uint8_t v)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  return net_enter(s) ? -1 : card_leave(s, s->raw.port_write(s->raw.ctx, p, v), LAST_CARD_WR);
+}
+static int n_rd16(void *c, uint16_t p, uint16_t *v)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  return net_enter(s) ? -1 : card_leave(s, s->raw.port_read16(s->raw.ctx, p, v), LAST_CARD_RD);
+}
+static int n_wr16(void *c, uint16_t p, uint16_t v)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  return net_enter(s) ? -1 : card_leave(s, s->raw.port_write16(s->raw.ctx, p, v), LAST_CARD_WR);
+}
+static int n_busy(void *c)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  int b;
+  lk(s);
+  b = !s->stopped && s->turn == TURN_CARD;
+  ul(s);
+  return b;
+}
+
 /* ---- the floppy's side ---- */
 
 static uint64_t f_now(void *c) { isa8888_share *s = (isa8888_share *)c; return raw_now(s) - s->fdc_waited; }
@@ -445,6 +515,21 @@ int isa8888_share_open(isa8888_share **out, const isa8888_backend *raw, const is
   fdc->stop_all = b_stop;
   *out = s;
   return 0;
+}
+
+void isa8888_share_net(isa8888_share *s, isa8888_backend *net)
+{
+  memset(net, 0, sizeof(*net));
+  net->ctx = s;
+  net->port_read = n_rd;
+  net->port_write = n_wr;
+  net->port_read16 = s->raw.port_read16 ? n_rd16 : NULL;
+  net->port_write16 = s->raw.port_write16 ? n_wr16 : NULL;
+  net->now_us = n_now;
+  net->sleep_ms = b_sleep;
+  net->spin_us = s->raw.spin_us ? b_spin : NULL;
+  net->stop_all = b_stop;
+  net->busy = n_busy;
 }
 
 void isa8888_share_close(isa8888_share *s) { free(s); }
