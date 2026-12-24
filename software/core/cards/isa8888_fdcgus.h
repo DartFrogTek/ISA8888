@@ -43,7 +43,11 @@ typedef struct isa8888_fdcgus_opts {
   int (*stop)(void *ctx);      /* optional: nonzero = end between two tracks */
   void (*log)(void *ctx, const char *msg);
   void (*detail)(void *ctx, const char *msg); /* optional: the floppy engine's lines and the step about to run */
-  void *ctx;                   /* for stop, log and detail */
+  void *ctx;                   /* for stop, log, detail and sector */
+  /* optional: each sector as it comes, in disk order, with no channel armed
+     (bad: 1 = the bytes are not good).  For a caller with no room for the
+     whole disk (real-mode DOS): then img may be NULL. */
+  void (*sector)(void *ctx, uint32_t index, const uint8_t *data512, int bad);
 } isa8888_fdcgus_opts;
 
 typedef struct isa8888_fdcgus_part {
@@ -62,7 +66,8 @@ typedef struct isa8888_fdcgus_result {
   int ended;                   /* opts.stop ended it early */
 } isa8888_fdcgus_result;
 
-/* `img` holds the whole disk (sectors * 512 bytes of the geometry); bad
+/* `img` holds the whole disk (sectors * 512 bytes of the geometry), or is NULL
+   when opts.sector takes the sectors; bad
    sectors keep the last try's bytes or zeros.  0 = everything read and every
    byte checked; 1 = a floppy or PicoGUS error; 2 = stopped or ended early;
    -1 = not run (reason in err, no card access). */

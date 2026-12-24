@@ -11,6 +11,10 @@
  * access, mask 04h at finish, channel allow mask 0Ah, slow accesses
  * recorded, not latched).  The Windows driver itself is unchanged.
  *
+ * With a platform that has dma_read, also the floppy's two calls
+ * (ddma_arm_read, ddma_arm_write: channel 2, any buffer offset), as
+ * backends/win32 arm_fdc makes them.
+ *
  * Single threaded: no locks, no watchdog thread.  The transfer watchdog is
  * isa8888_svc_poll(), which the owner calls every few milliseconds while a
  * transfer is armed (Windows: a thread every 5 ms), from its main loop or a
@@ -47,6 +51,10 @@ typedef struct isa8888_svc_opts {
   uint32_t slow_us;
   /* Off-bus wait after a guard read, before the call it guards.  0 = 10000. */
   uint32_t guard_gap_us;
+  /* 1 = the first access of slow_us or more stops all access, whatever made
+     it (the driver's slow=latch).  Needed behind an ASM1083: there the access
+     after a timed-out one freezes the PC. */
+  int stop_on_slow;
 } isa8888_svc_opts;
 
 typedef struct isa8888_svc_stats {
@@ -74,6 +82,7 @@ typedef struct isa8888_svc {
 
   /* The DDMA channel (it8888vdma ctx->Ddma) */
   int armed;
+  int read_armed;          /* armed by ddma_arm_read/_write: the finish starts with a gate read */
   uint8_t ch;
   uint16_t base;           /* kept after a finish, as in the driver */
   uint64_t deadline_us;    /* watchdog, 0 = none */

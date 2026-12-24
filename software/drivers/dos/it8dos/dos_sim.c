@@ -4,30 +4,40 @@
  * touches a real port.
  *
  *   root port 00:1C.3 -> PCI bridge 03:00.0 (1283:8893) -> IT8888 04:08.0
- *   the IT8888's DDMA window for channel 1 at 8390h (after the default init)
- *   a GF1 at 8340h-8347h once the decode windows are set: registers 41h-44h,
- *   DRAM (64 KiB, address bits 0-15) and its DMA, which copies from real
- *   conventional memory at the armed address and reports terminal count
- *   after the time a real 110 KB/s transfer takes
+ *   the IT8888's DDMA windows for channels 1 and 2 (after the default init)
+ *   and its five port windows (config 5Ch-6Ch): a card sees the low 10 bits
+ *   of a port that a window and every bridge above it pass
+ *   a GF1 at 240h/340h-347h: registers 41h-44h, DRAM (64 KiB, address bits
+ *   0-15) and its DMA, which copies from real conventional memory at the
+ *   armed address and reports terminal count after the time a real 110 KB/s
+ *   transfer takes
+ *   a floppy controller at 3F0h with a 360K disk whose bytes are made by
+ *   disk_byte(), and its DMA into real conventional memory
+ *   an NE2000 at 300h that behaves as one in an 8-bit slot
  *
  * Modes (-sim:<mode>): ok (default), notc (the GF1 never reports TC),
  * nocard (nothing at the GUS ports), gone (the IT8888 stops answering config
  * reads after a transfer), slow (every 41h read takes 25 ms), asm (the bridge
  * is an ASMedia ASM1083: positive decode, ISA Enable on, and the GUS decode
- * windows must be slow decode or the GF1 does not answer).
+ * windows must be slow decode or no card answers), and stall (as asm, and the
+ * 300th sector read takes 50 ms at the controller: everything must stop).
  */
 #include "dos_it8888.h"
+#include "../../../core/include/isa8888/it8888_cfg.h"
+#include "../../../core/include/isa8888/pci_path.h"
 #include <stdio.h>
 #include <string.h>
 
 int it8_sim;          /* 0 = real hardware */
 static int mode;      /* SIM_* */
+static int cards_reset(void);
 #define SIM_OK 0
 #define SIM_NOTC 1
 #define SIM_NOCARD 2
 #define SIM_GONE 3
 #define SIM_SLOW 4
 #define SIM_ASM 5
+#define SIM_STALL 6
 
 u32 it8_clock_us(void); /* dos_svc.c */
 
@@ -41,13 +51,15 @@ static int gone;
 
 static u8 IT8_FAR *dram;      /* 64 KiB */
 static unsigned dram_seg;
-static u32 daddr;
-static u16 dcount;
-static int dmasked = 1, armed, kicked;
+typedef struct dch { u32 addr; u16 count; u8 mode; int masked, armed; } dch;
+static dch dc[4];
+static int kicked;
 static u8 gsel, r41, r44;
 static u16 r42, r43;
 static int running, tcflag;
 static u32 t_start, t_len;
+
+static int asm_bridge(void) { return mode == SIM_ASM || mode == SIM_STALL; }
 
 int it8_sim_start(const char *arg) {
   const char *m = strchr(arg, ':');
@@ -59,8 +71,9 @@ int it8_sim_start(const char *arg) {
     else if (!strcmp(m, "gone")) mode = SIM_GONE;
     else if (!strcmp(m, "slow")) mode = SIM_SLOW;
     else if (!strcmp(m, "asm")) mode = SIM_ASM;
+    else if (!strcmp(m, "stall")) mode = SIM_STALL;
     else if (strcmp(m, "ok")) {
-      printf("unknown -sim mode '%s' (ok, notc, nocard, gone, slow, asm)\n", m);
+      printf("unknown -sim mode '%s' (ok, notc, nocard, gone, slow, asm, stall)\n", m);
       return 0;
     }
   }
@@ -70,11 +83,14 @@ int it8_sim_start(const char *arg) {
   devs[0].c[0] = 0x9D108086ul; devs[0].c[3] = 0x00810000ul; devs[0].c[6] = 0x00010100ul;
   devs[1].bus = 0; devs[1].dev = 0x1C; devs[1].fn = 3;
   devs[1].c[0] = 0x9D138086ul; devs[1].c[1] = 0x00100000ul; devs[1].c[3] = 0x00010000ul;
-  devs[1].c[6] = 0x00030300ul;
+  devs[1].c[6] = 0x00040300ul;
+  devs[1].c[0x34 / 4] = 0x40ul;         /* PCIe capability: root port, ASPM L0s+L1 on */
+  devs[1].c[0x40 / 4] = 0x00420010ul;
+  devs[1].c[0x50 / 4] = 0x00000043ul;
   devs[2].bus = 3; devs[2].dev = 0; devs[2].fn = 0;
   devs[2].c[0] = 0x88931283ul; devs[2].c[1] = 0x00100000ul; devs[2].c[3] = 0x00010000ul;
   devs[2].c[6] = 0x00040403ul;
-  if (mode == SIM_ASM) {
+  if (asm_bridge()) {
     devs[2].c[0] = 0x10801B21ul;          /* ASM1083/1085, prog-if 00: positive decode */
     devs[2].c[0x3C / 4] = 0x00040000ul;   /* bridge control: ISA Enable on */
   }
@@ -87,10 +103,15 @@ int it8_sim_start(const char *arg) {
   }
   dram = (u8 IT8_FAR *)MK_FP(dram_seg, 0);
   _fmemset(dram, 0, 0xFFFFu);
+  dc[1].masked = dc[2].masked = 1;
+  if (!cards_reset()) {
+    puts("-sim: no memory for the simulated NE2000");
+    return 0;
+  }
   it8_sim = 1;
   printf("-sim: simulated machine, mode %s (no real port is touched)\n",
          mode == SIM_NOTC ? "notc" : mode == SIM_NOCARD ? "nocard" :
-         mode == SIM_GONE ? "gone" : mode == SIM_SLOW ? "slow" : mode == SIM_ASM ? "asm" : "ok");
+         mode == SIM_GONE ? "gone" : mode == SIM_SLOW ? "slow" : mode == SIM_ASM ? "asm" : mode == SIM_STALL ? "stall" : "ok");
   return 1;
 }
 
@@ -107,20 +128,39 @@ static sdev *lookup(void) {
 
 static sdev *it88(void) { return &devs[3]; }
 
-/* the simulated card answers in any alias block: ports are taken as
-   8000h + their low 12 bits, windows by their low 12 bits */
-static u16 unalias(u16 p) { return p >= 0x1000u ? (u16)((p & 0x0FFFu) | 0x8000u) : p; }
-
-static int gus_on(void) {
-  /* behind the ASM1083 the windows must be slow decode (A3/A4), else fast (E3/E4) */
-  u32 sp = mode == SIM_ASM ? 0xA0000000ul : 0xE0000000ul;
-  if (mode == SIM_ASM && (devs[2].c[0x3C / 4] & 0x00040000ul))
-    return 0;   /* ISA Enable on: A[9:8] != 0 never passes the bridge */
-  return mode != SIM_NOCARD && (it88()->c[0x5C / 4] & 0xFFFF0FFFul) == (sp | 0x03000340ul) &&
-         (it88()->c[0x60 / 4] & 0xFFFF0FFFul) == (sp | 0x04000240ul);
+/* a bridge passes I/O down: I/O on, the port in its window, and with ISA
+   Enable on only the first 256 ports of each 1 KB */
+static int bridge_passes(const sdev *d, u16 p) {
+  u32 lo, hi;
+  if (!(d->c[1] & 1u) || ((d->c[0x3C / 4] & 0x00040000ul) && (p & 0x300u)))
+    return 0;
+  return isa8888_path_io_window(d->c[0x1C / 4], d->c[0x30 / 4], &lo, &hi) && p >= lo && p <= hi;
 }
 
-static int window_on(void) { return ((it88()->c[0x40 / 4] >> 16) & 0x0FFFu) == 0x391u; }
+/* The DDMA channel (1, 2) whose window holds this port, else 0. */
+static u8 ddma_ch(u16 p) {
+  u8 ch;
+  for (ch = 1; ch < 3u; ++ch) {
+    u16 base = isa8888_cfg_ddma_base(it88()->c[ch < 2u ? 0x40 / 4 : 0x44 / 4], ch);
+    if (base && (p & 0xFFF0u) == base)
+      return ch;
+  }
+  return 0;
+}
+
+/* The ISA port a card sees, or FFFFh. */
+static u16 card_port(u16 p) {
+  u8 r;
+  if (mode == SIM_NOCARD || p < 0x1000u || !(it88()->c[1] & 1u) || !bridge_passes(&devs[1], p) || !bridge_passes(&devs[2], p))
+    return 0xFFFFu;
+  for (r = 0x5C; r <= 0x6Cu; r = (u8)(r + 4u)) {
+    u32 v = it88()->c[r / 4u];
+    /* behind the ASM1083 only slow decode works, elsewhere the tool writes fast */
+    if (isa8888_cfg_pos_covers(v, p, 1) && (v & ISA8888_POS_IO_SPEED_MASK) == (asm_bridge() ? 0x20000000ul : 0x60000000ul))
+      return (u16)(p & 0x3FFu);
+  }
+  return 0xFFFFu;
+}
 
 static u32 cfg_read(void) {
   sdev *d = lookup();
@@ -145,21 +185,30 @@ static void cfg_write(u8 lane, u8 width, u32 v) {
   *r = (*r & ~m) | ((v << (lane * 8u)) & m);
 }
 
-static void ddma_write(u8 off, u8 v) {
+static void ddma_write(dch *d, u8 off, u8 v) {
   switch (off) {
-  case 0x0: daddr = (daddr & ~0xFFul) | v; break;
-  case 0x1: daddr = (daddr & ~0xFF00ul) | ((u32)v << 8); break;
-  case 0x2: daddr = (daddr & ~0xFF0000ul) | ((u32)v << 16); break;
-  case 0x4: dcount = (u16)((dcount & 0xFF00u) | v); break;
-  case 0x5: dcount = (u16)((dcount & 0x00FFu) | ((u16)v << 8)); armed = 1; break;
+  case 0x0: d->addr = (d->addr & ~0xFFul) | v; break;
+  case 0x1: d->addr = (d->addr & ~0xFF00ul) | ((u32)v << 8); break;
+  case 0x2: d->addr = (d->addr & ~0xFF0000ul) | ((u32)v << 16); break;
+  case 0x4: d->count = (u16)((d->count & 0xFF00u) | v); break;
+  case 0x5: d->count = (u16)((d->count & 0x00FFu) | ((u16)v << 8)); d->armed = 1; break;
+  case 0xB: d->mode = v; break;
   case 0xD: /* master clear: the finish */
     if (kicked && mode == SIM_GONE)
       gone = 1;
-    dmasked = 1;
-    armed = 0;
+    d->masked = 1;
+    d->armed = 0;
     kicked = 0;
     break;
-  case 0xF: dmasked = v & 1u; break;
+  case 0xF: d->masked = (v & 5u) != 0; break; /* the driver masks with 04h */
+  }
+}
+
+static u8 IT8_FAR *host(const dch *d) { return (u8 IT8_FAR *)MK_FP((unsigned)(d->addr >> 4), (unsigned)(d->addr & 15u)); }
+
+static void stall(u32 us) {
+  u32 t0 = it8_clock_us();
+  while (it8_clock_us() - t0 < us) {
   }
 }
 
@@ -174,13 +223,13 @@ static void gf1_write(int hi, u8 v) {
     r41 = v;
     if (!(v & 1u))
       break;
-    if (!armed || dmasked) {
+    if (!dc[1].armed || dc[1].masked) {
       puts("-sim: GF1 DMA kick with the IT8888 channel not armed and unmasked");
       break;
     }
     {
-      u32 n = (u32)dcount + 1u, i, dst = (u32)r42 << 4;
-      u8 IT8_FAR *src = (u8 IT8_FAR *)MK_FP((unsigned)(daddr >> 4), (unsigned)(daddr & 15u));
+      u32 n = (u32)dc[1].count + 1u, i, dst = (u32)r42 << 4;
+      u8 IT8_FAR *src = host(&dc[1]);
       for (i = 0; i < n; ++i)
         dram[(unsigned)((dst + i) & 0xFFFFu)] = src[(unsigned)i];
       t_start = it8_clock_us();
@@ -193,13 +242,12 @@ static void gf1_write(int hi, u8 v) {
 }
 
 static u8 gf1_read(u16 p) {
-  if (p == 0x8345 && gsel == 0x41) {
+  if (p == 0x246) /* no interrupt */
+    return 0;
+  if (p == 0x345 && gsel == 0x41) {
     u8 v = r41;
-    if (mode == SIM_SLOW) {
-      u32 t0 = it8_clock_us();
-      while (it8_clock_us() - t0 < 25000ul) {
-      }
-    }
+    if (mode == SIM_SLOW)
+      stall(25000ul);
     if (running && mode != SIM_NOTC && it8_clock_us() - t_start >= t_len) {
       running = 0;
       tcflag = 1;
@@ -210,28 +258,197 @@ static u8 gf1_read(u16 p) {
     }
     return v;
   }
-  if (p == 0x8344 && gsel == 0x42)
+  if (p == 0x344 && gsel == 0x42)
     return (u8)r42;
-  if (p == 0x8345 && gsel == 0x42)
+  if (p == 0x345 && gsel == 0x42)
     return (u8)(r42 >> 8);
-  if (p == 0x8347)
+  if (p == 0x347)
     return dram[r43];
   return 0xFF;
 }
 
+/* ---- the floppy controller: MSR, DOR, and the commands the tool sends ---- */
+
+static u8 fdor, fcmd[9], fres[7];
+static unsigned fn, fneed, fnres, fpos, fpcn, fints, fst0;
+static int fint;
+static u32 fbusy_t, fbusy_len, fsectors;
+
+static u8 disk_byte(u32 lba, unsigned i) { return (u8)(lba * 7u + i * 3u + (i >> 8) * 29u + (lba >> 5)); }
+
+static void fdc_done(u8 a, u8 b, u8 c, u8 d, u8 e, u8 f, u8 g, u32 us) {
+  fres[0] = a; fres[1] = b; fres[2] = c; fres[3] = d; fres[4] = e; fres[5] = f; fres[6] = g;
+  fnres = 7;
+  fbusy_t = it8_clock_us();
+  fbusy_len = us;
+}
+
+static void fdc_read_data(void) {
+  u8 c = fcmd[2], h = fcmd[3], r = fcmd[4], eot = fcmd[6];
+  u32 left = (u32)dc[2].count + 1u, k = 0;
+  u8 IT8_FAR *dst = host(&dc[2]);
+  if (!dc[2].armed || dc[2].masked || (dc[2].mode & 0x0Fu) != 0x06u) {
+    puts("-sim: READ DATA with channel 2 not armed for a write to memory");
+    fdc_done((u8)(0x40u | (h << 2)), 0x10, 0, c, h, r, 2, 1000);
+    return;
+  }
+  if (c * 2u != fpcn || r == 0 || r > 9u || !(fdor & 0x10u)) {
+    fdc_done((u8)(0x40u | (h << 2)), 0x04, 0, c, h, r, 2, 100000ul);
+    return;
+  }
+  for (; r <= eot && left >= 512u; ++r, left -= 512u) {
+    u32 lba = ((u32)c * 2u + h) * 9u + r - 1u;
+    unsigned i;
+    for (i = 0; i < 512u; ++i)
+      dst[(unsigned)k++] = disk_byte(lba, i);
+    fsectors++;
+  }
+  fdc_done((u8)(h << 2), 0, 0, (u8)(c + 1u), h, 1, 2, (k / 512u) * 20000ul);
+}
+
+static void fdc_exec(void) {
+  u8 op = fcmd[0];
+  fn = 0;
+  fnres = fpos = 0;
+  switch (op) {
+  case 0x08: /* SENSE INTERRUPT */
+    if (fints) { fres[0] = (u8)(0xC0u | (4u - fints)); fints--; fnres = 2; }
+    else if (fint) { fres[0] = (u8)fst0; fint = 0; fnres = 2; }
+    else { fres[0] = 0x80; fnres = 1; }
+    fres[1] = (u8)fpcn;
+    fbusy_len = 0;
+    break;
+  case 0x07: fpcn = 0; fst0 = 0x20; fint = 1; break;
+  case 0x0F: fpcn = fcmd[2]; fst0 = 0x20u | (fcmd[1] & 4u); fint = 1; break;
+  case 0x4A:
+    if (fdor & 0x10u) fdc_done((u8)(fcmd[1] & 4u), 0, 0, (u8)(fpcn / 2u), (u8)((fcmd[1] >> 2) & 1u), 5, 2, 20000ul);
+    else fdc_done(0x40, 1, 0, 0, 0, 0, 0, 100000ul);
+    break;
+  case 0x46: fdc_read_data(); break;
+  }
+}
+
+static u8 fdc_read(u16 p) {
+  if (p == 0x3F4) {
+    if (!(fdor & 4u))
+      return 0;
+    if (fnres && it8_clock_us() - fbusy_t < fbusy_len)
+      return 0x10;
+    if (mode == SIM_STALL && fsectors >= 300ul && fnres) {
+      fsectors = 0;
+      stall(50000ul);
+    }
+    return fnres ? 0xD0 : fn ? 0x90 : 0x80;
+  }
+  if (p == 0x3F5 && fnres) {
+    u8 v = fres[fpos++];
+    if (fpos >= fnres)
+      fnres = 0;
+    return v;
+  }
+  return 0;
+}
+
+static void fdc_write(u16 p, u8 v) {
+  if (p == 0x3F2) {
+    if (!(fdor & 4u) && (v & 4u)) {
+      fints = 4;
+      fn = fnres = 0;
+    }
+    fdor = v;
+  } else if (p == 0x3F5 && !fnres && (fdor & 4u)) {
+    if (fn == 0)
+      fneed = v == 0x03 ? 3u : v == 0x07 || v == 0x4A ? 2u : v == 0x0F ? 3u : v == 0x46 ? 9u : 1u;
+    fcmd[fn++] = v;
+    if (fn == fneed)
+      fdc_exec();
+  }
+}
+
+/* ---- the NE2000 ---- */
+
+static u8 IT8_FAR *nram;      /* 8 KB, seen twice in 4000h-7FFFh */
+static unsigned nram_seg;
+static u8 ncr, nisr, nmar5;
+static unsigned nrsar, nrbcr;
+
+static u8 ne_prom(unsigned i) {
+  static const u8 mac[6] = { 0x02, 0x00, 0x00, 0x51, 0x4D, 0x01 }; /* a locally administered address */
+  return i < 12u ? mac[i / 2u] : 0x42;
+}
+
+static u8 IT8_FAR *ne_at(void) { return nrsar >= 0x4000u && nrsar < 0x8000u ? nram + (nrsar & 0x1FFFu) : NULL; }
+static void ne_step(void) { nrsar++; if (nrbcr && --nrbcr == 0) nisr |= 0x40; }
+
+static u8 ne_read(u16 p) {
+  unsigned r = p & 0x1Fu;
+  u8 v = 0;
+  if (r >= 0x10u && r < 0x18u) {
+    v = nrsar < 32u ? ne_prom(nrsar) : ne_at() ? *ne_at() : 0xFF;
+    ne_step();
+  } else if (r >= 0x18u) {
+    nisr |= 0x80;
+  } else if (r == 0) {
+    v = ncr;
+  } else if (ncr & 0x40u) {
+    v = r == 0x0Du ? nmar5 : 0;
+  } else {
+    v = r == 7u ? nisr : r == 0x0Au ? 0x50 : r == 0x0Bu ? 0x70 : 0;
+  }
+  return v;
+}
+
+static void ne_write(u16 p, u8 v) {
+  unsigned r = p & 0x1Fu;
+  if (r >= 0x10u && r < 0x18u) {
+    if (ne_at())
+      *ne_at() = v;
+    ne_step();
+  } else if (r == 0) {
+    ncr = v;
+  } else if (ncr & 0x40u) {
+    if (r == 0x0Du) nmar5 = v;
+  } else {
+    switch (r) {
+    case 7: nisr &= (u8)~v; break;
+    case 8: nrsar = (nrsar & 0xFF00u) | v; break;
+    case 9: nrsar = (nrsar & 0xFFu) | ((unsigned)v << 8); break;
+    case 10: nrbcr = (nrbcr & 0xFF00u) | v; break;
+    case 11: nrbcr = (nrbcr & 0xFFu) | ((unsigned)v << 8); break;
+    }
+  }
+}
+
+static int cards_reset(void) {
+  ncr = 0x21;
+  if (_dos_allocmem(0x200u, &nram_seg) != 0)
+    return 0;
+  nram = (u8 IT8_FAR *)MK_FP(nram_seg, 0);
+  return 1;
+}
+
 u8 sim_in8(u16 p) {
-  p = unalias(p);
   if (p >= 0xCFCu && p <= 0xCFFu)
     return (u8)(cfg_read() >> ((p & 3u) * 8u));
-  if (p >= 0x8340u && p <= 0x8347u && gus_on())
+  if (ddma_ch(p))
+    return 0xFF;
+  p = card_port(p);
+  if (p == 0x246 || (p >= 0x340u && p <= 0x347u))
     return gf1_read(p);
+  if (p >= 0x3F0u && p <= 0x3F7u)
+    return fdc_read(p);
+  if (p >= 0x300u && p <= 0x31Fu)
+    return ne_read(p);
   return 0xFF;
 }
 
 u16 sim_in16(u16 p) {
   if (p >= 0xCFCu && p <= 0xCFFu)
     return (u16)(cfg_read() >> ((p & 2u) * 8u));
-  return (u16)(sim_in8(p) | ((u16)sim_in8((u16)(p + 1u)) << 8));
+  {
+    u8 lo = sim_in8(p);   /* low byte first: a data port moves on at each read */
+    return (u16)(lo | ((u16)sim_in8((u16)(p + 1u)) << 8));
+  }
 }
 
 u32 sim_in32(u16 p) {
@@ -243,21 +460,21 @@ u32 sim_in32(u16 p) {
 }
 
 void sim_out8(u16 p, u8 v) {
-  p = unalias(p);
   if (p >= 0xCFCu && p <= 0xCFFu) {
     cfg_write((u8)(p & 3u), 1, v);
     return;
   }
-  if (p >= 0x8390u && p <= 0x839Fu && window_on()) {
-    ddma_write((u8)(p - 0x8390u), v);
+  if (ddma_ch(p)) {
+    ddma_write(&dc[ddma_ch(p)], (u8)(p & 15u), v);
     return;
   }
-  if (!gus_on())
-    return;
-  if (p == 0x8343u) gsel = v;
-  else if (p == 0x8344u) gf1_write(0, v);
-  else if (p == 0x8345u) gf1_write(1, v);
-  else if (p == 0x8347u) dram[r43] = v;
+  p = card_port(p);
+  if (p == 0x343u) gsel = v;
+  else if (p == 0x344u) gf1_write(0, v);
+  else if (p == 0x345u) gf1_write(1, v);
+  else if (p == 0x347u) dram[r43] = v;
+  else if (p >= 0x3F0u && p <= 0x3F7u) fdc_write(p, v);
+  else if (p >= 0x300u && p <= 0x31Fu) ne_write(p, v);
   (void)r44;
 }
 

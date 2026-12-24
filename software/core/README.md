@@ -24,13 +24,13 @@ core/
                  the two times and what blocks a switch, no clock (it8888vdma)
     setup.c      one setup per boot for every card: the port windows, the
                  order of the steps, and whether a boot had it already; the
-                 caller does each step (it8888ctl setup; later it8dos)
+                 caller does each step (it8888ctl setup, it8dos setup)
     recover.c    back to a clean IT8888 without a power-off: link reset, bridge
                  registers, bus reset, one read (it8888vdma; later it8dos)
     service_hw.c the service contract (isa8888_backend) straight on the
                  hardware through the platform contract: the bus cycles of
                  the Windows backend plus it8888vdma, with no driver (it8dos
-                 gusup; later Linux)
+                 gusup and test; later Linux)
   fdc/         floppy controller logic with no I/O: geometry, C/H/S, command
                bytes, result checks (dftfdc driver, it8888ctl, core floppy)
   cards/       card-level logic: Sound Blaster, GUS and NE2000 stream mapping,
@@ -39,7 +39,8 @@ core/
                service (isa8888_floppy: it8888ctl fdc-*, DOSBox-X card = fdc);
                the GF1 and PicoGUS registers, DRAM peek/poke and the GUS DDMA
                upload sequence (isa8888_gf1: it8888ctl gus-*/pgus-*, it8dos
-               gusup; the bridge takes its register layout from it)
+               gusup; the bridge takes its register layout from it); an NE2000's
+               address and buffer RAM (isa8888_ne2k: it8dos test)
   backends/    implementations of the service contract (isa8888_backend in
                cards/isa8888_bridge.h)
     win32/     user mode on Windows: IOCTLs to it8888vdma.sys

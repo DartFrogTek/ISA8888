@@ -518,6 +518,107 @@ static void test_batch_and_stop(void)
   }
 }
 
+static int m_dmar(void *c, uint32_t off, uint8_t *d, uint32_t n)
+{
+  (void)c;
+  memcpy(d, dmabuf + off, n);
+  return 0;
+}
+
+static void open_floppy(int stop_on_slow)
+{
+  isa8888_platform p;
+  isa8888_svc_opts o;
+  platform(&p);
+  p.dma_read = m_dmar;
+  memset(&o, 0, sizeof o);
+  o.channel_allow = 0x06;
+  o.stop_on_slow = stop_on_slow;
+  reset_model();
+  CHECK(isa8888_svc_open(&S, &p, &o) == ISA8888_SVC_OK);
+  isa8888_svc_backend(&S, &B);
+  nlg = 0;
+}
+
+/* backends/win32 arm_fdc: gate, arm masked, gate, command 00h, start; the
+   finish begins with a gate read */
+static void expect_fdc_arm(uint8_t mode)
+{
+  SETTLE();                 /* gate */
+  SETTLE();                 /* DDMA_ARM: settle */
+  AT(K_IOW, 0x83AD, 0x00);
+  AT(K_IOW, 0x83A0, 0x00);  /* 120200h */
+  AT(K_IOW, 0x83A1, 0x02);
+  AT(K_IOW, 0x83A2, 0x12);
+  AT(K_IOW, 0x83A3, 0x00);
+  AT(K_IOW, 0x83A4, 0xFF);
+  AT(K_IOW, 0x83A5, 0x11);
+  AT(K_IOW, 0x83A8, 0x00);
+  AT(K_IOW, 0x83AB, mode);
+  SETTLE();                 /* gate */
+  AT(K_IOW, 0x83A8, 0x00);  /* command 00h */
+  SETTLE();                 /* DDMA_START */
+  AT(K_IOW, 0x83AF, 0x00);
+}
+
+static void test_floppy_calls(void)
+{
+  int gone = 7;
+  uint8_t b[4];
+  printf("floppy: both directions on channel 2, buffer reads, stop on slow\n");
+  open_plain(0);
+  CHECK(B.dma_read == 0 && B.ddma_arm_read == 0);   /* a platform without dma_read */
+  open_floppy(0);
+  CHECK(B.dma_isa_offset(B.ctx, 0x2400) == 0 && B.dma_isa_offset(B.ctx, 0x10001ul) == 0xFFFFFFFFul);
+  S.p.dma_phys = 0x12F000ul;                        /* a buffer across a 64 KB line */
+  CHECK(B.dma_isa_offset(B.ctx, 0x1000) == 0 && B.dma_isa_offset(B.ctx, 0x1001) == 0x1000ul);
+  CHECK(B.ddma_arm_read(B.ctx, 2, 0, 0x1001, 0) != 0 && nlg == 0);
+  S.p.dma_phys = 0x120000ul;
+  dmabuf[0x202] = 0x77;
+  CHECK(B.dma_read(B.ctx, 0x200, b, 4) == 0 && b[2] == 0x77);
+  CHECK(B.dma_read(B.ctx, 0xFFFE, b, 4) != 0);
+
+  CHECK(B.ddma_arm_read(B.ctx, 1, 0x200, 0x1200, 0) != 0 && nlg == 0);
+  CHECK(B.ddma_arm_read(B.ctx, 2, 0x200, 0x1200, 0) == 0);
+  expect_start();
+  expect_fdc_arm(0x46);     /* single, write to memory, channel 2 */
+  expect_end();
+  nlg = 0;
+  CHECK(B.ddma_finish(B.ctx, &gone) == 0 && gone == 0);
+  expect_start();
+  SETTLE();                 /* gate */
+  SETTLE();
+  AT(K_IOW, 0x83AF, 0x04);
+  AT(K_IOW, 0x83AD, 0x00);
+  CHECK(nlg == 8);
+  nlg = 0;
+  CHECK(B.ddma_arm_write(B.ctx, 2, 0x200, 0x1200, 0) == 0);
+  expect_start();
+  expect_fdc_arm(0x4A);
+  expect_end();
+  /* the gate before a finish is slow: no window writes, stopped */
+  nlg = 0;
+  slow_next = 25000;
+  CHECK(B.ddma_finish(B.ctx, &gone) != 0 && gone == 1 && nlg == 1 && S.block);
+
+  /* stop_on_slow: any slow access ends everything, in the middle of a call too */
+  open_floppy(1);
+  slow_next = 25000;
+  CHECK(B.port_read(B.ctx, 0x87F4, b) == 0 && S.block && S.st.blocks == 1);
+  nlg = 0;
+  CHECK(B.port_read(B.ctx, 0x87F4, b) != 0 && B.port_write(B.ctx, 0x87F5, 0) != 0);
+  CHECK(B.ddma_arm_start(B.ctx, 1, 16, 0) != 0 && B.ddma_arm_read(B.ctx, 2, 0, 16, 0) != 0);
+  CHECK(B.ddma_finish(B.ctx, &gone) != 0 || gone == 1);
+  CHECK(nlg == 0);
+  open_floppy(1);
+  slow_next = 25000;        /* the settle read of the arm */
+  CHECK(B.ddma_arm_start(B.ctx, 1, 0x1000, 0) != 0 && nlg == 1);
+  /* without it, a slow access is only counted, as before */
+  open_floppy(0);
+  slow_next = 25000;
+  CHECK(B.port_read(B.ctx, 0x87F4, b) == 0 && !S.block && S.st.slow == 1);
+}
+
 int main(void)
 {
   test_open();
@@ -527,6 +628,7 @@ int main(void)
   test_ring();
   test_watchdog();
   test_batch_and_stop();
+  test_floppy_calls();
   if (fails) {
     printf("service_hw: %d FAILED\n", fails);
     return 1;

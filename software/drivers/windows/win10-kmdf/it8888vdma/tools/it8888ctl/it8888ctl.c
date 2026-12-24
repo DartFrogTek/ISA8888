@@ -3847,13 +3847,18 @@ static int ddst_poweron(FILETIME *when, unsigned *type) {
   EvtClose(q);
   return rc;
 }
-static int ddst_reinstalled(char *msg, size_t msglen) {
+/* 0 = the card can be used, 1 = not before a full power-off (msg says why),
+   -1 = cannot tell.  A start from hibernation or Fast Startup is fine once the
+   driver saw the power go and `recover` worked after it (GET_STATE), the same
+   rule as Test-IsaResume in tests/card_pick.ps1. */
+static int ddst_reinstalled(HANDLE h, char *msg, size_t msglen) {
   DEVINST di = 0;
   FILETIME inst, boot;
   DEVPROPTYPE t;
   ULONG sz;
   ULONGLONG up = GetTickCount64();
   ULARGE_INTEGER now;
+  const char *resumed = "";
   if (!it_devinst(&di)) { snprintf(msg, msglen, "IT8888 device not found in PnP"); return -1; }
   sz = sizeof(inst);
   if (CM_Get_DevNode_PropertyW(di, &DEVPKEY_Device_InstallDate, &t, (PBYTE)&inst, &sz, 0) != CR_SUCCESS || t != DEVPROP_TYPE_FILETIME)
@@ -3868,18 +3873,28 @@ static int ddst_reinstalled(char *msg, size_t msglen) {
     if (ddst_poweron(&pw, &bt) == 0 && CompareFileTime(&pw, &boot) > 0) boot = pw;
     if (tb) bt = (unsigned)atoi(tb);
     if (bt != 0) {
-      snprintf(msg, msglen, "this power-on was a Windows Fast Startup resume (boot type %u): the IT8888 was powered off but "
-               "the driver kept its old state. Do a full shutdown (shutdown /s /t 0), power off at the wall, boot, set up again", bt);
-      return 1;
+      IT8888_STATE st;
+      int known = drv_state(h, &st) == 0 && (st.Features & IT8888_FEATURE_POWER_WATCH) && st.PowerLostCount > 0;
+      if (known && (st.Flags & IT8888_STATE_POWER_LOST)) {
+        snprintf(msg, msglen, "Windows came back from hibernation or a Fast Startup and the card setup went with the power: "
+                 "run testbed\\recover.ps1 first");
+        return 1;
+      }
+      if (!known || st.RecoverCount == 0) {
+        snprintf(msg, msglen, "this start was a Windows Fast Startup or a return from hibernation (boot type %u) and the driver "
+                 "did not see the power go: shutdown /s /t 0, power off at the wall, boot, set up again", bt);
+        return 1;
+      }
+      resumed = "; back from hibernation or Fast Startup, card reset since then";
     }
   }
   {
     SYSTEMTIME a, b2, la, lb;
     FileTimeToSystemTime(&inst, &a); FileTimeToSystemTime(&boot, &b2);
     SystemTimeToTzSpecificLocalTime(NULL, &a, &la); SystemTimeToTzSpecificLocalTime(NULL, &b2, &lb);
-    snprintf(msg, msglen, "driver installed %04u-%02u-%02u %02u:%02u:%02u, this boot started %04u-%02u-%02u %02u:%02u:%02u",
+    snprintf(msg, msglen, "driver installed %04u-%02u-%02u %02u:%02u:%02u, this boot started %04u-%02u-%02u %02u:%02u:%02u%s",
              la.wYear, la.wMonth, la.wDay, la.wHour, la.wMinute, la.wSecond,
-             lb.wYear, lb.wMonth, lb.wDay, lb.wHour, lb.wMinute, lb.wSecond);
+             lb.wYear, lb.wMonth, lb.wDay, lb.wHour, lb.wMinute, lb.wSecond, resumed);
   }
   return CompareFileTime(&inst, &boot) > 0 ? 1 : 0;
 }
@@ -3984,11 +3999,11 @@ static int ddst_bisect(HANDLE h, int ac, char **av) {
   if (doom) ddst_say("doom: run right after a dev_gus_doom session; the first probe says whether the session or the bridge exit left the window dead");
   ddst_say("log: %s (flushed before every step)", logpath);
   {
-    int re = ddst_reinstalled(m, sizeof(m));
+    int re = ddst_reinstalled(h, m, sizeof(m));
     ddst_say("preflight: %s", m);
     (void)ddst_features(h);
     if (re != 0 && !force) {
-      ddst_say("refusing: %s (force=1 to run anyway)", re == 1 ? "the driver was reinstalled after this power-on, or this power-on was a Fast Startup resume (see above); full shutdown and boot first" : "cannot tell when the driver was installed");
+      ddst_say("refusing: %s (force=1 to run anyway)", re == 1 ? "the driver was reinstalled after this power-on, or the card was not reset after a hibernation or Fast Startup (see above)" : "cannot tell when the driver was installed");
       rc = 1; goto b11_out;
     }
   }
@@ -4242,11 +4257,11 @@ static int ddst_s12(HANDLE h, int ac, char **av) {
   ddst_say("ddma-step-test 12: does a config read between ISA I/O and a DDMA-window access keep the window alive? (fresh boot)");
   ddst_say("log: %s (flushed before every step)", logpath);
   {
-    int re = ddst_reinstalled(m, sizeof(m));
+    int re = ddst_reinstalled(h, m, sizeof(m));
     ddst_say("preflight: %s", m);
     (void)ddst_features(h);
     if (re != 0 && !force) {
-      ddst_say("refusing: %s (force=1 to run anyway)", re == 1 ? "the driver was reinstalled after this power-on, or this power-on was a Fast Startup resume (see above); full shutdown and boot first" : "cannot tell when the driver was installed");
+      ddst_say("refusing: %s (force=1 to run anyway)", re == 1 ? "the driver was reinstalled after this power-on, or the card was not reset after a hibernation or Fast Startup (see above)" : "cannot tell when the driver was installed");
       rc = 1; goto s12_out;
     }
   }
@@ -4432,13 +4447,13 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
      and the card setup wrote (the proven DDMA state of 2026-12-01). */
   {
     char m[256];
-    int re = ddst_reinstalled(m, sizeof(m));
+    int re = ddst_reinstalled(h, m, sizeof(m));
     IT8888_INFO inf;
     IT8888_CFG_ACCESS c5c = {0x5C, 4, 0, 0}, c60 = {0x60, 4, 0, 0};
     int ok = 1;
     ddst_say("preflight: %s", m);
     (void)ddst_features(h);
-    if (re == 1 && !force) { ddst_say("preflight: FAIL - driver reinstalled after this power-on, or a Fast Startup resume (see above): full shutdown, boot, card setup, then this test"); ok = 0; }
+    if (re == 1 && !force) { ddst_say("preflight: FAIL - driver reinstalled after this power-on, or the card was not reset after a hibernation or Fast Startup (see above)"); ok = 0; }
     if (re < 0 && !force) { ddst_say("preflight: FAIL - cannot tell when the driver was installed (force=1 to run anyway)"); ok = 0; }
     memset(&inf, 0, sizeof(inf));
     cfg_settle(h);
@@ -5694,7 +5709,7 @@ static int sbst_rearm_quiet(HANDLE h, unsigned ch, uint32_t n, double t[5], IT88
 /* Read-only preflight.  1 = refuse. */
 static int sbst_preflight(HANDLE h, unsigned ch, int need_dma, unsigned force, uint32_t need_bytes) {
   char m[256];
-  int re = ddst_reinstalled(m, sizeof(m)), ok = 1;
+  int re = ddst_reinstalled(h, m, sizeof(m)), ok = 1;
   uint32_t f;
   IT8888_INFO inf;
   IT8888_CFG_ACCESS c58 = {0x58, 4, 0, 0}, c5c = {0x5C, 4, 0, 0}, c60 = {0x60, 4, 0, 0};
@@ -5702,7 +5717,7 @@ static int sbst_preflight(HANDLE h, unsigned ch, int need_dma, unsigned force, u
   ddst_say("preflight: %s", m);
   f = ddst_features(h);
   if ((f & 3u) != 3u && !force) { ddst_say("preflight: FAIL - driver features %08X lack the config settle bits 00000003 (install the settle driver)", f); ok = 0; }
-  if (re == 1 && !force) { ddst_say("preflight: FAIL - driver reinstalled after this power-on, or a Fast Startup resume (see above): full shutdown and boot first"); ok = 0; }
+  if (re == 1 && !force) { ddst_say("preflight: FAIL - driver reinstalled after this power-on, or the card was not reset after a hibernation or Fast Startup (see above)"); ok = 0; }
   if (re < 0 && !force) { ddst_say("preflight: FAIL - cannot tell when the driver was installed (force=1 to run anyway)"); ok = 0; }
   memset(&inf, 0, sizeof(inf));
   cfg_settle(h);
@@ -6141,11 +6156,11 @@ static int cmd_port_cfg_probe(HANDLE h, int ac, char **av) {
   if (!r6_off) ddst_say("options: rule 6 guardgap=%u ms", r6_gap_ms);
   ddst_say("log: %s (flushed before every step; after a freeze the last line is the step that hung)", logpath);
   /* Preflight (read-only) */
-  re = ddst_reinstalled(m, sizeof(m));
+  re = ddst_reinstalled(h, m, sizeof(m));
   ddst_say("preflight: %s", m);
   f = ddst_features(h);
   if ((f & 3u) != 3u && !force) { ddst_say("preflight: FAIL - driver features %08X lack the config settle bits 00000003", f); ok = 0; }
-  if (re == 1 && !force) { ddst_say("preflight: FAIL - driver reinstalled after this power-on, or a Fast Startup resume: full shutdown and boot first"); ok = 0; }
+  if (re == 1 && !force) { ddst_say("preflight: FAIL - driver reinstalled after this power-on, or the card was not reset after a hibernation or Fast Startup (see above)"); ok = 0; }
   if (re < 0 && !force) { ddst_say("preflight: FAIL - cannot tell when the driver was installed (force=1 to run anyway)"); ok = 0; }
   memset(&inf, 0, sizeof(inf));
   memset(cw, 0, sizeof(cw));
@@ -8460,15 +8475,24 @@ static int cmd_bridge_reset(HANDLE h, int ac, char **av) {
 }
 
 /* recover (2026-12-24): back to a clean card without a power-off.  The driver
-   does it (IOCTL_IT8888_RECOVER, core hw/recover.c), because after a timed-out
-   access every other bus access can freeze the PC.  Works while the driver
-   refuses everything else.  Last line for the scripts: "RECOVER: ...". */
+   does it (IOCTL_IT8888_RECOVER, core hw/recover.c).  For a card that lost its
+   setup in sleep, or a healthy one.  Not after an access that timed out: that
+   froze the PC on 2026-12-24 (docs/isa8888/asm1083.md), so it refuses then,
+   unless forced.  Last line for the scripts: "RECOVER: ...". */
 static int cmd_recover(HANDLE h, int ac, char **av) {
   IT8888_RECOVER v;
   DWORD r = 0;
-  int go = ac == 3 && !strcmp(av[2], "yes");
-  if (ac > 2 && !go) { puts("recover [yes]   reset the slot, the bridge, the IT8888 and the ISA cards; without yes: only say whether it is possible\n"
-                            "  Exit 0 = the card answers (run setup again) or possible, 2 = not possible, nothing sent, 3 = power off at the wall for 30 s"); return 2; }
+  int go = ac >= 3 && !strcmp(av[2], "yes");
+  int force = go && ac == 4 && !strcmp(av[3], "force");
+  IT8888_SAFETY s;
+  if (ac > 2 && (!go || (ac > 3 && !force))) { puts("recover [yes [force]]   reset the slot, the bridge, the IT8888 and the ISA cards; without yes: only say whether it is possible\n"
+                            "  Exit 0 = the card answers (run setup again) or possible, 2 = not possible, nothing sent, 3 = power off at the wall for 30 s\n"
+                            "  Refused after an access that timed out: the reset then froze the PC. force: try it all the same"); return 2; }
+  if (!force && drv_safety(h, &s) == 0 && (s.SlowCount || (s.Flags & IT8888_SAFETY_F_LATCHED))) {
+    puts("RECOVER: REFUSED a card access timed out, and a reset after that can freeze the PC. Nothing was sent. Save your work, shut down, "
+         "power off at the wall for 30 s");
+    return 3;
+  }
   memset(&v, 0, sizeof(v));
   v.Version = IT8888_RECOVER_VERSION;
   v.Flags = go ? IT8888_RECOVER_GO : 0;
@@ -10038,9 +10062,9 @@ static int cmd_ddma_precheck(HANDLE h, int ac, char **av) {
          first4 ? "PCI config reads, read 8246, and W1C clears of the received-master-abort bits" : (first || first2 || first3) ? "PCI config reads plus normal GUS PIO stimuli, no DMA" : "read-only: PCI config reads only");
   {
     char m[200];
-    int re = ddst_reinstalled(m, sizeof(m));
+    int re = ddst_reinstalled(h, m, sizeof(m));
     PC_SAY("driver: %s", m);
-    if (re == 1) PC_FLAG("the driver was (re)installed after this power-on, or this power-on was a Fast Startup resume");
+    if (re == 1) PC_FLAG("the driver was (re)installed after this power-on, or the card was not reset after a hibernation or Fast Startup");
   }
   if (watch || first || first2 || first3 || first4) {
     int wrc = watch ? pc_watch(h, watch, rb, rd, rf) : first4 ? pc_first_read4(h, first4, rb, rd, rf) : first3 ? pc_first_read3(h, first3, rb, rd, rf)
@@ -10283,10 +10307,10 @@ static int fdc_preflight(HANDLE h, fdc_run *r, unsigned need, int force) {
   char msg[512], err[400];
   memset(r, 0, sizeof(*r));
   {
-    int re = ddst_reinstalled(msg, sizeof(msg));
+    int re = ddst_reinstalled(h, msg, sizeof(msg));
     ddst_say("preflight: %s", msg);
     (void)ddst_features(h);
-    if (re != 0 && !force) { ddst_say("refusing: the driver was reinstalled after this power-on (or cannot tell); full shutdown and boot first (force=1 to run anyway)"); return 1; }
+    if (re != 0 && !force) { ddst_say("refusing: see the line above (driver reinstalled after this power-on, or a start from hibernation or Fast Startup without a card reset, or cannot tell); force=1 to run anyway"); return 1; }
   }
   if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); return 1; }
   if ((need & 0x04u) && !(ds.ChannelAllowMask & 0x04u)) {

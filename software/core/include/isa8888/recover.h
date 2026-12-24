@@ -1,8 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * recover - get an IT8888 and its ISA cards back to their power-on state
- * without switching the PC off: after an access that timed out, after a DMA
- * channel was left running, or after the slot lost its power in sleep.
+ * without switching the PC off: after the slot lost its power in sleep (passed),
+ * for a healthy card (passed), or after a DMA channel was left running (not
+ * tried on the card).
+ *
+ * NOT directly after an access that timed out.  On 2026-12-24 the timed-out read
+ * itself was harmless, but this sequence then froze the PC, and by hand it had not
+ * brought the IT8888 back either (2026-12-17).  What worked that day, twice: only
+ * the hot reset, which leaves the bridge with bus numbers 0, then sleep, which
+ * takes the slot's power away, then this sequence (software/testbed/recover.ps1).
+ * The caller has to know that an access timed out; it8888ctl refuses then.
  *
  * What is known (ASM1083, 2026-12-17, docs/isa8888/asm1083.md):
  * - An access the IT8888 does not answer kills the ASM1083 too: the next one

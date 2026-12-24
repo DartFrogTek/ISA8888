@@ -228,6 +228,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     if (outb >= sizeof(IT8888_SAFETY)) {
       IT8888_SAFETY *o = (IT8888_SAFETY *)out;
       *o = g_sf;
+      if (getenv("ISA8888_FAKE_TIMED_OUT")) { o->SlowCount = 1; o->SlowLastUs = 46000; }   /* an earlier access timed out */
       o->Flags = (g_latched ? IT8888_SAFETY_F_LATCHED : 0u) | (g_r6_pend ? IT8888_SAFETY_F_RULE6_PENDING : 0u);
       n = sizeof(*o);
     }

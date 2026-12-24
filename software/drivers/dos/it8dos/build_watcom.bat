@@ -42,11 +42,13 @@ wcl -q -c -ml -3 -bt=dos -fo=%OBJDIR%\dos_vdma.obj  -fr=%ERRDIR%\dos_vdma.err  d
 if errorlevel 1 goto fail
 wcl -q -c -ml -3 -bt=dos -fo=%OBJDIR%\dos_svc.obj   -fr=%ERRDIR%\dos_svc.err   dos_svc.c
 if errorlevel 1 goto fail
+wcl -q -c -ml -3 -bt=dos -fo=%OBJDIR%\dos_cards.obj -fr=%ERRDIR%\dos_cards.err dos_cards.c
+if errorlevel 1 goto fail
 wcl -q -c -ml -3 -bt=dos -fo=%OBJDIR%\dos_sim.obj   -fr=%ERRDIR%\dos_sim.err   dos_sim.c
 if errorlevel 1 goto fail
 
 echo Linking %EXE%...
-wcl -q -ml -3 -bt=dos -lr -fe=%EXE% ^
+wcl -q -ml -3 -bt=dos -lr -k8192 -fe=%EXE% ^
   %OBJDIR%\dosmain.obj ^
   %OBJDIR%\dos_pci.obj ^
   %OBJDIR%\dos_io.obj ^
@@ -54,6 +56,7 @@ wcl -q -ml -3 -bt=dos -lr -fe=%EXE% ^
   %OBJDIR%\dos_ddma.obj ^
   %OBJDIR%\dos_vdma.obj ^
   %OBJDIR%\dos_svc.obj ^
+  %OBJDIR%\dos_cards.obj ^
   %OBJDIR%\dos_sim.obj
 if errorlevel 1 goto fail
 

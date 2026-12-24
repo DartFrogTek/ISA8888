@@ -3,6 +3,43 @@
 This is a DOS-side port of the current Windows/KMDF IT8888 VDMA/DDMA bring-up code.
 It is intentionally a **plain DOS test utility/library**, not a resident driver yet.
 
+## Test every card on real DOS (setup, cards, test)
+
+Written 2026-12-24. Run in simulation only: not yet run on the card.
+
+`it8dos test` does on real DOS what `software\testbed\regress.ps1` does on Windows, with the same core code: one card setup per boot, the list of cards that answer, then a test of each card.
+
+1. In Windows, make a FreeDOS USB stick with Rufus (this erases the stick) and copy `dist\it8dos.exe` to it.
+2. Shut down (`shutdown /s /t 0`, so no Fast Startup), switch the PC off at the wall for 30 seconds, and put the known-good disk in the floppy drive.
+3. Boot the stick. The PC has to boot it the old way (BIOS or CSM, no Secure Boot). Do not load EMM386 or JEMM386.
+4. Run:
+
+```bat
+it8dos test sha=839D351F1C97
+```
+
+`sha=` takes the first digits of the SHA-256 that `regress.ps1` shows for the same disk, and the test fails if the disk reads differently. Without it the SHA-256 is only shown. Bring back `IT8DOS.LOG` from the stick.
+
+| Test | What it does |
+|---|---|
+| clock | the microsecond clock against the BIOS tick: without it no slow access could be seen |
+| cards that answer | floppy controller, PicoGUS or Gravis Ultrasound, Sound Blaster, NE2000, PicoMEM, video card |
+| floppy READ ID, floppy image | both heads, then the whole disk by DMA on channel 2 |
+| PicoGUS DDMA upload | 11 DMA uploads on channel 1, every byte read back |
+| floppy and GUS at once | the whole disk again with an upload after each track and PicoGUS port access during the floppy's DMA |
+| NE2000 address, NE2000 buffer RAM | the station address, and 96 words written and read back. Nothing goes on the network |
+| slow accesses | none of 20 ms or more |
+
+- It only reads the floppy.
+- Every line goes to `IT8DOS.LOG` (`log=<file>`) and to the disk at once. If the PC freezes, the last line is the step that did it.
+- One access of 20 ms or more stops all card access. Then power off at the wall for 30 seconds.
+- Ctrl-C ends it between two steps.
+- Exit code: 0 pass, 1 bad options, 2 not run, 5 a test failed, 6 card access stopped or no setup possible: power off.
+- Options: `disk=1200k` (or `360k-250`, `320k`, `320k-250`), `out=<file>` for an image of the disk, `skip=fdc,gus,ne2k`.
+- `it8dos setup` does only the card setup, `it8dos cards` the setup and the list. A second run in the same boot writes nothing to the setup. After `gussetup` or `init` it refuses: restart the PC first.
+- `it8dos setup pgus` and `it8dos cards pgus` open the PicoGUS's control port in place of the VGA's port 102h.
+- DOS has no card memory (A0000h-FFFFFh) through the card yet.
+
 ## What was ported
 
 From the Windows source, this DOS version keeps the parts that matter under DOS:
@@ -72,7 +109,7 @@ build_watcom.bat
 Equivalent command:
 
 ```bat
-wcl -ml -3 -bt=dos -fe=it8dos.exe dosmain.c dos_pci.c dos_io.c dos_dma.c dos_ddma.c dos_vdma.c dos_svc.c dos_sim.c
+wcl -ml -3 -bt=dos -k8192 -fe=it8dos.exe dosmain.c dos_pci.c dos_io.c dos_dma.c dos_ddma.c dos_vdma.c dos_svc.c dos_cards.c dos_sim.c
 ```
 
 Use real DOS or DOS 7/Win9x DOS mode first. DOSBox will not work for real hardware unless you are running on a DOSBox fork with real PCI/port passthrough.
@@ -147,7 +184,7 @@ The first run asks for the Open Watcom folder and keeps the answer in `build\wat
 
 ## GUS upload on the portable service (gussetup, gusup)
 
-`gusup` is the first user of `software/core/hw/service_hw.c` on hardware: the same backend the DOSBox-X bridge uses on Windows, here straight on the IT8888 with no driver. It runs the sequence of `it8888ctl gus-ddma-tone-test` and the bridge's GUS upload: buffer filled, DRAM test, arm + start channel 1, GF1 kick (42h, 41h = 01h), off the bus for the expected time, poll 41h bit 6, finish at once, then a PIO read-back of every byte. Not yet run on the card.
+`gusup` is the first user of `software/core/hw/service_hw.c` on hardware: the same backend the DOSBox-X bridge uses on Windows, here straight on the IT8888 with no driver. It runs the sequence of `it8888ctl gus-ddma-tone-test` and the bridge's GUS upload: buffer filled, DRAM test, arm + start channel 1, GF1 kick (42h, 41h = 01h), off the bus for the expected time, poll 41h bit 6, finish at once, then a PIO read-back of every byte. Not yet run on the card. It also runs after `it8dos setup`, whose windows are larger.
 
 Boot real DOS (not DOSBox, not a Windows DOS box) with the PicoGUS in GUS mode, then:
 
@@ -167,7 +204,7 @@ If `gusup` says the IT8888 does not answer after the finish, power off before th
 
 ## Without a card: -sim and DOSBox-X
 
-`-sim` runs a command on a simulated machine (`dos_sim.c`) in place of the real ports, so `path`, `gussetup` and `gusup` can be run in DOSBox or DOSBox-X to catch crashes and wrong output before a real DOS boot. Only the PIT and the interrupt controller are real; every PCI config and card port goes to the simulation: root port 00:1C.3, the IT8893 bridge at 03:00.0, the IT8888 at 04:08.0, its DDMA window, and a GF1 with 64 KiB of DRAM whose DMA copies from the real DOS buffer and reports terminal count after the time 110 KB/s takes.
+`-sim` runs a command on a simulated machine (`dos_sim.c`) in place of the real ports, so `path`, `gussetup` and `gusup` can be run in DOSBox or DOSBox-X to catch crashes and wrong output before a real DOS boot. Only the PIT and the interrupt controller are real; every PCI config and card port goes to the simulation: root port 00:1C.3, the IT8893 bridge at 03:00.0, the IT8888 at 04:08.0, its DDMA and port windows, a GF1 with 64 KiB of DRAM whose DMA copies from the real DOS buffer and reports terminal count after the time 110 KB/s takes, a floppy controller with a 360K disk, and an NE2000.
 
 The simulated machine lasts one it8dos run, so join commands with ` + ` (each runs only if the one before succeeded):
 
@@ -177,6 +214,8 @@ it8dos -sim:notc gussetup + gusup
 it8dos -sim:nocard gussetup + gusup
 it8dos -sim:gone gussetup + gusup
 it8dos -sim:slow gussetup + gusup 4096
+it8dos -sim:asm test sha=63D87868011E
+it8dos -sim:stall test
 ```
 
 | Mode | The simulation | What `gusup` should print |
@@ -186,6 +225,8 @@ it8dos -sim:slow gussetup + gusup 4096
 | `nocard` | nothing at the GUS ports | `read FF/FF, want 55/AA ... Nothing armed.`, exit 4 |
 | `gone` | the IT8888 stops answering config reads after the finish | 20 retries, `IT8888 NOT ANSWERING`, exit 6 |
 | `slow` | each 41h read takes 25 ms | `no TC (a 41h poll was slow)`, exit 7 |
+| `asm` | the bridge is an ASM1083 | as `ok`; `test` passes |
+| `stall` | as `asm`, and one floppy access takes 50 ms | `test` stops at sector 297 with no further access, exit 6 |
 
 From PowerShell, with the DOSBox-X that `software\emulators\dosbox-x\build.ps1` built (any DOSBox works, since `-sim` touches no card port):
 

@@ -41,7 +41,7 @@ Check it:
 
 Turn Fast Startup off: Control Panel, Power Options, "Choose what the power buttons do". With it on, "Shut down" is a kind of hibernation, and the card scripts ask for `recover.ps1` or a complete shutdown (`shutdown /s /t 0`).
 
-In sleep and hibernation the slot loses its power, so the card setup is gone. From version 0.6 the driver notices, refuses every card access (error 1167, `it8888ctl state` says POWER LOST) and sends nothing to the bus. Run `software\testbed\recover.ps1` to set the card up again, or power off. Neither has been tried on the card yet (2026-12-24).
+In sleep and hibernation the slot loses its power, so the card setup is gone. From version 0.6 the driver notices, refuses every card access (error 1167, `it8888ctl state` says POWER LOST) and sends nothing to the bus. Run `software\testbed\recover.ps1` to set the card up again, or power off. On 2026-12-24 the M93p slept once, the driver noticed, and `recover.ps1` set all three cards up again; a full regression run passed after it. Windows reported that wake-up as a return from hibernation (boot type 2). Fast Startup has not been tried.
 
 ## Floppy driver
 

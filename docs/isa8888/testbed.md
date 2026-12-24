@@ -36,7 +36,7 @@ This builds `out/hdd.img`, a raw hard disk image (MBR and one FAT16 partition, 2
 
 `software/testbed/regress.ps1` runs a fixed set of tests on the fitted card, compares them with this PC's known-good results and says PASS or FAIL. Run it after every change to the driver, it8888ctl or `software/core`.
 
-Run it in an elevated Windows PowerShell with DOSBox-X closed, after a full power-off and boot. Since 2026-12-24 one run tests every fitted card. That version has not run on the card yet.
+Run it in an elevated Windows PowerShell with DOSBox-X closed, after a full power-off and boot. Since 2026-12-24 one run tests every fitted card. It passed four times that day on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: twice after a power-off, once after three `recover.ps1` resets in the same boot, and once after sleep. A fifth run with `-WriteTest` passed too: one track formatted, written and read back, and the whole disk the same as before. After sleep, run `recover.ps1` instead of powering off.
 
 ```powershell
 cd software\testbed
@@ -80,17 +80,27 @@ Passed on the M93p on 2026-12-24 behind the ASM1083: one setup, then `regress.ps
 
 ## Recovery without a power-off
 
-`recover.ps1` resets the slot, the IT8888 and the ISA bus, runs the card setup again and lists the cards. It is meant for three cases: after sleep or hibernation, after a slow access, and when a program ended with DMA still running. It needs driver 0.6. **It has not passed on the card yet:** the first run on 2026-12-24 reset nothing and said PASS all the same. That is fixed, and the resets are checked now. Until its test has passed on your PC, power off after a slow access.
+`recover.ps1` resets the slot, the IT8888 and the ISA bus, runs the card setup again and lists the cards. It is meant for after sleep or hibernation, and for when a program ended with DMA still running (that second case has not been tried on the card). It needs driver 0.6. On 2026-12-24 it passed on the M93p behind the ASM1083 with three healthy cards, three times in a row (about 2.2 s each), and once after sleep.
+
+**After an access that timed out** (behind the ASM1083, while the PC still runs) `recover.ps1` goes through sleep. It asks first, resets only the PCIe link, which closes the bridge, puts the PC to sleep so that the slot loses its power, and does the normal recovery after you wake it. Leave the PC asleep for at least 30 s. This passed twice on the M93p on 2026-12-24, with time-outs made on purpose, and a full `regress.ps1` passed after each. It can still freeze the PC, and the sure way stays a power-off at the wall. Without the sleep it does not work: part 2 of the test froze the PC that day, so `it8888ctl recover` alone refuses after a time-out.
+
+`recover.ps1` needs an `it8888ctl.exe` that lists `recover [yes [force]]`. To rebuild only the tool, from `software\drivers\windows\win10-kmdf\it8888vdma` in PowerShell:
+
+```powershell
+cmd /v:on /c 'call scripts\find_vs.bat && call "!VSDEV!" && msbuild tools\it8888ctl\it8888ctl.vcxproj /t:Build /p:Configuration=Debug /p:Platform=x64 /p:SpectreMitigation=false /v:minimal'
+copy tools\it8888ctl\x64\Debug\it8888ctl.exe dist\Debug_x64\
+```
 
 ```powershell
 cd software\testbed
 .\recover.ps1 -DryRun          # print the steps, touch nothing
-.\recover.ps1 -Test -Part 1    # a healthy card, three times
-.\recover.ps1 -Test -Part 2    # make one access time out, then recover: CAN FREEZE THE PC
-.\recover.ps1                  # recover now
+.\recover.ps1 -Test            # reset a healthy card, three times
+.\recover.ps1 -Test -Part 2    # make one access time out, then reset: FREEZES THE PC, only for another PC or a changed reset
+.\recover.ps1 -Test -Part 3    # the same time-out, then the way through sleep: passed twice, CAN FREEZE THE PC
+.\recover.ps1                  # recover now; after a time-out it asks, then puts the PC to sleep
 ```
 
-Part 2 asks before it starts. Save your work and close HWiNFO and similar tools first. If the PC freezes, hold the power button, switch off at the wall for 30 s, and look at the last line of `regress\runs\<time>-recover\run.log`: each line is on the disk before its step runs.
+Parts 2 and 3 ask before they start. Save your work and close HWiNFO and similar tools first. If the PC freezes, hold the power button, switch off at the wall for 30 s, and look at the last line of `regress\runs\<time>-recover\run.log`: each line is on the disk before its step runs.
 
 ## Two ISA8888 cards in one PC
 

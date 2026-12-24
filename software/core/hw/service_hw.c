@@ -80,24 +80,41 @@ static void acc_end(isa8888_svc *s, uint32_t t0, uint8_t kind, uint16_t where,
     s->st.max_where = where;
     s->st.max_kind = kind;
   }
-  if (us >= opt_slow_us(s))
+  if (us >= opt_slow_us(s)) {
     s->st.slow++;
+    if (s->o.stop_on_slow && !s->block) {
+      s->block = 1;
+      s->st.blocks++;
+    }
+  }
   if (us_out)
     *us_out = us;
 }
 
+/* stop_on_slow: 1 = an access was slow, nothing more goes out, not even the
+   rest of a call that had begun. */
+static int halted(const isa8888_svc *s) { return s->o.stop_on_slow && s->block; }
+
 static int io_r8(isa8888_svc *s, uint16_t port, uint8_t *v, uint32_t *us)
 {
-  uint32_t t0 = ticks(s);
-  int rc = s->p.io_read8(s->p.ctx, port, v);
+  uint32_t t0;
+  int rc;
+  if (halted(s))
+    return -1;
+  t0 = ticks(s);
+  rc = s->p.io_read8(s->p.ctx, port, v);
   acc_end(s, t0, ISA8888_SVC_ACC_PORT_READ, port, us);
   return rc;
 }
 
 static int io_w8(isa8888_svc *s, uint16_t port, uint8_t v)
 {
-  uint32_t t0 = ticks(s);
-  int rc = s->p.io_write8(s->p.ctx, port, v);
+  uint32_t t0;
+  int rc;
+  if (halted(s))
+    return -1;
+  t0 = ticks(s);
+  rc = s->p.io_write8(s->p.ctx, port, v);
   acc_end(s, t0, ISA8888_SVC_ACC_PORT_WRITE, port, 0);
   return rc;
 }
@@ -106,8 +123,12 @@ static int io_w8(isa8888_svc *s, uint16_t port, uint8_t v)
 static int cfg_rd_raw(isa8888_svc *s, uint8_t off, uint8_t width, uint32_t *v,
                       uint32_t *us)
 {
-  uint32_t t0 = ticks(s);
-  int rc = s->p.cfg_read(s->p.ctx, off, width, v);
+  uint32_t t0;
+  int rc;
+  if (halted(s))
+    return -1;
+  t0 = ticks(s);
+  rc = s->p.cfg_read(s->p.ctx, off, width, v);
   acc_end(s, t0, ISA8888_SVC_ACC_CFG_READ, off, us);
   return rc;
 }
@@ -129,6 +150,8 @@ static int cfg_wr(isa8888_svc *s, uint8_t off, uint8_t width, uint32_t v)
   uint32_t dummy = 0, t0;
   int rc;
   (void)cfg_rd_raw(s, 0x00, 4, &dummy, 0);
+  if (halted(s))
+    return -1;
   t0 = ticks(s);
   rc = s->p.cfg_write(s->p.ctx, off, width, v);
   acc_end(s, t0, ISA8888_SVC_ACC_CFG_WRITE, off, 0);
@@ -230,10 +253,10 @@ static int unmask_allowed(const isa8888_svc *s, uint8_t ch)
   return isa8888_ddma_unmask_allowed(mask, ch);
 }
 
-/* It8888DdmaArm, RAM->ISA from buffer offset 0, NO_CFG_INIT and
-   MASTER_CLEAR always, UNMASK as asked, auto-init as asked. */
-static int drv_arm(isa8888_svc *s, uint8_t ch, uint32_t count, int unmask,
-                   int auto_init)
+/* It8888DdmaArm: NO_CFG_INIT and MASTER_CLEAR always, UNMASK as asked,
+   auto-init as asked. */
+static int drv_arm_dir(isa8888_svc *s, uint8_t ch, uint8_t dir, uint32_t off,
+                       uint32_t count, int unmask, int auto_init)
 {
   isa8888_ddma_arm arm;
   isa8888_ddma_plan plan;
@@ -242,22 +265,22 @@ static int drv_arm(isa8888_svc *s, uint8_t ch, uint32_t count, int unmask,
 
   if (s->p.dma_size == 0)
     return -1;
-  if (isa8888_ddma_check_request(ch, ISA8888_DDMA_DIR_RAM_TO_ISA, count, 0,
+  if (isa8888_ddma_check_request(ch, dir, count, off,
                                  s->p.dma_size) != ISA8888_DDMA_OK)
     return -1;
   if (unmask && !unmask_allowed(s, ch))
     return -1;
-  if (isa8888_ddma_check_address(s->p.dma_phys, 0) != ISA8888_DDMA_OK)
+  if (isa8888_ddma_check_address(s->p.dma_phys + off, 0) != ISA8888_DDMA_OK)
     return -1;
   base = s->ddma_base[ch];
   if (base == 0)
     return -1;
 
   ddma_settle(s);
-  arm.address = s->p.dma_phys;
+  arm.address = s->p.dma_phys + off;
   arm.count = count;
   arm.command = ISA8888_DDMA_COMMAND_NORMAL;
-  arm.mode = isa8888_ddma_mode(ch, ISA8888_DDMA_DIR_RAM_TO_ISA, auto_init);
+  arm.mode = isa8888_ddma_mode(ch, dir, auto_init);
   arm.flags = (uint8_t)(ISA8888_DDMA_ARM_MASTER_CLEAR |
                         (unmask ? ISA8888_DDMA_ARM_UNMASK : 0u));
   arm.mask_value = 0;
@@ -269,6 +292,13 @@ static int drv_arm(isa8888_svc *s, uint8_t ch, uint32_t count, int unmask,
   s->base = base;
   s->st.arms++;
   return 0;
+}
+
+/* RAM->ISA from buffer offset 0 (sound cards) */
+static int drv_arm(isa8888_svc *s, uint8_t ch, uint32_t count, int unmask,
+                   int auto_init)
+{
+  return drv_arm_dir(s, ch, ISA8888_DDMA_DIR_RAM_TO_ISA, 0, count, unmask, auto_init);
 }
 
 /* It8888DdmaStart */
@@ -322,9 +352,17 @@ static void drv_finish(isa8888_svc *s)
 }
 
 /* backends/win32 finish_locked */
+static int cfg_gate(isa8888_svc *s);
 static int finish_locked(isa8888_svc *s, int *gone)
 {
+  int gate = s->read_armed;
   s->armed = 0;
+  s->read_armed = 0;
+  if (gate && cfg_gate(s)) {   /* no window writes after a slow one */
+    if (gone)
+      *gone = 1;
+    return -1;
+  }
   if (guard_before(s, 0, 1)) {
     if (gone)
       *gone = 1;
@@ -334,6 +372,19 @@ static int finish_locked(isa8888_svc *s, int *gone)
   if (gone)
     *gone = (s->fin_cmdstat == ISA8888_CFG_NO_ANSWER);
   return 0;
+}
+
+/* w_cfg_gate: a timed raw config read of 00h.  0 = answered in time. */
+static int cfg_gate(isa8888_svc *s)
+{
+  uint32_t v = 0, us = 0;
+  s->st.gates++;
+  if (cfg_rd_raw(s, 0x00, 4, &v, &us) == 0 && us < opt_slow_us(s))
+    return 0;
+  if (!s->block)
+    s->st.blocks++;
+  s->block = 1;
+  return -1;
 }
 
 static void watchdog(isa8888_svc *s)
@@ -455,6 +506,8 @@ static int batch_run(isa8888_svc *s, const isa8888_port_op *ops, unsigned n)
   for (i = 0; i < n; ++i) {
     uint32_t t0 = ticks(s);
     int rc;
+    if (halted(s))
+      return -1;
     if (ops[i].width == 1)
       rc = s->p.io_write8(s->p.ctx, ops[i].port, (uint8_t)ops[i].value);
     else if (ops[i].width == 2)
@@ -554,6 +607,60 @@ static int b_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count)
     return 0;
   (void)finish_locked(s, 0);
   return -1;
+}
+
+/* backends/win32 w_dma_read, w_dma_isa_offset, arm_fdc: the floppy, channel 2 */
+static int b_dma_read(void *ctx, uint32_t off, uint8_t *data, uint32_t n)
+{
+  isa8888_svc *s = (isa8888_svc *)ctx;
+  if (n == 0 || off > s->p.dma_size || n > s->p.dma_size - off)
+    return -1;
+  return s->p.dma_read(s->p.ctx, off, data, n) ? -1 : 0;
+}
+
+static uint32_t b_dma_isa_offset(void *ctx, uint32_t count)
+{
+  isa8888_svc *s = (isa8888_svc *)ctx;
+  uint32_t lo = s->p.dma_phys & 0xFFFFul, off = 0;
+  if (count == 0 || count > 0x10000ul)
+    return 0xFFFFFFFFul;
+  if (lo + count > 0x10000ul)
+    off = 0x10000ul - lo;
+  return off + count <= s->p.dma_size ? off : 0xFFFFFFFFul;
+}
+
+/* gate read, arm masked, gate read, command register 00h, start */
+static int arm_fdc(isa8888_svc *s, unsigned ch, uint8_t dir, uint32_t off, uint32_t count,
+                   uint64_t deadline_us)
+{
+  if (ch != 2 || !ISA8888_IS_DDMA_BASE(s->ddma_base[2]) || count == 0 || count > 0x10000ul ||
+      ((s->p.dma_phys + off) & 0xFFFFul) + count > 0x10000ul || s->block)
+    return -1;
+  if (cfg_gate(s))
+    return -1;
+  if (drv_arm_dir(s, 2, dir, off, count, 0, 0))
+    return -1;
+  s->armed = 1;
+  s->read_armed = 1;
+  s->deadline_us = deadline_us;
+  if (cfg_gate(s)) {
+    s->armed = 0;   /* armed but masked: no window write, no finish */
+    s->read_armed = 0;
+    return -1;
+  }
+  if (io_w8(s, (uint16_t)(s->base + ISA8888_DDMA_REG_COMMAND), ISA8888_DDMA_COMMAND_NORMAL) == 0 &&
+      drv_start(s) == 0)
+    return 0;
+  (void)finish_locked(s, 0);
+  return -1;
+}
+static int b_ddma_arm_read(void *ctx, unsigned ch, uint32_t off, uint32_t count, uint64_t deadline_us)
+{
+  return arm_fdc((isa8888_svc *)ctx, ch, ISA8888_DDMA_DIR_ISA_TO_RAM, off, count, deadline_us);
+}
+static int b_ddma_arm_write(void *ctx, unsigned ch, uint32_t off, uint32_t count, uint64_t deadline_us)
+{
+  return arm_fdc((isa8888_svc *)ctx, ch, ISA8888_DDMA_DIR_RAM_TO_ISA, off, count, deadline_us);
 }
 
 static const char *b_ring_path(void *ctx)
@@ -665,6 +772,12 @@ void isa8888_svc_backend(isa8888_svc *s, isa8888_backend *be)
   if (s->p.dma_size) {
     be->ddma_arm_start = b_ddma_arm_start;
     be->ddma_arm_ring = b_ddma_arm_ring;
+    if (s->p.dma_read) {
+      be->dma_read = b_dma_read;
+      be->dma_isa_offset = b_dma_isa_offset;
+      be->ddma_arm_read = b_ddma_arm_read;
+      be->ddma_arm_write = b_ddma_arm_write;
+    }
   }
   be->ddma_finish = b_ddma_finish;
   be->finish_info = b_finish_info;

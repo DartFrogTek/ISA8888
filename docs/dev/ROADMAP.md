@@ -57,7 +57,7 @@ Most of the items below serve this goal. Each one says what exists today and wha
 
 Added 2026-12-20.
 
-**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Since 2026-12-24 one run tests every fitted card in one boot, and the floppy and the PicoGUS at the same time; passed twice in one boot on the M93p with all three cards. Floppy passed on the card: 360K disk, two full reads with the same SHA-256, 0 retries. GUS passed on 2026-12-23 behind the IT8893: two runs, each one 8 KB and ten 512-byte DDMA uploads, 0 mismatches. On 2026-12-23 the first run of a new boot also matched the saved ASM1083 bridge path. Still to run on hardware: the one-boot run with the NE2000 in it, and `-WriteTest`.
+**Status, 2026-12-22:** first version written, `software/testbed/regress.ps1` ([testbed.md](../isa8888/testbed.md)). It covers floppy, GUS and NE2000. Since 2026-12-24 one run tests every fitted card in one boot, and the floppy and the PicoGUS at the same time; passed four times, and once more with the write test, on the M93p with all three cards. Floppy passed on the card: 360K disk, two full reads with the same SHA-256, 0 retries. GUS passed on 2026-12-23 behind the IT8893: two runs, each one 8 KB and ten 512-byte DDMA uploads, 0 mismatches. On 2026-12-23 the first run of a new boot also matched the saved ASM1083 bridge path.
 
 **Why:** each core change on 2026-12-20 was checked on the card by hand: floppy READ ID, a write test, a full image, and a `bridge-path` diff against the old log.
 
@@ -153,9 +153,9 @@ Added 2026-12-20. **Status (2026-12-23):** the driver call (`it8888ctl channels 
 
 Added 2026-12-20.
 
-**Status, 2026-12-24:** the resume check is written (driver 0.6), not run on the card yet. When the driver goes back to work after sleep, hibernation or a Fast Startup it refuses every card access with error 1167 and `it8888ctl state` says POWER LOST. After any of the three, `software/testbed/recover.ps1` sets the card up again, and the other scripts then work. Fast Startup off is the recommended setting ([windows-driver.md](../isa8888/windows-driver.md#sleep-and-fast-startup)).
+**Status, 2026-12-24:** the resume check (driver 0.6) worked on the M93p for one sleep, `recover.ps1` brought all three cards back, and a full regression run passed after it. Fast Startup has not been tried. When the driver goes back to work after sleep, hibernation or a Fast Startup it refuses every card access with error 1167 and `it8888ctl state` says POWER LOST. After any of the three, `software/testbed/recover.ps1` sets the card up again, and the other scripts then work. Fast Startup off is the recommended setting ([windows-driver.md](../isa8888/windows-driver.md#sleep-and-fast-startup)).
 
-**Why:** a Fast Startup resume already trips the "reinstalled after this power-on" preflight. After a resume, the IT8888 and the bridges may have lost their setup, or kept it, and neither the driver nor the tools know which.
+**Why:** after a resume, the IT8888 and the bridges may have lost their setup, or kept it, and neither the driver nor the tools know which.
 
 **To do:**
 - The driver detects a resume.
@@ -167,9 +167,9 @@ Added 2026-12-20.
 
 Added 2026-12-20.
 
-**Status, 2026-12-24:** written, not proven on the card yet. The first run reset nothing and still said PASS, because Windows drops a driver's `HalSetBusData` writes to a PCI bridge ([Microsoft KB 197529](https://ftp.zx.net.nz/pub/archive/ftp.microsoft.com/MISC/KB/en-us/197/529.HTM)); the resets are raw writes now and are checked. Core `hw/recover.c`, driver 0.6 (`IOCTL_IT8888_RECOVER`), `it8888ctl recover yes` and `software/testbed/recover.ps1`. It resets the PCIe link, puts the bridge's registers back, resets the PCI and ISA bus and reads the IT8888 once, up to three times with longer resets. On 2026-12-17 a hand-made version of this did not bring the IT8888 back after an access had timed out, so `recover.ps1 -Test` has to show what works. Until then every message after a slow access still says power off.
+**Status, 2026-12-24:** passed on healthy cards on the M93p (three times in a row, a regression run after them, and once after sleep). It does not work directly after a timed-out access: `recover.ps1 -Test -Part 2` froze the PC in the reset, so `it8888ctl recover` refuses then. With only the link reset, then sleep, then the recovery it worked, twice, and `recover.ps1` now goes that way after a time-out ([asm1083.md](../isa8888/asm1083.md)). The first run reset nothing and still said PASS, because Windows drops a driver's `HalSetBusData` writes to a PCI bridge ([Microsoft KB 197529](https://ftp.zx.net.nz/pub/archive/ftp.microsoft.com/MISC/KB/en-us/197/529.HTM)); the resets are raw writes now and are checked. Core `hw/recover.c`, driver 0.6 (`IOCTL_IT8888_RECOVER`), `it8888ctl recover yes` and `software/testbed/recover.ps1`. It resets the PCIe link, puts the bridge's registers back, resets the PCI and ISA bus and reads the IT8888 once, up to three times with longer resets. On 2026-12-17 a hand-made version of this did not bring the IT8888 back after a time-out either.
 
-**Then:** the driver could start the recovery by itself. Not before the test has passed many times.
+**Then:** the driver could start the recovery by itself after sleep. For the time-out, the open question is what stays stuck behind the ASM1083: a logic analyzer capture of the PCI bus there would show it.
 
 **Why:** today a wedge or a slow access ends in "power off before the next run". On the ASM1083, a hot reset from the root port (0:28.1 3Eh bit 6) brought the bridge back with default registers. After it, writing 18h and running `bridge-open` restored it (asm1083.md).
 
@@ -182,7 +182,7 @@ Added 2026-12-20.
 
 ## Full autoconfiguration without a reboot
 
-**Status, 2026-12-24:** first step done, passed on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: one setup per boot for every card. `it8888ctl setup` (core `hw/setup.c` and `cards/isa8888_find.c`) opens the ports of every card type at the start, so nothing has to change later, and then lists the cards that answer. All card scripts use it, in any order. The DOS tool can use the same two files. Next: resources from what was found (DMA channels, and the PicoGUS mode, whose control port has no room in the normal setup), then profiles.
+**Status, 2026-12-24:** first step done, passed on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: one setup per boot for every card. `it8888ctl setup` (core `hw/setup.c` and `cards/isa8888_find.c`) opens the ports of every card type at the start, so nothing has to change later, and then lists the cards that answer. All card scripts use it, in any order. The DOS tool uses the same two files since 2026-12-24. Next: resources from what was found (DMA channels, and the PicoGUS mode, whose control port has no room in the normal setup), then profiles.
 
 **Why:** every change of card, window or channel needs a power-off today. The rules behind that are real (a second default init froze the PC; an allowed channel whose DREQ floats froze the bus, rule 3), so autoconfiguration has to keep them, not skip them.
 
@@ -270,13 +270,15 @@ Added 2026-12-20.
 
 **Why:** real DOS is first-class. Fixes go in the right layer, and the core already builds as 16-bit DOS code (it8dos).
 
+**Status (2026-12-24):** `it8dos test` does the card setup, lists the cards and tests the floppy, the PicoGUS and the NE2000 with the core code Windows uses ([how to](../../software/drivers/dos/it8dos/README_DOS.md#test-every-card-on-real-dos-setup-cards-test)). Passed in simulation. Next: the first run on the M93p with the three cards, then the resident driver.
+
 **To do:** grow it8dos from bring-up commands (`path`, `gussetup`, `gusup`) into the setup tool a DOS user runs once at boot. It should use the same core code as Windows: path, windows, DMA, card modules. Add a DOS test pass to every change that touches core, on the card and in DOSBox-X (`-sim`, `-sim:asm`).
 
 **The floppy as A: on real DOS** (added 2026-12-23, asked for after DOSBox-X kept its music going during floppy reads):
 
 - A resident driver answers the BIOS disk calls (INT 13h) for A: with the floppy core (`cards/isa8888_floppy.c`) on `service_hw`. It waits with interrupts on, as a BIOS does, so music played from interrupts goes on. No multitasking is needed.
 - It does not need the port trapping that sound cards need, so it can come first.
-- To check: the floppy core's size and speed as 16-bit code, a DMA buffer that does not cross a 64 KB boundary, and disk change detection.
+- To check: the floppy core's size and speed as resident 16-bit code (it runs in `it8dos test`), and disk change detection.
 - Sound cards on real DOS are the larger part: games use ports such as 240h and the PC's own DMA controller, so both have to be trapped and passed to the card (see the throttler item).
 
 ## CPU throttler for real DOS (DOSBox-X style cycles)

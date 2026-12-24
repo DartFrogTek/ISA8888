@@ -13,8 +13,8 @@
      - DMA buffer is ordinary DOS conventional memory, so physical addr < 1 MiB
 
    Build, Open Watcom:
-     wcl -ml -3 -bt=dos -fe=it8dos.exe dosmain.c dos_pci.c dos_io.c dos_dma.c
-   dos_ddma.c dos_vdma.c dos_svc.c dos_sim.c
+     wcl -ml -3 -bt=dos -k8192 -fe=it8dos.exe dosmain.c dos_pci.c dos_io.c dos_dma.c
+   dos_ddma.c dos_vdma.c dos_svc.c dos_cards.c dos_sim.c
 */
 
 #include <stddef.h>

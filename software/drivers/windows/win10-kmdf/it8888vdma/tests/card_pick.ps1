@@ -169,7 +169,7 @@ function Protect-IsaCard([string]$Ctl, $Card) {
     $which = $(if ($Card.Slot) { $Card.Slot } else { "$($Card.Number)" })
     $t = (@(& $Ctl "card=$which" safety slow=latch 2>&1 | ForEach-Object { "$_" }) -join "`n")
     $slow = $(if ($t -match 'slowest [^)]*\), slow (\d+)') { [int]$Matches[1] } else { 0 })
-    if ($slow -gt 0) { return "The driver has seen $slow card access(es) that timed out since it started (last lines of: it8888ctl card=$which state). Behind the ASM1083 the next access can freeze the PC. Nothing was sent. Shut down, power off at the wall for 30 s, boot, then run this again." }
+    if ($slow -gt 0) { return "The driver has seen $slow card access(es) that timed out since it started (last lines of: it8888ctl card=$which state). Behind the ASM1083 the next access can freeze the PC. Nothing was sent. Run software\testbed\recover.ps1 (it puts the PC to sleep once), or shut down, power off at the wall for 30 s, boot, then run this again." }
     return ""
 }
 

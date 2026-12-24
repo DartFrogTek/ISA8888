@@ -25,6 +25,7 @@ typedef struct fg {
   uint64_t next_us;            /* the next group */
   uint32_t seq, nup;
   uint8_t up[FG_MAX_UP], back[FG_MAX_UP];
+  uint8_t sec[512];            /* with no img */
 } fg;
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -222,7 +223,7 @@ int isa8888_fdcgus_run(const isa8888_backend *be, const isa8888_fdcgus_opts *o, 
 
   if (res)
     memset(res, 0, sizeof(*res));
-  if (!be || !img || !res || !geo) {
+  if (!be || (!img && !(o && o->sector)) || !res || !geo) {
     snprintf(err, errlen, "unknown floppy geometry");
     return -1;
   }
@@ -306,10 +307,12 @@ int isa8888_fdcgus_run(const isa8888_backend *be, const isa8888_fdcgus_opts *o, 
     fgsay(g, 1, "C%02u H%u: reading", cyl, head);
     isa8888_floppy_get_stats(f, &a);
     for (s = 0; s < spt && !g->dead; ++s) {
-      uint8_t *out = img + ((size_t)t * spt + s) * 512u;
+      uint8_t *out = img ? img + ((size_t)t * spt + s) * 512u : g->sec;
       int k = isa8888_floppy_read(f, t * spt + s, out);
       if (k == ISA8888_FLOPPY_OK) {
         ++g->part->sectors_ok;
+        if (o->sector)
+          o->sector(o->ctx, t * spt + s, out, 0);
         continue;
       }
       if (k == ISA8888_FLOPPY_STOPPED) {
@@ -319,6 +322,8 @@ int isa8888_fdcgus_run(const isa8888_backend *be, const isa8888_fdcgus_opts *o, 
       ++g->part->sectors_bad;
       if (k != ISA8888_FLOPPY_BAD_DATA)
         memset(out, 0, 512);
+      if (o->sector)
+        o->sector(o->ctx, t * spt + s, out, 1);
       fgsay(g, 0, "C/H/S %u/%u/%u: %s", cyl, head, s + 1u, k == ISA8888_FLOPPY_BAD_DATA ? "CRC error on every try" : k == ISA8888_FLOPPY_NOT_FOUND ? "not found" : "FDC error");
       if (t == 0 && s == 0) { /* no disk or the wrong geometry: every track would go this way */
         res->ended = 1;

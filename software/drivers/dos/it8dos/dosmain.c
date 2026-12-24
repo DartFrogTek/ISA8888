@@ -1,4 +1,4 @@
-#include "dos_it8888.h"
+#include "dos_svc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +6,9 @@
 static void usage(void) {
   puts("it8dos - IT8888 DOS bring-up utility");
   puts("usage:");
+  puts("  it8dos test [sha=..] [out=..]        ; card setup, then test every card that answers (README_DOS.md)");
+  puts("  it8dos cards [pgus]                  ; card setup, then the list of cards that answer");
+  puts("  it8dos setup [pgus]                  ; the card setup alone: once per boot, for every card type");
   puts("  it8dos info");
   puts("  it8dos init");
   puts("  it8dos dumpcfg");
@@ -24,7 +27,7 @@ static void usage(void) {
   puts("  it8dos clock                         ; check the microsecond clock");
   puts("  it8dos -sim[:mode] <command>         ; run on a simulated machine, no real port");
   puts("  it8dos -a <aliashex> <command>       ; alias block other than 8000 (also: set IT8ALIAS=A000)");
-  puts("                                         modes: ok notc nocard gone slow");
+  puts("                                         modes: ok notc nocard gone slow asm stall");
   puts("  it8dos <command> + <command> ...     ; several commands in one run, stop at a failure");
   puts("notes:");
   puts("  DOS buffer is conventional memory; physical address is "
@@ -122,6 +125,8 @@ int main(int argc, char **argv) {
 
 static int run(int argc, char **argv) {
   IT8_CONTEXT ctx;
+  if (!strcmp(argv[1], "setup") || !strcmp(argv[1], "cards") || !strcmp(argv[1], "test"))
+    return it8_cmd_cards(argc, argv);
   if (!strcmp(argv[1], "path"))
     return it8_cmd_path();
   if (!strcmp(argv[1], "gussetup"))

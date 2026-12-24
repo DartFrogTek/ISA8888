@@ -58,6 +58,9 @@ typedef struct isa8888_platform {
   uint32_t dma_size;
   uint32_t dma_phys;
   int (*dma_write)(void *ctx, uint32_t off, const uint8_t *data, uint32_t n);
+  /* Optional: copy out of the buffer, for data that comes from a card (a
+     floppy read).  NULL: no ISA->RAM transfers. */
+  int (*dma_read)(void *ctx, uint32_t off, uint8_t *data, uint32_t n);
 } isa8888_platform;
 
 #ifdef __cplusplus

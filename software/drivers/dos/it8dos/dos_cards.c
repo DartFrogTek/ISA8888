@@ -1,0 +1,725 @@
+/*
+ * it8dos commands for every card on the ISA8888, as on Windows:
+ *
+ *   setup [pgus]   one setup per boot: IT8888 init, the port block on the
+ *                  bridges, every card type's port window, link power saving
+ *                  off (it8888ctl setup)
+ *   cards [pgus]   setup, then the list of cards that answer
+ *   test [options] setup, cards, then a test of each card that answers, with
+ *                  the names and the order of software/testbed/regress.ps1:
+ *                  floppy READ ID and whole disk, PicoGUS DMA uploads, both at
+ *                  once, NE2000 address and buffer RAM, then the counters
+ *
+ * The order of the setup, the card list, the floppy, the PicoGUS and the
+ * NE2000 are core code, shared with Windows and compiled into this file.
+ *
+ * Every line also goes to a log file that is written to the disk at once: if
+ * the PC freezes, its last line is the step that did it.  One access of 20 ms
+ * or more stops all card access: behind an ASM1083 the next one freezes the PC.
+ */
+#include "dos_svc.h"
+
+#include "../../../core/hw/setup.c"
+#include "../../../core/fdc/fdc.c"
+#include "../../../core/cards/isa8888_mem.c"
+#include "../../../core/cards/isa8888_find.c"
+#include "../../../core/cards/isa8888_floppy.c"
+#include "../../../core/cards/isa8888_fdcgus.c"
+#include "../../../core/cards/isa8888_ne2k.c"
+
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CARDS_CHANNELS 0x06u  /* 1 = PicoGUS, 2 = floppy */
+
+/* ---- screen and log ---- */
+
+static FILE *lf;
+
+static void log_line(const char *m) {
+  if (!lf)
+    return;
+  fputs(m, lf);
+  fputc('\n', lf);
+  fflush(lf);
+  (void)_dos_commit(fileno(lf));
+}
+
+static void say(const char *fmt, ...) {
+  char m[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(m, sizeof m, fmt, ap);
+  va_end(ap);
+  log_line(m);   /* first: a freeze keeps the screen, not what was not written yet */
+  puts(m);
+}
+
+/* the log only: the step about to run */
+static void note(const char *fmt, ...) {
+  char m[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(m, sizeof m, fmt, ap);
+  va_end(ap);
+  log_line(m);
+}
+static void cb_note(void *c, const char *m) { (void)c; log_line(m); }
+static void cb_say(void *c, const char *m) { (void)c; log_line(m); puts(m); }
+
+/* Ctrl-C ends a test between two steps, never with a channel armed */
+static volatile int broke;
+static void on_break(int sig) {
+  (void)sig;
+  broke = 1;
+  signal(SIGINT, on_break);
+}
+static int cb_stop(void *c) { (void)c; return broke; }
+
+/* ---- results ---- */
+
+#define MAX_RESULTS 16
+static struct { const char *name, *status; char detail[96]; } res[MAX_RESULTS];
+static int n_res, n_fail;
+
+static void result(const char *name, const char *status, const char *fmt, ...) {
+  va_list ap;
+  if (n_res >= MAX_RESULTS)
+    return;
+  res[n_res].name = name;
+  res[n_res].status = status;
+  va_start(ap, fmt);
+  vsnprintf(res[n_res].detail, sizeof res[n_res].detail, fmt, ap);
+  va_end(ap);
+  if (!strcmp(status, "FAIL"))
+    n_fail++;
+  say("[%s] %s: %s", status, name, res[n_res].detail);
+  n_res++;
+}
+
+/* ---- SHA-256 (FIPS 180-4), to compare a disk with the one read on Windows ---- */
+
+typedef struct sha { u32 h[8]; u8 b[64]; u32 len; } sha;
+
+static u32 ror(u32 v, int n) { return (v >> n) | (v << (32 - n)); }
+
+static void sha_block(sha *s) {
+  static const u32 k[64] = {
+    0x428a2f98ul,0x71374491ul,0xb5c0fbcful,0xe9b5dba5ul,0x3956c25bul,0x59f111f1ul,0x923f82a4ul,0xab1c5ed5ul,
+    0xd807aa98ul,0x12835b01ul,0x243185beul,0x550c7dc3ul,0x72be5d74ul,0x80deb1feul,0x9bdc06a7ul,0xc19bf174ul,
+    0xe49b69c1ul,0xefbe4786ul,0x0fc19dc6ul,0x240ca1ccul,0x2de92c6ful,0x4a7484aaul,0x5cb0a9dcul,0x76f988daul,
+    0x983e5152ul,0xa831c66dul,0xb00327c8ul,0xbf597fc7ul,0xc6e00bf3ul,0xd5a79147ul,0x06ca6351ul,0x14292967ul,
+    0x27b70a85ul,0x2e1b2138ul,0x4d2c6dfcul,0x53380d13ul,0x650a7354ul,0x766a0abbul,0x81c2c92eul,0x92722c85ul,
+    0xa2bfe8a1ul,0xa81a664bul,0xc24b8b70ul,0xc76c51a3ul,0xd192e819ul,0xd6990624ul,0xf40e3585ul,0x106aa070ul,
+    0x19a4c116ul,0x1e376c08ul,0x2748774cul,0x34b0bcb5ul,0x391c0cb3ul,0x4ed8aa4aul,0x5b9cca4ful,0x682e6ff3ul,
+    0x748f82eeul,0x78a5636ful,0x84c87814ul,0x8cc70208ul,0x90befffaul,0xa4506cebul,0xbef9a3f7ul,0xc67178f2ul
+  };
+  u32 w[64], a[8], t1, t2;
+  int i;
+  for (i = 0; i < 16; ++i)
+    w[i] = ((u32)s->b[4 * i] << 24) | ((u32)s->b[4 * i + 1] << 16) | ((u32)s->b[4 * i + 2] << 8) | s->b[4 * i + 3];
+  for (; i < 64; ++i)
+    w[i] = w[i - 16] + (ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3)) + w[i - 7] +
+           (ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10));
+  for (i = 0; i < 8; ++i) a[i] = s->h[i];
+  for (i = 0; i < 64; ++i) {
+    t1 = a[7] + (ror(a[4], 6) ^ ror(a[4], 11) ^ ror(a[4], 25)) + ((a[4] & a[5]) ^ (~a[4] & a[6])) + k[i] + w[i];
+    t2 = (ror(a[0], 2) ^ ror(a[0], 13) ^ ror(a[0], 22)) + ((a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]));
+    a[7] = a[6]; a[6] = a[5]; a[5] = a[4]; a[4] = a[3] + t1;
+    a[3] = a[2]; a[2] = a[1]; a[1] = a[0]; a[0] = t1 + t2;
+  }
+  for (i = 0; i < 8; ++i) s->h[i] += a[i];
+}
+
+static void sha_start(sha *s) {
+  static const u32 h0[8] = { 0x6a09e667ul,0xbb67ae85ul,0x3c6ef372ul,0xa54ff53aul,
+                             0x510e527ful,0x9b05688cul,0x1f83d9abul,0x5be0cd19ul };
+  memcpy(s->h, h0, sizeof h0);
+  s->len = 0;
+}
+
+static void sha_add(sha *s, const u8 *d, unsigned n) {
+  while (n--) {
+    s->b[(unsigned)(s->len++ & 63u)] = *d++;
+    if ((s->len & 63u) == 0)
+      sha_block(s);
+  }
+}
+
+static void sha_hex(sha *s, char out[65]) {
+  u32 bits = s->len << 3;   /* a floppy: far below 2^32 bits */
+  u8 v = 0x80;
+  int i;
+  sha_add(s, &v, 1);
+  v = 0;
+  while ((s->len & 63u) != 60u)
+    sha_add(s, &v, 1);
+  for (i = 24; i >= 0; i -= 8) {
+    v = (u8)(bits >> i);
+    sha_add(s, &v, 1);
+  }
+  for (i = 0; i < 8; ++i)
+    sprintf(out + 8 * i, "%08lX", s->h[i]);
+}
+
+/* ---- the setup ---- */
+
+typedef struct su {
+  dos_path p;
+  isa8888_svc_opts o;
+} su;
+
+static u32 crd(const IT8_PCI_DEV *d, u8 off) { return it8_pci_read(d->bus, d->dev, d->fn, off, 4); }
+
+static int su_read(void *c, uint8_t off, uint32_t *v) { *v = crd(&((su *)c)->p.it8888, off); return 0; }
+static int su_write(void *c, uint8_t off, uint32_t v) {
+  su *s = (su *)c;
+  it8_pci_write(s->p.it8888.bus, s->p.it8888.dev, s->p.it8888.fn, off, 4, it8_path_cfg(&s->p, off, v));
+  return 0;
+}
+static int su_init(void *c) {
+  static IT8_CONTEXT ctx;
+  it8_zero_context(&ctx);
+  ctx.pci = ((su *)c)->p.it8888;
+  return it8_apply_default_init(&ctx) == IT8_OK ? 0 : 1;
+}
+static int su_bridges(void *c) {
+  su *s = (su *)c;
+  unsigned i;
+  for (i = 0; i < s->p.n_up; ++i)
+    if (!it8_bridge_apply(&s->p.up[i]) || !it8_bridge_ok(&s->p.up[i], 0, ""))
+      return 1;
+  return 0;
+}
+static int su_dma(void *c) { (void)c; return it8_buf_alloc() ? 0 : 1; }
+
+/* Link Control bits 1:0 off on every PCIe port above a link to the card.  A
+   16-bit write: Link Status next to it has write-1-to-clear bits. */
+static int su_aspm(void *c) {
+  su *s = (su *)c;
+  unsigned i, n;
+  int found = 0;
+  for (i = 0; i < s->p.n_up; ++i) {
+    const IT8_PCI_DEV *d = &s->p.up[i];
+    u8 at = (u8)(crd(d, 0x34) & 0xFCu);
+    u32 v, type;
+    if (!(crd(d, 0x04) & 0x00100000ul))
+      continue;   /* no capability list */
+    for (n = 0; at >= 0x40u && n < 48u; ++n, at = (u8)((v >> 8) & 0xFCu)) {
+      v = crd(d, at);
+      if ((v & 0xFFu) != 0x10u)
+        continue;
+      type = (v >> 20) & 15u;
+      if (type != ISA8888_PCIE_ROOT_PORT && type != ISA8888_PCIE_DOWNSTREAM)
+        break;
+      found = 1;
+      v = crd(d, (u8)(at + 0x10u));
+      if (v & 3u) {
+        it8_pci_write(d->bus, d->dev, d->fn, (u8)(at + 0x10u), 2, v & 0xFFFCul);
+        if (crd(d, (u8)(at + 0x10u)) & 3u)
+          return 1;
+      }
+      break;
+    }
+  }
+  return found ? 0 : 1;
+}
+
+static void su_say(void *c, int step, int r) {
+  (void)c;
+  if (r < 0)
+    note("setup: %s", isa8888_setup_step_name(step));
+  else if (step != ISA8888_STEP_CHECK && !(step == ISA8888_STEP_MEMORY && r == 2))
+    say("  %-22s %s", isa8888_setup_step_name(step), r == 0 ? "done" : r == 1 ? "FAILED" : "not done");
+}
+
+/* Does anything else on the root bus own ports in the alias block?  Its config
+   says so; the BIOS gives the IT8888 none, so it does not look for a clash. */
+static int block_taken(const dos_path *p) {
+  u32 lo = it8_alias, hi = (u32)it8_alias + 0xFFFul, v, b, l;
+  u8 dev, fn, off;
+  unsigned bar;
+  int taken = 0;
+  for (dev = 0; dev < 32u; ++dev) {
+    for (fn = 0; fn < 8u; ++fn) {
+      u8 hdr;
+      IT8_PCI_DEV d;
+      memset(&d, 0, sizeof d);
+      d.dev = dev;
+      d.fn = fn;
+      v = crd(&d, 0x00);
+      if (v == 0xFFFFFFFFul || v == 0) {
+        if (fn == 0)
+          break;
+        continue;
+      }
+      hdr = (u8)(crd(&d, 0x0C) >> 16);
+      if ((crd(&d, 0x04) & 1u) && !(p->n_up && p->up[0].dev == dev && p->up[0].fn == fn)) {
+        if ((hdr & 0x7Fu) == 1u) {
+          if (isa8888_path_io_window(crd(&d, 0x1C), crd(&d, 0x30), &b, &l) && b <= hi && l >= lo) {
+            say("  00:%02X.%u passes ports %04lX-%04lX to another card", dev, fn, b, l);
+            taken = 1;
+          }
+        } else if ((hdr & 0x7Fu) == 0) {
+          for (bar = 0; bar < 6u; ++bar) {
+            off = (u8)(0x10u + 4u * bar);
+            v = crd(&d, off);
+            b = v & 0xFFFCul;
+            /* at most 256 ports, aligned: one that starts below the block ends below it */
+            if ((v & 1u) && b >= lo && b <= hi) {
+              say("  00:%02X.%u has ports at %04lX", dev, fn, b);
+              taken = 1;
+            }
+          }
+        }
+      }
+      if (fn == 0 && !(hdr & 0x80u))
+        break;
+    }
+  }
+  return taken;
+}
+
+/* Protected mode bit: EMM386 or a Windows DOS box.  An I/O access may then be
+   trapped, and a segment address is not a bus address. */
+extern unsigned read_msw(void);
+#pragma aux read_msw = 0x0F 0x01 0xE0 value [ax];
+
+/* 0 = set up; 2 = not run, 6 = something is wrong with the card's PCI side */
+static int do_setup(su *s, int fifth) {
+  isa8888_setup_ops op;
+  isa8888_setup_report r;
+  unsigned i;
+  int rc;
+
+  if (!it8_sim && (read_msw() & 1u)) {
+    say("This DOS runs in protected mode (EMM386, JEMM386 or a Windows DOS box): boot without it.");
+    return 2;
+  }
+  note("finding the IT8888");
+  if (!it8_path_find(&s->p)) {
+    log_line("IT8888 not found");
+    return 2;
+  }
+  say("IT8888 at %02X:%02X.%u rev %02X, port block %04X", s->p.it8888.bus, s->p.it8888.dev, s->p.it8888.fn,
+      s->p.it8888.revision, it8_alias);
+  if (!s->p.n_up && s->p.it8888.bus != 0) {
+    say("The bridges above it were not found.");
+    return 2;
+  }
+  for (i = 0; i < s->p.n_up; ++i) {
+    const IT8_PCI_DEV *d = &s->p.up[i];
+    say("  below %02X:%02X.%u %04X:%04X%s", d->bus, d->dev, d->fn, d->vendor, d->device,
+        i + 1u == s->p.n_up && s->p.asm108x ? " (ASM1083: slow decode)" : "");
+  }
+
+  memset(&op, 0, sizeof op);
+  op.ctx = s;
+  op.fifth = fifth;
+  op.cfg_read = su_read;
+  op.cfg_write = su_write;
+  op.init = su_init;
+  op.bridges = su_bridges;
+  op.aspm = su_aspm;
+  op.dma = su_dma;
+  op.say = su_say;
+
+  if (isa8888_setup_state(&op, it8_alias, &rc) == ISA8888_SETUP_NONE && block_taken(&s->p)) {
+    say("Ports %04X-%04X are in use: pick another block, for example it8dos -a A000 ...", it8_alias,
+        (unsigned)(it8_alias + 0xFFFu));
+    return 2;
+  }
+  say("Card setup:");
+  rc = isa8888_setup_run(&op, it8_alias, &r);
+  if (rc == ISA8888_SETUP_ALREADY) {
+    for (i = 0; i < s->p.n_up; ++i)
+      if (!it8_bridge_ok(&s->p.up[i], 0, "")) {
+        say("The IT8888 is set up, but a bridge above it is closed. Power off for 30 seconds.");
+        return 6;
+      }
+    say("  this boot is set up already: nothing written");
+  } else if (rc == ISA8888_SETUP_REFUSED) {
+    if (r.state == ISA8888_SETUP_SILENT)
+      say("The IT8888 does not answer. Nothing written. Power off for 30 seconds.");
+    else if (r.state == ISA8888_SETUP_READY)
+      say("This boot was set up without the PicoGUS's control port. Restart the PC, then use pgus.");
+    else
+      say("This boot has another, partial setup (gussetup or init). Restart the PC, then run this first.");
+    return 6;
+  } else if (rc == ISA8888_SETUP_FAILED) {
+    if (r.bad_reg)
+      say("Window %02Xh: wrote %08lX, reads %08lX", r.bad_reg, r.wrote, r.read);
+    say("The setup failed at: %s. Power off for 30 seconds.", isa8888_setup_step_name(r.step));
+    return 6;
+  }
+  if (!r.dma) {
+    say("No 64 KB of conventional memory free for the DMA buffer.");
+    return 2;
+  }
+  return 0;
+}
+
+static int found_n(const isa8888_found *f) { return (f->fdc != 0) + (f->gus != 0) + (f->ne2k != 0); }
+
+static void print_found(const isa8888_found *f) {
+  say("Cards that answer:");
+  if (f->fdc) say("  floppy controller at 3F0h (3F4h reads %02X)", f->fdc_msr);
+  if (f->pgus) say("  PicoGUS, firmware %s, in %s mode", f->pgus_fw, isa8888_pgus_mode_name(f->pgus_mode));
+  if (f->gus) say("  Gravis Ultrasound at 240h%s", f->pgus ? "" : " (a PicoGUS in GUS mode, or a real one)");
+  if (f->sb && !f->pgus) say("  Sound Blaster at 220h, DSP %u.%02u", f->sb_major, f->sb_minor);
+  if (f->ne2k) say("  NE2000 at 300h (reads %02X)", f->ne2k_cr);
+  if (f->picomem) say("  PicoMEM at 2A0h");
+  if (f->video)
+    say("  video card: %s%s", f->video == ISA8888_VIDEO_VGA ? "VGA" : f->video == ISA8888_VIDEO_COLOR ? "CGA type" : "MDA or Hercules type",
+        f->video_woken ? " (switched on now)" : "");
+  if (!f->fdc && !f->pgus && !f->gus && !f->sb && !f->ne2k && !f->picomem && !f->video)
+    say("  none");
+}
+
+/* ---- the tests ---- */
+
+static isa8888_svc *S;
+static isa8888_backend *B;
+static const char *geom = "360k";
+static const char *want_sha;       /* first digits of the known-good SHA-256 */
+static FILE *img;
+static sha sh;
+static u32 sectors_bad;
+
+static int dead(void) { return S->block; }
+
+static void take_sector(void *c, uint32_t i, const uint8_t *d, int bad) {
+  (void)c;
+  sha_add(&sh, d, 512);
+  if (bad)
+    sectors_bad++;
+  if (img && fwrite(d, 1, 512, img) != 512) {
+    say("the image file could not be written (disk full?): going on without it");
+    fclose(img);
+    img = NULL;
+  }
+  if (i % 18u == 17u) {   /* a cylinder of a 360K disk */
+    putchar('.');
+    fflush(stdout);
+  }
+}
+
+static int test_floppy(char hex[65]) {
+  isa8888_floppy_opts o;
+  isa8888_floppy_stats st;
+  isa8888_floppy *f;
+  static u8 sec[512];
+  char err[96];
+  u8 id[4];
+  int h, k = 0, ok = 0;
+  u32 i, n;
+
+  hex[0] = 0;
+  memset(&o, 0, sizeof o);
+  o.base = isa8888_setup_port(it8_alias, 0x3F0);
+  o.geometry = geom;
+  o.log = cb_note;
+  f = isa8888_floppy_create(B, &o, err, sizeof err);
+  if (!f) {
+    result("floppy READ ID", "FAIL", "%s", err);
+    return 0;
+  }
+  say("Floppy: READ ID, then the whole disk");
+  for (h = 0; h < 2 && !dead(); ++h) {
+    k = isa8888_floppy_read_id(f, 0, h, id);
+    note("READ ID head %d: %d, C%u H%u R%u N%u", h, k, id[0], id[1], id[2], id[3]);
+    if (k == 0 && id[0] == 0 && id[1] == h && id[3] == 2)
+      ok++;
+  }
+  if (ok != 2) {
+    result("floppy READ ID", "FAIL", dead() ? "stopped" : "%d of 2 heads clean: is a %s disk in the drive?", ok, geom);
+    isa8888_floppy_destroy(f);
+    return 0;
+  }
+  result("floppy READ ID", "PASS", "both heads clean at %u kbps", isa8888_floppy_geometry(f)->data_rate_kbps);
+
+  sha_start(&sh);
+  sectors_bad = 0;
+  n = isa8888_fdc_total_sectors(isa8888_floppy_geometry(f));
+  for (i = 0; i < n && !broke; ++i) {
+    if (!isa8888_floppy_cached(f, i))
+      note("sector %lu", i);
+    k = isa8888_floppy_read(f, i, sec);
+    if (k == ISA8888_FLOPPY_STOPPED)
+      break;
+    if (k != ISA8888_FLOPPY_OK && k != ISA8888_FLOPPY_BAD_DATA)
+      memset(sec, 0, sizeof sec);
+    take_sector(NULL, i, sec, k != ISA8888_FLOPPY_OK);
+  }
+  putchar('\n');
+  isa8888_floppy_get_stats(f, &st);
+  isa8888_floppy_destroy(f);
+  if (i < n) {
+    result("floppy image", "FAIL", "%s at sector %lu of %lu", dead() ? "stopped" : "ended", i, n);
+    return 0;
+  }
+  sha_hex(&sh, hex);
+  say("  SHA-256 %s", hex);
+  if (sectors_bad)
+    result("floppy image", "FAIL", "%lu of %lu sectors bad", sectors_bad, n);
+  else if (want_sha && strnicmp(hex, want_sha, strlen(want_sha)))
+    result("floppy image", "FAIL", "%lu sectors, but not the disk with SHA-256 %s", n, want_sha);
+  else
+    result("floppy image", "PASS", "%lu sectors, %lu retries%s", n, st.sector_tries,
+           want_sha ? ", same as known-good" : ", compare the SHA-256 with Windows");
+  return !sectors_bad;
+}
+
+/* one upload to DRAM 100h, every byte read back.  0 = good */
+static int gus_one(u16 base, unsigned n, unsigned seq, u32 *kick_to_tc) {
+  static u8 buf[512];
+  isa8888_gf1_upload u;
+  unsigned i, bad = 0;
+  u8 v;
+  int rc;
+  for (i = 0; i < n; ++i) {
+    buf[i & 511u] = (u8)(seq * 167u + i * 31u + (i >> 8));
+    if ((i & 511u) == 511u || i + 1u == n)
+      if (B->dma_write(B->ctx, i & ~511u, buf, (i & 511u) + 1u))
+        return 1;
+  }
+  /* the last card access before the arm is a read (rule 6) */
+  if (B->port_read(B->ctx, (u16)(base + ISA8888_GF1_IRQSTAT), &v))
+    return 1;
+  B->sleep_ms(B->ctx, 2);
+  note("PicoGUS upload %u: %u bytes", seq, n);
+  rc = isa8888_gf1_ddma_upload(B, base, 1, 0x100, n, 0x01, 120000ul, 3000, NULL, NULL, &u);
+  if (rc || u.gone || u.slow || !u.tc) {
+    say("PicoGUS upload %u: %s", seq, rc == 1 ? "arm refused" : rc ? "start refused" : u.gone ? "the IT8888 did not answer after the finish" :
+        u.slow ? "a slow access" : "no terminal count");
+    if (rc || u.gone || u.slow)
+      B->stop_all(B->ctx);
+    else
+      (void)B->port_read(B->ctx, (u16)(base + ISA8888_GF1_IRQSTAT), &v);
+    return 1;
+  }
+  *kick_to_tc = (u32)(u.tc_us - u.kick_us);
+  for (i = 0; i < n; ++i) {
+    if (isa8888_gf1_peek(B, base, 0x100ul + i, &v))
+      return 1;
+    if (v != (u8)(seq * 167u + i * 31u + (i >> 8)) && bad++ == 0)
+      say("PicoGUS upload %u: byte %u reads %02X", seq, i, v);
+  }
+  return bad != 0;
+}
+
+static void test_gus(void) {
+  u16 base = isa8888_setup_port(it8_alias, 0x240);
+  u32 us = 0, total = 0;
+  unsigned i;
+  u8 a = 0, b = 0;
+  say("PicoGUS: 11 DMA uploads, each read back");
+  /* GF1 out of reset with DAC and IRQs off, DMA control cleared, DRAM there:
+     with nothing on DREQ1 an unmasked channel froze the PC */
+  if (isa8888_gf1_write8(B, base, ISA8888_GF1_REG_RESET, 0x01) || isa8888_gf1_write8(B, base, ISA8888_GF1_REG_DMA_CTRL, 0) ||
+      isa8888_gf1_read8(B, base, ISA8888_GF1_REG_DMA_CTRL, &a) || isa8888_gf1_poke(B, base, 0x100, 0x55) ||
+      isa8888_gf1_peek(B, base, 0x100, &a) || isa8888_gf1_poke(B, base, 0x100, 0xAA) || isa8888_gf1_peek(B, base, 0x100, &b) ||
+      a != 0x55 || b != 0xAA) {
+    result("PicoGUS DDMA upload", "FAIL", dead() ? "stopped before the first upload" : "DRAM reads %02X %02X, want 55 AA: nothing armed", a, b);
+    return;
+  }
+  for (i = 0; i < 11u && !broke; ++i) {
+    if (gus_one(base, i ? 512u : 8192u, i, &us)) {
+      result("PicoGUS DDMA upload", "FAIL", "upload %u of 11", i + 1u);
+      return;
+    }
+    total += us;
+  }
+  if (i < 11u) {
+    result("PicoGUS DDMA upload", "FAIL", "ended after %u of 11", i);
+    return;
+  }
+  result("PicoGUS DDMA upload", "PASS", "11 uploads, 13312 bytes, none wrong, %lu KB/s", 13312000ul / (total ? total : 1ul));
+}
+
+static void test_both(const char *hex1) {
+  static isa8888_fdcgus_result r;
+  isa8888_fdcgus_opts o;
+  char err[96], hex[65];
+  u32 up = 0, grp = 0, bad = 0;
+  int i, rc;
+  memset(&o, 0, sizeof o);
+  o.fdc_base = isa8888_setup_port(it8_alias, 0x3F0);
+  o.gus_base = isa8888_setup_port(it8_alias, 0x240);
+  o.geometry = geom;
+  o.pace[1] = 50;   /* as it8888ctl fdc-gus-image */
+  o.pace[2] = 10;
+  o.pace[3] = 3;
+  o.stop = cb_stop;
+  o.log = cb_say;
+  o.detail = cb_note;
+  o.sector = take_sector;
+  say("Floppy and PicoGUS at once: the whole disk again, an upload after each track");
+  sha_start(&sh);
+  sectors_bad = 0;
+  rc = isa8888_fdcgus_run(B, &o, NULL, &r, err, sizeof err);
+  putchar('\n');
+  if (rc < 0) {
+    result("floppy and GUS at once", "FAIL", "%s", err);
+    return;
+  }
+  for (i = 0; i < (int)ISA8888_FDCGUS_PARTS; ++i) {
+    up += r.part[i].uploads;
+    grp += r.part[i].groups;
+    bad += r.part[i].upload_bad + r.part[i].group_bad;
+  }
+  if (rc == 2) {
+    result("floppy and GUS at once", "FAIL", "%s after %lu uploads", r.stopped ? "stopped" : "ended", up);
+    return;
+  }
+  sha_hex(&sh, hex);
+  if (rc || strcmp(hex, hex1))
+    result("floppy and GUS at once", "FAIL", "%lu PicoGUS errors, %lu bad sectors, disk %s", bad, sectors_bad,
+           strcmp(hex, hex1) ? "differs from the first read" : "the same");
+  else
+    result("floppy and GUS at once", "PASS", "%lu uploads and %lu checks during a whole disk, same disk", up, grp);
+}
+
+static void test_ne2k(void) {
+  static isa8888_ne2k n;
+  u16 base = isa8888_setup_port(it8_alias, 0x300);
+  int k;
+  say("NE2000: station address and buffer RAM");
+  k = isa8888_ne2k_probe(B, base, &n);
+  if (k) {
+    result("NE2000 address", "FAIL", k < 0 ? "stopped" : "no 8390 at 300h (00h reads %02X)", n.cr);
+    return;
+  }
+  result("NE2000 address", "PASS", "%02X:%02X:%02X:%02X:%02X:%02X%s", n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4],
+         n.mac[5], n.slot8 ? ", in an 8-bit slot" : "");
+  k = isa8888_ne2k_ram_test(B, base, &n);
+  result("NE2000 buffer RAM", k ? "FAIL" : "PASS", k < 0 ? "stopped" : "%u words written and read back, %u wrong", n.words,
+         n.words_bad);
+}
+
+static void usage(void) {
+  puts("it8dos test [disk=360k|360k-250|320k|320k-250|1200k] [sha=<first digits>] [out=<file>] [skip=fdc,gus,ne2k] [log=<file>]");
+}
+
+int it8_cmd_cards(int argc, char **argv) {
+  int testing = !strcmp(argv[1], "test"), listing = testing || !strcmp(argv[1], "cards");
+  int fifth = ISA8888_SETUP_VGA, i, rc;
+  const char *skip = "", *log = "IT8DOS.LOG", *out = NULL;
+  static su s;
+  static isa8888_found f;
+  static char hex[65];
+  isa8888_svc_stats st;
+  u32 us;
+  int stopped;
+
+  for (i = 2; i < argc; ++i) {
+    char *v = strchr(argv[i], '=');
+    if (v) ++v;
+    if (!strcmp(argv[i], "pgus") && !testing) fifth = ISA8888_SETUP_PGUS;
+    else if (v && *v && !strncmp(argv[i], "log=", 4)) log = v;
+    else if (testing && v && !strncmp(argv[i], "disk=", 5) && isa8888_fdc_geometry_by_name(v)) geom = v;
+    else if (testing && v && *v && strlen(v) <= 64 && !strncmp(argv[i], "sha=", 4)) want_sha = v;
+    else if (testing && v && *v && !strncmp(argv[i], "out=", 4)) out = v;
+    else if (testing && v && !strncmp(argv[i], "skip=", 5)) skip = v;
+    else {
+      usage();
+      return 1;
+    }
+  }
+  n_res = n_fail = broke = 0;
+  lf = fopen(log, "a");
+  if (!lf)
+    printf("no log: %s cannot be written here\n", log);
+  signal(SIGINT, on_break);
+  note("---- it8dos %s, built %s %s%s", argv[1], __DATE__, __TIME__, it8_sim ? ", SIMULATED" : "");
+
+  rc = it8_clock_check(&us);
+  if (testing)
+    result("clock", rc ? "FAIL" : "PASS", "4 ticks take %lu us, expect about 219700", us);
+  if (rc) {
+    say("The clock is wrong, so a slow card access could not be seen. Nothing touched.");
+    rc = 2;
+    goto done;
+  }
+  memset(&s, 0, sizeof s);
+  rc = do_setup(&s, fifth);
+  if (rc || !listing)
+    goto done;
+
+  s.o.channel_allow = CARDS_CHANNELS;
+  s.o.stop_on_slow = 1;
+  rc = it8_svc_begin(&s.p, &s.o, &S, &B);
+  if (rc) {
+    say("The IT8888 does not answer (%d). Power off for 30 seconds.", rc);
+    rc = 6;
+    goto done;
+  }
+  note("asking every card port");
+  if (isa8888_find_cards(B, it8_alias, fifth, &f)) {
+    result("cards that answer", "FAIL", "a card access was slow");
+  } else {
+    print_found(&f);
+    if (testing) {
+      if (!found_n(&f))
+        result("cards that answer", "FAIL", "no card with a test");
+      else
+        result("cards that answer", "PASS", "%s%s%s", f.fdc ? "floppy controller " : "", f.gus ? "PicoGUS " : "", f.ne2k ? "NE2000" : "");
+      if (out && f.fdc && (img = fopen(out, "wb")) == NULL)
+        say("%s cannot be written: no image file", out);
+      hex[0] = 0;
+      if (f.fdc && !strstr(skip, "fdc") && !dead() && !broke) {
+        i = test_floppy(hex);
+        if (img) {
+          fclose(img);
+          img = NULL;
+        }
+        if (!i)
+          hex[0] = 0;
+      }
+      if (f.gus && !strstr(skip, "gus") && !dead() && !broke) {
+        i = n_fail;
+        test_gus();
+        if (n_fail == i && hex[0] && !dead() && !broke)
+          test_both(hex);
+      }
+      if (f.ne2k && !strstr(skip, "ne2k") && !dead() && !broke)
+        test_ne2k();
+    }
+  }
+  if (img) {
+    fclose(img);
+    img = NULL;
+  }
+  stopped = dead();
+  it8_svc_end();
+  st = S->st;
+  say("%lu accesses, slowest %lu us (%s %04X)", st.accesses, st.max_us, st.max_kind <= ISA8888_SVC_ACC_PORT_WRITE ? "port" : "config",
+      st.max_where);
+  if (testing)
+    result("slow accesses", st.slow || stopped ? "FAIL" : "PASS", "%lu of 20 ms or more%s", st.slow,
+           stopped ? ", card access stopped" : ", nothing stopped");
+  if (st.slow || stopped)
+    say("Card access was stopped. Power off at the wall for 30 seconds before the next run.");
+  if (broke)
+    say("Ended with Ctrl-C.");
+  rc = st.slow || stopped ? 6 : broke || n_fail ? 5 : 0;
+
+done:
+  it8_svc_end();
+  if (testing) {
+    say("");
+    for (i = 0; i < n_res; ++i)
+      say("%-4s  %-24s %s", res[i].status, res[i].name, res[i].detail);
+    say(rc ? "FAIL" : "PASS");
+  }
+  if (lf)
+    fclose(lf);
+  lf = NULL;
+  signal(SIGINT, SIG_DFL);
+  if (listing || rc)
+    printf("(log: %s)\n", log);
+  return rc;
+}
