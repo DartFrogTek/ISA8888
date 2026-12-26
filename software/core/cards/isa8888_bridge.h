@@ -128,6 +128,12 @@ typedef struct isa8888_config {
   /* GUS DMA uploads: 0 = PIO (the CPU writes DRAM byte by byte, no DDMA;
      default), 1 = DDMA (locked the PC at Doom's upload rate on 2026-12-11). */
   int gus_upload_ddma;
+  /* GUS with gus_upload_ddma: uploads of at most this many bytes go by PIO
+     (0 = none).  A DDMA upload takes at least dma_settle_ms plus
+     dma_min_gap_ms, 3 ms, whatever its size, and a game that polls for its end
+     does nothing else then: Duke Nukem 3D sends 200 to 400 uploads of about
+     100 bytes a second (2026-12-25: slow on real DOS). */
+  uint32_t gus_pio_max;
   /* GUS PIO: set the DRAM address with one 16-bit write to base+104h (the
      IT8888 splits it into 104h then 105h for the 8-bit card) instead of two
      byte writes.  Needs backend port_write16.  Default on for GUS (proven on

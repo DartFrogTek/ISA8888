@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%ManufacturerName%
-DriverVer=12/24/2026,0.6.0.0
+DriverVer=12/26/2026,0.7.1.0
 CatalogFile=it8888vdma.cat
 
 [DestinationDirs]
@@ -17,6 +17,7 @@ DefaultDestDir = 12
 
 [Standard.NTamd64]
 %IT8888.DeviceDesc%=IT8888_Install, PCI\VEN_1283&DEV_8888
+%IT8888.IrqDesc%=IT8888_Install, ROOT\IT8888IRQ
 
 [IT8888_Install.NT]
 CopyFiles=Drivers_Dir
@@ -44,6 +45,7 @@ KmdfLibraryVersion=1.15
 DiskName = "IT8888VDMA Driver Disk"
 ManufacturerName="DartFrogTek"
 IT8888.DeviceDesc="IT8888 PCI-to-ISA VDMA/DDMA Diagnostic Driver"
+IT8888.IrqDesc="ISA8888 hardware interrupt"
 IT8888.SvcDesc="IT8888 VDMA/DDMA Diagnostic Service"
 
 [IT8888VDMA_CopyFiles]

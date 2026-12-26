@@ -8,5 +8,6 @@ vdma8237.c
 ddma.c
 aspm.c
 mem.c
+irq.c
 cards.c
 trace.c

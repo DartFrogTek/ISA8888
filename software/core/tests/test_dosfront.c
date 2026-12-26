@@ -138,6 +138,7 @@ static int e_job(void *x, void (*fn)(void *), void *arg) { pc *p = (pc *)x; p->f
 /* the job runs in one go once 2 ms have passed, or when somebody waits for it */
 static int e_done(void *x, int wait) { pc *p = (pc *)x; if (p->fn && (wait || p->c.now - p->job_t >= 2000)) { p->fn(p->arg); p->fn = NULL; } return p->fn == NULL; }
 
+static uint32_t make_pio_max;
 static pc *make(int background, int pc_chip)
 {
   pc *p = (pc *)calloc(1, sizeof(*p));
@@ -149,6 +150,7 @@ static pc *make(int background, int pc_chip)
   isa8888_config_defaults(&cfg, ISA8888_CARD_GUS);
   cfg.gus_upload_ddma = 1;
   cfg.gus_async = background;
+  cfg.gus_pio_max = make_pio_max;
   cfg.status_poll_ticks = 1;
   CHECK(cfg.base == 0x240 && cfg.irq == 5 && cfg.dma == 1, "defaults %X %d %d", cfg.base, cfg.irq, cfg.dma);
   isa8888_config_parse_ports(&cfg, "240-24f,340-347", ALIAS);
@@ -247,6 +249,43 @@ static void test_upload(int background, int pc_chip)
   end(p);
 }
 
+/* gus_pio_max: small uploads by the CPU between DMA ones, to the same DRAM */
+static void test_small(int background)
+{
+  pc *p;
+  unsigned i, k, bad = 0, small = 0;
+  static uint8_t want[0x2000];
+  printf("small uploads without DMA, %s\n", background ? "background" : "blocking");
+  make_pio_max = 256;
+  p = make(background, 1);
+  make_pio_max = 0;
+  memset(want, 0, sizeof want);
+  for (k = 0; k < 400; ++k) {
+    static const uint16_t sizes[] = { 32, 256, 257, 96, 1024, 1, 512, 192 };
+    uint32_t n = sizes[k & 7u], dst = (k * 5u % 16u) * 0x100u, src = 0x30000u + (k % 7u) * 0x800u;
+    uint8_t ctl = (k % 3u) || n > 256 ? 0x21 : 0xA1; /* the simulated DMA does not invert */
+    unsigned irqs = p->dma_irqs;
+    uint64_t t = p->c.now;
+    for (i = 0; i < n; ++i) {
+      p->ram[src + i] = (uint8_t)(k % 5u ? i * k : 0x80);  /* silence too: often there already */
+      want[dst + i] = (uint8_t)(p->ram[src + i] ^ (ctl & 0x80));
+    }
+    setup8237(p, src, n);
+    kick(p, dst, ctl);
+    if (n <= 256) {
+      ++small;
+      CHECK(p->c.now - t < 2000, "upload %u: %u bytes took %u us", k, (unsigned)n, (unsigned)(p->c.now - t));
+    }
+    ms(p, 14);
+    CHECK(p->dma_irqs == irqs + 1, "upload %u: one interrupt, %u", k, p->dma_irqs - irqs);
+    CHECK((in(p, 0x08) & 0x02) != 0, "upload %u: 8237 terminal count", k);
+    bad += memcmp(p->c.dram, want, sizeof want) != 0;
+  }
+  CHECK(bad == 0, "card memory different after %u of 400 uploads", bad);
+  CHECK(p->c.arms == 400 - small, "%u DMA uploads, %u small ones", p->c.arms, small);
+  end(p);
+}
+
 static void test_irq(void)
 {
   pc *p = make(0, 1);
@@ -324,6 +363,8 @@ static void test_ports(void)
 int main(void)
 {
   test_ports();
+  test_small(0);
+  test_small(1);
   test_irq();
   test_upload(0, 0);
   test_upload(0, 1);

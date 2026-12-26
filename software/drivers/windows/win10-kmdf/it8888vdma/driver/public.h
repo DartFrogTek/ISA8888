@@ -126,6 +126,7 @@ typedef UINT64 uint64_t;
   IT8888_IOCTL(0x861, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_IT8888_WAIT_IRQ \
   IT8888_IOCTL(0x862, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* IRQ_FIND, IRQ_SET, IRQ_ARM, IRQ_DISARM, IRQ_INFO (0x863-0x867): below */
 
 #define IOCTL_IT8888_TRACE_GET \
   IT8888_IOCTL(0x880, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -289,6 +290,128 @@ typedef struct IT8888_INFO
 
 #define IT8888_FEATURE_POWER_WATCH     0x00040000u /* after sleep or a Fast Startup the hardware IOCTLs fail (ERROR_DEVICE_NOT_CONNECTED, 1167): IT8888_STATE_POWER_LOST */
 #define IT8888_FEATURE_RECOVER         0x00080000u /* IOCTL_IT8888_RECOVER, and IT8888_CFG_FLAG_KEEP_SPEED */
+
+#define IT8888_FEATURE_HW_IRQ          0x00100000u /* IOCTL_IT8888_IRQ_FIND / SET / ARM / DISARM / INFO: a real interrupt from the ISA cards */
+
+/* A real hardware interrupt from the ISA cards (contract 6, 2026-12-25), for an
+   ISA8888 with the small board that pulls the slot's INTA# from the ISA IRQs.
+   IRQ_FIND: which interrupt number the slot's INTA# has in this PC, from the
+     firmware's tables (ACPI _PRT).  No bus cycle to the card.  Any handle.
+   IRQ_SET: ask Windows for that interrupt, or stop asking.  Kept in the registry
+     and done at the next start of the device ROOT\IT8888IRQ, which has to be
+     there (`it8888ctl irq on` makes it): ERROR_FILE_NOT_FOUND or similar if
+     not.  When Windows refuses, or stops while that device starts, the driver
+     does not ask again by itself.
+   IRQ_ARM: connect it for one card.  StatusPort & StatusMask is not 0 while the
+     card wants attention.  The handler counts, acknowledges (ACK_STATUS writes
+     the status bits back; then the Ack writes) and wakes WAIT_IRQ.  Quiet
+     switches the card's interrupt off: used by DISARM, at a close, and by the
+     handler itself when the line stays active.  Ports as in PORT_WRITE.  The
+     card must be quiet before the call.  Not while a DMA channel is armed.
+     ERROR_NOT_SUPPORTED (50): Windows gave the device no interrupt.
+     ERROR_BUSY (170): armed already, or DMA.  Others: as PORT_READ.
+     Result is not OK, and nothing is connected:
+       CARD: the card does not answer or already asks (Status).
+       LINE: something else holds the line active (Lines, the PIC's IRQ bits),
+         which would hang the PC.  FORCE leaves this check out.
+       MODE: Windows did not set the line up as level triggered, active low.
+   IRQ_DISARM: card off, interrupt disconnected.
+   IRQ_INFO: driver state only, any handle. */
+#define IOCTL_IT8888_IRQ_FIND \
+  IT8888_IOCTL(0x863, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_IRQ_SET \
+  IT8888_IOCTL(0x864, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_IRQ_ARM \
+  IT8888_IOCTL(0x865, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_IRQ_DISARM \
+  IT8888_IOCTL(0x866, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_IRQ_INFO \
+  IT8888_IOCTL(0x867, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IT8888_IRQ_VERSION 2u
+#define IT8888_IRQ_GSI_MAX 1023u
+#define IT8888_IRQ_FIND_STEPS 8u
+#define IT8888_IRQ_FIND_OK       0u
+#define IT8888_IRQ_FIND_NO_PATH  1u /* the bridges above the card were not found */
+#define IT8888_IRQ_FIND_NO_TABLE 2u /* no interrupt table above the card */
+#define IT8888_IRQ_FIND_NO_ENTRY 3u /* the table does not have this slot */
+#define IT8888_IRQ_FIND_LINK     4u /* the table names a link device, not a number */
+typedef struct IT8888_IRQ_FIND
+{
+  uint32_t Version;       /* IT8888_IRQ_VERSION */
+  uint32_t Result;        /* IT8888_IRQ_FIND_* */
+  uint32_t Gsi;           /* the number, 0 = not found */
+  uint32_t Steps;         /* bridges passed, the one above the card first */
+  struct { uint8_t Bus, Device, Function, Pin; } Step[IT8888_IRQ_FIND_STEPS]; /* Pin: below it, 0 = INTA# */
+} IT8888_IRQ_FIND, *PIT8888_IRQ_FIND;
+
+#define IT8888_IRQ_STATE_OFF     0u
+#define IT8888_IRQ_STATE_ON      1u /* ask for it at every start */
+#define IT8888_IRQ_STATE_TRYING  2u /* asked, and the start is not finished */
+#define IT8888_IRQ_STATE_REFUSED 3u /* Windows started the device without it */
+#define IT8888_IRQ_STATE_FAILED  4u /* the start that asked for it never finished */
+#define IT8888_IRQ_BUS_PCI 0u
+#define IT8888_IRQ_BUS_ISA 1u
+typedef struct IT8888_IRQ_SET
+{
+  uint32_t Version;
+  uint32_t Enable;        /* 1 = on, 0 = off */
+  uint32_t Gsi;           /* on: the number from IRQ_FIND */
+  uint32_t Bus;           /* IT8888_IRQ_BUS_*: whose interrupt controller to ask */
+} IT8888_IRQ_SET, *PIT8888_IRQ_SET;
+
+#define IT8888_IRQ_OPS 6u
+#define IT8888_IRQ_ACK_STATUS 0x00000001u
+#define IT8888_IRQ_FORCE      0x00000002u
+#define IT8888_IRQ_ARM_OK   0u
+#define IT8888_IRQ_ARM_CARD 1u
+#define IT8888_IRQ_ARM_LINE 2u
+#define IT8888_IRQ_ARM_MODE 3u
+typedef struct IT8888_IRQ_OP
+{
+  uint16_t Port;
+  uint8_t  Value;
+  uint8_t  Reserved;
+} IT8888_IRQ_OP;
+typedef struct IT8888_IRQ_ARM
+{
+  uint32_t Version;
+  uint32_t Flags;         /* IT8888_IRQ_ACK_STATUS, IT8888_IRQ_FORCE */
+  uint16_t StatusPort;
+  uint8_t  StatusMask;
+  uint8_t  AckCount;
+  uint8_t  QuietCount;    /* at least 1 */
+  uint8_t  Reserved[3];
+  IT8888_IRQ_OP Ack[IT8888_IRQ_OPS];
+  IT8888_IRQ_OP Quiet[IT8888_IRQ_OPS];
+  uint32_t Result;        /* out: IT8888_IRQ_ARM_* */
+  uint32_t Status;        /* out */
+  uint32_t Lines;         /* out */
+} IT8888_IRQ_ARM, *PIT8888_IRQ_ARM;
+
+#define IT8888_IRQ_F_ASKED 0x00000001u /* this start asked for the interrupt */
+#define IT8888_IRQ_F_GIVEN 0x00000002u /* and Windows gave one: GivenGsi */
+#define IT8888_IRQ_F_ARMED 0x00000004u
+#define IT8888_IRQ_F_DEVICE 0x00000008u /* ROOT\IT8888IRQ is there */
+#define IT8888_IRQ_QUIET_STUCK 1u /* the card did not let go: the handler switched its interrupt off */
+#define IT8888_IRQ_QUIET_STORM 2u /* something else held the line */
+#define IT8888_IRQ_QUIET_MASKED 3u /* and still did with the card off: the line was switched off */
+typedef struct IT8888_IRQ_INFO
+{
+  uint32_t Version;
+  uint32_t State;         /* IT8888_IRQ_STATE_*, as in the registry now */
+  uint32_t Gsi;           /* the number to ask for */
+  uint32_t Flags;
+  uint32_t GivenGsi;
+  uint32_t Count;         /* since the last ARM: interrupts from the card */
+  uint32_t NotOurs;       /*   calls for another device on the line */
+  uint32_t StillActive;   /*   acknowledged, and the card still asked */
+  uint32_t Quieted;       /*   IT8888_IRQ_QUIET_* */
+  uint32_t Bus;           /* as in IRQ_SET */
+  uint32_t AskStatus;     /* NTSTATUS of adding it to the requirements */
+  uint32_t Vector, Level; /* as Windows gave it */
+  uint32_t Entry;         /* the line's I/O APIC entry at the last ARM, bits 0-31; 0 = not known */
+  uint64_t LastQpc;       /* QueryPerformanceCounter at the last one */
+} IT8888_IRQ_INFO, *PIT8888_IRQ_INFO;
 
 /* IOCTL_IT8888_RECOVER (contract 5, 2026-12-24): back to a clean card without
    switching the PC off.  Resets the PCIe link of the slot from its root port,
@@ -652,7 +775,7 @@ typedef struct IT8888_ASPM
 
    IT8888_VERSION never grows (callers pass exactly its size); new fields
    take the Reserved words. */
-#define IT8888_CONTRACT_VERSION 5u
+#define IT8888_CONTRACT_VERSION 6u
 #define IT8888_CONTRACT_OLDEST  1u
 #define IOCTL_IT8888_GET_VERSION \
   IT8888_IOCTL(0x894, METHOD_BUFFERED, FILE_ANY_ACCESS)

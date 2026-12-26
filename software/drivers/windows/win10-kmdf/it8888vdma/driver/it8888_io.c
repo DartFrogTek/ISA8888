@@ -5,7 +5,7 @@
    trace and which IOCTLs are guarded. */
 #include "../../../../../core/hw/safety.c"
 
-static BOOLEAN It8888PortAllowed(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width)
+BOOLEAN It8888PortAllowed(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width)
 {
     if (!(width == 1 || width == 2 || width == 4))
         return FALSE;
@@ -60,6 +60,8 @@ BOOLEAN It8888IoctlIsHostOnly(ULONG code)
   case IOCTL_IT8888_GET_SAFETY: case IOCTL_IT8888_SET_SAFETY:
   case IOCTL_IT8888_GET_ASPM: case IOCTL_IT8888_SET_ASPM:   /* SET: root port only, with its own checks (aspm.c) */
   case IOCTL_IT8888_IRQ_STATUS: case IOCTL_IT8888_IRQ_ACK: case IOCTL_IT8888_WAIT_IRQ:
+  case IOCTL_IT8888_IRQ_FIND: case IOCTL_IT8888_IRQ_SET: case IOCTL_IT8888_IRQ_INFO:
+  case IOCTL_IT8888_IRQ_DISARM:   /* touches the card only when it may (irq.c) */
   case IOCTL_IT8888_TRACE_GET: case IOCTL_IT8888_TRACE_CLEAR:
   case IOCTL_IT8888_DMA_ALLOC: case IOCTL_IT8888_DMA_FREE: case IOCTL_IT8888_DMA_INFO:
   case IOCTL_IT8888_DMA_FILL: case IOCTL_IT8888_DMA_WRITE: case IOCTL_IT8888_DMA_DUMP:
@@ -295,7 +297,8 @@ NTSTATUS It8888SetSafety(PDEVICE_CONTEXT ctx, PIT8888_SAFETY io)
 NTSTATUS It8888PortRead(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
                         PULONG value)
 {
-  KIRQL old;
+  KIRQL old, irql;
+  BOOLEAN held;
   LONGLONG t0;
   if (!It8888PortAllowed(ctx, port, width))
     return STATUS_ACCESS_DENIED;
@@ -307,12 +310,14 @@ NTSTATUS It8888PortRead(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
   else if (It8888CfgLocked(ctx))
     return STATUS_INVALID_DEVICE_STATE;   /* the IT8888's own registers: would freeze */
   t0 = It8888AccBegin(&old);
+  irql = It8888IrqHold(ctx, &held);
   if (width == 1)
     v = READ_PORT_UCHAR((PUCHAR)(ULONG_PTR)port);
   else if (width == 2)
     v = READ_PORT_USHORT((PUSHORT)(ULONG_PTR)port);
   else
     v = READ_PORT_ULONG((PULONG)(ULONG_PTR)port);
+  It8888IrqRelease(ctx, irql, held);
   (VOID)It8888AccEnd(ctx, t0, old, IT8888_ACC_PORT_READ, port);
   It8888Rule6Note(ctx, port, FALSE);
   *value = v;
@@ -323,7 +328,8 @@ NTSTATUS It8888PortRead(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
 NTSTATUS It8888PortWrite(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
                          ULONG value)
 {
-  KIRQL old;
+  KIRQL old, irql;
+  BOOLEAN held;
   LONGLONG t0;
   if (!It8888PortAllowed(ctx, port, width))
     return STATUS_ACCESS_DENIED;
@@ -334,12 +340,14 @@ NTSTATUS It8888PortWrite(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width,
   else if (It8888CfgLocked(ctx))
     return STATUS_INVALID_DEVICE_STATE;   /* the IT8888's own registers: would freeze */
   t0 = It8888AccBegin(&old);
+  irql = It8888IrqHold(ctx, &held);
   if (width == 1)
     WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)port, (UCHAR)value);
   else if (width == 2)
     WRITE_PORT_USHORT((PUSHORT)(ULONG_PTR)port, (USHORT)value);
   else
     WRITE_PORT_ULONG((PULONG)(ULONG_PTR)port, value);
+  It8888IrqRelease(ctx, irql, held);
   (VOID)It8888AccEnd(ctx, t0, old, IT8888_ACC_PORT_WRITE, port);
   It8888Rule6Note(ctx, port, TRUE);
   It8888Trace(ctx, IT8888_TRACE_PORT_WRITE, port | ((ULONG)width << 16), value,
@@ -407,7 +415,8 @@ NTSTATUS It8888PortBatch(PDEVICE_CONTEXT ctx, PVOID buf, size_t inLen,
     IT8888_PORT_BATCH_OP op = ops[i]; /* copy: out[i] may share its bytes */
     ULONG v = op.Value;
     PUCHAR p = (PUCHAR)(ULONG_PTR)op.Port;
-    KIRQL old;
+    KIRQL old, irql;
+    BOOLEAN held;
     LONGLONG t0;
     if (It8888IsSlowLatched(ctx)) {
       /* Part E: the stop latched (maybe on an earlier op): nothing more. */
@@ -415,6 +424,7 @@ NTSTATUS It8888PortBatch(PDEVICE_CONTEXT ctx, PVOID buf, size_t inLen,
       return STATUS_IO_TIMEOUT;
     }
     t0 = It8888AccBegin(&old);
+    irql = It8888IrqHold(ctx, &held);
     if (op.Flags & IT8888_BATCH_OP_WRITE) {
       if (op.Width == 1)
         WRITE_PORT_UCHAR(p, (UCHAR)v);
@@ -430,6 +440,7 @@ NTSTATUS It8888PortBatch(PDEVICE_CONTEXT ctx, PVOID buf, size_t inLen,
       else
         v = READ_PORT_ULONG((PULONG)p);
     }
+    It8888IrqRelease(ctx, irql, held);
     (VOID)It8888AccEnd(ctx, t0, old,
                        (op.Flags & IT8888_BATCH_OP_WRITE) ? IT8888_ACC_PORT_WRITE : IT8888_ACC_PORT_READ,
                        op.Port);

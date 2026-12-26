@@ -197,3 +197,36 @@ int isa8888_ne2k_ram_test(const isa8888_backend *be, uint16_t base, isa8888_ne2k
   if (ne_w(&c, NE_CR, 0x21) != 0 || ne_r(&c, NE_ISR, &v) != 0) return -1;
   return bad || n->words_bad ? 1 : 0;
 }
+
+int isa8888_ne2k_ram_turn(const isa8888_backend *be, uint16_t base, isa8888_ne2k *n, uint32_t seq)
+{
+  uint16_t at = (uint16_t)(0x4000u + (seq & 63u) * 64u), w;
+  ne_io c;
+  uint8_t v;
+  unsigned i, bad = 0;
+  int k;
+
+  c.be = be;
+  c.base = base;
+  c.wrote = 0;
+  if (ne_remote(&c, at, NE_WORDS * 2u, 0x12) != 0) return -1;
+  for (i = 0; i < NE_WORDS; ++i)
+    if (ne_word_w(&c, (uint16_t)(seq * 2503u + i * 4099u)) != 0) return -1;
+  k = ne_wait(&c, 0x40, 5);
+  if (k < 0) return -1;
+  bad += (unsigned)k;
+  if (ne_remote(&c, at, NE_WORDS * 2u, 0x0A) != 0) return -1;
+  for (i = 0; i < NE_WORDS; ++i) {
+    if (ne_word_r(&c, &w) != 0) return -1;
+    n->words++;
+    if (w != (uint16_t)(seq * 2503u + i * 4099u)) {
+      n->words_bad++;
+      bad++;
+    }
+  }
+  k = ne_wait(&c, 0x40, 5);
+  if (k < 0) return -1;
+  bad += (unsigned)k;
+  if (ne_w(&c, NE_CR, 0x21) != 0 || ne_r(&c, NE_ISR, &v) != 0) return -1;
+  return bad ? 1 : 0;
+}

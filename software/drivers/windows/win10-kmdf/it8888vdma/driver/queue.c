@@ -37,6 +37,8 @@ static BOOLEAN It8888IoctlIsHardwareFree(ULONG code)
   case IOCTL_IT8888_DMA_INFO:
   case IOCTL_IT8888_8237_SNAPSHOT:
   case IOCTL_IT8888_WAIT_IRQ:
+  case IOCTL_IT8888_IRQ_INFO:
+  case IOCTL_IT8888_IRQ_FIND:     /* config reads of the bridges above, never on the card's bus */
     return TRUE;
   default:
     return FALSE;
@@ -476,6 +478,10 @@ case IOCTL_IT8888_DMA_CHECK: {
         break;
       }
 #endif
+      if (ctx->Irq.Object && !(in->Flags & IT8888_DDMA_FLAG_DRY_RUN)) {
+        status = STATUS_DEVICE_BUSY;   /* the interrupt handler and DMA: not together yet (irq.c) */
+        break;
+      }
       status = It8888DdmaArm(ctx, in, out);
       if (NT_SUCCESS(status)) {
         WdfSpinLockAcquire(ctx->OwnerLock);
@@ -558,6 +564,42 @@ case IOCTL_IT8888_DDMA_PROBE: {
       out->LastStatus = ctx->LastIrqStatus;
       out->Pending = (UCHAR)(ctx->IrqPending != 0);
       COMPLETE(sizeof(*out));
+      break;
+    }
+    case IOCTL_IT8888_IRQ_INFO:
+    {
+      GET_OUT(IT8888_IRQ_INFO, out);
+      It8888IrqGet(ctx, out);
+      COMPLETE(sizeof(*out));
+      break;
+    }
+    case IOCTL_IT8888_IRQ_FIND:
+    {
+      GET_OUT(IT8888_IRQ_FIND, out);
+      It8888IrqFind(ctx, out);
+      COMPLETE(sizeof(*out));
+      break;
+    }
+    case IOCTL_IT8888_IRQ_SET:
+    {
+      GET_IN(IT8888_IRQ_SET, in);
+      status = It8888IrqSet(ctx, in);
+      break;
+    }
+    case IOCTL_IT8888_IRQ_ARM:
+    {
+      GET_IN(IT8888_IRQ_ARM, in);
+      GET_OUT(IT8888_IRQ_ARM, out);
+      if (out != in)
+        *out = *in;        /* METHOD_BUFFERED: the same system buffer */
+      status = It8888IrqArm(ctx, file, out);
+      if (NT_SUCCESS(status))
+        COMPLETE(sizeof(*out));
+      break;
+    }
+    case IOCTL_IT8888_IRQ_DISARM:
+    {
+      It8888IrqDisarm(ctx, NULL, TRUE);
       break;
     }
     case IOCTL_IT8888_IRQ_ACK:

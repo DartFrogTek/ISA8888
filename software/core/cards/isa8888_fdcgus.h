@@ -12,7 +12,8 @@
  * port I/O DURING the floppy's DMA, as a game does: one group every pace[1],
  * pace[2], pace[3] ms, slowest first.  A group is the status port, one DRAM
  * byte written and the same byte read back (15 port accesses, the last a
- * read).  No DDMA register or config access happens in there.
+ * read).  No DDMA register or config access happens in there.  With opts.third
+ * every second group goes to a third card instead, such as an NE2000.
  *
  * Every port access is timed.  One of 20 ms or more, or a refused one, stops
  * all card access for good (no finish: power off at the wall), as in
@@ -48,6 +49,11 @@ typedef struct isa8888_fdcgus_opts {
      (bad: 1 = the bytes are not good).  For a caller with no room for the
      whole disk (real-mode DOS): then img may be NULL. */
   void (*sector)(void *ctx, uint32_t index, const uint8_t *data512, int bad);
+  /* optional: a third card's turn, port I/O on `io` only (timed and stopped
+     like the PicoGUS's; the 16-bit ports only if the backend has them), a few
+     hundred us at most, the last access a read.  0 = good, 1 = a wrong byte,
+     -1 = an access was refused. */
+  int (*third)(void *ctx, const isa8888_backend *io);
 } isa8888_fdcgus_opts;
 
 typedef struct isa8888_fdcgus_part {
@@ -55,7 +61,8 @@ typedef struct isa8888_fdcgus_part {
   uint32_t short_tracks;       /* track reads that did not come in whole */
   uint32_t uploads, upload_bad; /* DMA uploads; no TC or a wrong byte in DRAM */
   uint32_t groups, group_bad;  /* PicoGUS groups during the floppy's DMA; wrong byte read back */
-  uint32_t slowest_us;         /* slowest PicoGUS access during the floppy's DMA */
+  uint32_t thirds, third_bad;  /* turns of opts.third during the floppy's DMA */
+  uint32_t slowest_us;         /* slowest PicoGUS (or third card) access during the floppy's DMA */
 } isa8888_fdcgus_part;
 
 typedef struct isa8888_fdcgus_result {

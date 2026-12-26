@@ -17,6 +17,7 @@ The contract is `software/drivers/windows/win10-kmdf/it8888vdma/driver/public.h`
 | 3 | `IOCTL_IT8888_GET_CARD` (feature bit 8000h) and `IOCTL_IT8888_SET_CHANNELS` (10000h) added. Older callers still work. |
 | 4 | `IOCTL_IT8888_MEM_MAP`, `IOCTL_IT8888_MEM_READ` and `IOCTL_IT8888_MEM_WRITE` added (feature bit 20000h). Older callers still work. |
 | 5 | `IOCTL_IT8888_RECOVER`, `IT8888_CFG_FLAG_KEEP_SPEED`, the state flag `POWER_LOST` and three counters in `IT8888_STATE` added (feature bits 40000h and 80000h). After sleep or a Fast Startup the hardware IOCTLs fail with `ERROR_DEVICE_NOT_CONNECTED` (1167). Callers built for contracts 1 to 4 still work. |
+| 6 | `IOCTL_IT8888_IRQ_FIND`, `IRQ_SET`, `IRQ_ARM`, `IRQ_DISARM` and `IRQ_INFO` added (feature bit 100000h). Older callers still work. |
 
 ## PCI/config/I/O
 
@@ -76,6 +77,8 @@ Bytes at ISA A0000h-FFFFFh, for cards with a BIOS or RAM. No card with memory tr
 - `IOCTL_IT8888_IRQ_STATUS`
 - `IOCTL_IT8888_IRQ_ACK`
 - `IOCTL_IT8888_WAIT_IRQ`
+- `IOCTL_IT8888_IRQ_FIND`, `IOCTL_IT8888_IRQ_SET`: the interrupt number of the slot, from the firmware's tables, and whether the driver asks Windows for it at the next start of its second device `ROOT\IT8888IRQ` (`it8888ctl irq on` makes it)
+- `IOCTL_IT8888_IRQ_ARM`, `IOCTL_IT8888_IRQ_DISARM`, `IOCTL_IT8888_IRQ_INFO`: connect it for one card, and how many arrived. Needs the board that pulls the slot's INTA# from the ISA IRQs
 - `IOCTL_IT8888_TRACE_GET`
 - `IOCTL_IT8888_TRACE_CLEAR`
 - `IOCTL_IT8888_PANIC_RESET`

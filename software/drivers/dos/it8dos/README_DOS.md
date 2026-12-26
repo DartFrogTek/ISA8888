@@ -27,6 +27,7 @@ it8dos test sha=839D351F1C97
 | floppy READ ID, floppy image | both heads, then the whole disk by DMA on channel 2 |
 | PicoGUS DDMA upload | 11 DMA uploads on channel 1, every byte read back |
 | floppy and GUS at once | the whole disk again with an upload after each track and PicoGUS port access during the floppy's DMA |
+| all three cards at once | in place of that, if an NE2000 answers too: with NE2000 buffer RAM checks added |
 | NE2000 address, NE2000 buffer RAM | the station address, and 96 words written and read back. Nothing goes on the network |
 | slow accesses | none of 20 ms or more |
 
@@ -39,6 +40,40 @@ it8dos test sha=839D351F1C97
 - `it8dos setup` does only the card setup, `it8dos cards` the setup and the list. A second run in the same boot writes nothing to the setup. After `gussetup` or `init` it refuses: restart the PC first.
 - `it8dos setup pgus` and `it8dos cards pgus` open the PicoGUS's control port in place of the VGA's port 102h.
 - DOS has no card memory (A0000h-FFFFFh) through the card yet.
+
+## All cards and three games in one go (regress)
+
+**Status, 2026-12-25:** passed on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: every step, 27,606 uploads in the three games with every one finished, slowest access 29 us. Doom ran well. Duke Nukem 3D and Rise of the Triad ran slowly, sound included; that is changed since, and the change has passed in simulation only. The second run that day, with the change: Doom passed (39 s, clock at 98%). 31 seconds into Duke Nukem 3D the driver's own clock interrupt stopped, for a reason not known yet. From then on Duke and Rise of the Triad had no proper sound effects, and the typed keys did not come. `gus8888` now starts it again and says so in the report; that has passed in simulation only.
+
+`regress` tests every card on real DOS alone, then all at the same time, then plays three games, and writes `REGRESS.TXT`. In Windows, set up the stick once (see [gus8888](#a-picogus-in-dos-games-gus8888) for the four files it needs), here from the `dos` folder:
+
+```powershell
+.\gus8888\copy_to_stick.bat E:
+```
+
+Switch the PC off at the wall for 30 seconds, put a readable DOS disk with a few files in the floppy drive, start the PC from the stick and type:
+
+```bat
+regress
+```
+
+or `regress sha=839D351F1C97` with the start of the disk's SHA-256, if you know it. It takes about six minutes and needs no key.
+
+| Step | What it does |
+|---|---|
+| cards | `it8dos test`: each card alone, then uploads and NE2000 checks while a whole floppy is read |
+| floppy as A: | `fd8888`, then every file in the disk's root folder is copied to `C:\FLOP` |
+| real-mode GUS test | `gustest`: 100 uploads with their interrupts, parts read back, one second of timer |
+| Doom, Duke Nukem 3D, Rise of the Triad | attract mode with sound for about 35 to 45 seconds each. `gus8888` then types the keys that quit the game |
+
+- If a game is still playing two minutes after it began, the keys did not reach it: quit it by hand, the run goes on.
+- `the PC's clock at 100%` is the DOS clock against real time while the game ran. Below that, timer interrupts got lost and the game and its music ran slowly by about as much.
+- A game passes if it came back to DOS and all its uploads finished. Whether it sounds right, only you can hear.
+- A line `.... Doom: started` with nothing after it: the PC froze there. The last report is kept as `REGRESS.OLD`.
+- The network card is tested without the network: address and buffer RAM only.
+- The disk is only read.
+- It runs once after each start of the PC.
+- `CONFIG.SYS` must have `STACKS=18,512`. Without it, or with smaller stacks such as `9,256`, FreeDOS crashed in Duke Nukem 3D (invalid opcode, or a freeze). `copy_to_stick.bat` writes one if the stick has none.
 
 ## The real floppy as A: (fd8888)
 
@@ -84,7 +119,7 @@ It needs two free programs by Baron von Riedesel, which are not in this reposito
 | `HDPMI32i.EXE` (with the i) | `HXRT223.zip`, [HX](https://github.com/Baron-von-Riedesel/HX/releases) | 32-bit protected-mode games, such as Doom |
 | `JEMMEX.EXE`, `JLOAD.EXE`, `QPIEMU.DLL` | `JemmB_v587.zip`, [Jemm](https://github.com/Baron-von-Riedesel/Jemm/releases) | expanded and extended memory, and real-mode games |
 
-Put those four into `gus8888\dist`, then run `gus8888\copy_to_stick.bat E:` with the drive letter of the DOS stick. It copies them, `it8dos`, `gus8888` and the testbed's Doom. Start the PC from the stick and type `doomgus`: it loads all of it, starts Doom and writes the counts to `GUS.TXT`. For another game:
+Put those four into `gus8888\dist`, then run `gus8888\copy_to_stick.bat E:` with the drive letter of the DOS stick. It copies them, `it8dos`, `fd8888`, `gus8888` and the testbed's Doom, Duke Nukem 3D and Rise of the Triad. Start the PC from the stick and type `doomgus`: it loads all of it, starts Doom and writes the counts to `GUS.TXT`. For another game:
 
 ```bat
 gusload
@@ -93,12 +128,18 @@ game
 gus8888 /s
 ```
 
-- `gusload` runs `it8dos setup`, loads the four programs in the right order and sets `ULTRASND=240,1,1,5,5`. It takes the instrument patches from `C:\ULTRASND` unless `ULTRADIR` is set before.
+- `gusload` runs `it8dos setup`, loads the four programs in the right order and sets `ULTRASND=240,1,1,5,5`. It takes the instrument patches from `ULTRADIR`, or from `C:\DOOM\ULTRASND`, or from `C:\ULTRASND`.
 - The game's own setup must say Gravis UltraSound, port 240h, IRQ 5, DMA 1. The PicoGUS must be in GUS mode.
 - `gus8888 /s` shows uploads, interrupts and the slowest card access.
+- `gus8888 /k=35,44,15` before a game types keys into it after 35 seconds (scan codes, here F10 and Y), and again every 5 seconds until it ends. `gus8888 /c=Doom` afterwards prints one line, PASS or FAIL.
 - Only from plain DOS: no other memory manager (EMM386, HIMEM) and no other DPMI host first.
 - Not together with `fd8888`: take that out first (`fd8888 /u`).
 - To take `gus8888` out of memory, restart the PC.
+- Uploads of up to 256 bytes are written by the CPU, larger ones go by DMA: a DMA upload takes about 3 ms however small it is.
+- While a game's sound handler runs, no other interrupt gets through, and timer interrupts can get lost. `gus8888` counts them with the timer chip and calls the game's timer handler for them afterwards, so games and music keep their speed. `/s` shows how many.
+- Doom's sound library lets interrupts in while it handles one, and at the fourth inside each other the PC stops getting any: a freeze, rare but seen in simulation. `gus8888` holds the timer back when two of a game's handlers are at work.
+- `clock STOPPED and started again` in the report: the clock chip's interrupt, which everything here depends on, had stopped. Send the eight numbers behind it along: they say why.
+- Duke Nukem 3D's own sound effects on a GUS can sound wrong, also on Windows and on DOSBox-X's own GUS (`docs/dev/DDMA_LOCK_INVESTIGATION.md`).
 - Games with a 16-bit DOS extender do not work.
 - It uses the clock chip's interrupt (IRQ 8) 1024 times a second. A program that needs that for itself will not run right.
 - One card access of 20 ms or more stops all card access. Then power off at the wall for 30 seconds.

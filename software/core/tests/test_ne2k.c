@@ -116,8 +116,11 @@ int main(void)
     CHECK(isa8888_ne2k_ram_test(&B, 0x8300, &n) == 0 && n.words == 96 && n.words_bad == 0);
     CHECK(back_to_back == 0 && !wrote && bad_loop == 0 && (reg_cr & 0xFD) == 0x21);
     total = accesses;
+    for (i = 0; i < 130; ++i) CHECK(isa8888_ne2k_ram_turn(&B, 0x8300, &n, (uint32_t)i) == 0);
+    CHECK(n.words == 96 + 130 * 16 && n.words_bad == 0 && back_to_back == 0 && !wrote);
     CHECK(reg_cr == 0x23 && isa8888_ne2k_probe(&B, 0x8300, &n) == 0);   /* a second time in one boot */
     stuck_bit = 1;
+    CHECK(isa8888_ne2k_ram_turn(&B, 0x8300, &n, 5) == 1);
     CHECK(isa8888_ne2k_ram_test(&B, 0x8300, &n) == 1 && n.words_bad > 0);
     /* a real NE2000 has 16 KB: signature WW, word mode */
     fresh();

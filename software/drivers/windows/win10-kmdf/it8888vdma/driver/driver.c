@@ -5,6 +5,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
 {
     WDF_DRIVER_CONFIG config;
     It8888CardsInit();
+    It8888IrqGlobalInit();
     WDF_DRIVER_CONFIG_INIT(&config, It8888EvtDeviceAdd);
     config.DriverPoolTag = IT8888_POOL_TAG;
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES,

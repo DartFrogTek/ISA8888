@@ -3,6 +3,7 @@ rem A GUS on the ISA8888 for games on real DOS: loads all that gus8888 needs.
 rem Run it once after each start of the PC, then start the game.
 rem Next to it: it8dos.exe gus8888.exe jemmex.exe jload.exe qpiemu.dll hdpmi32i.exe
 set ULTRASND=240,1,1,5,5
+if "%ULTRADIR%"=="" if exist c:\doom\ultrasnd\nul set ULTRADIR=C:\DOOM\ULTRASND
 if "%ULTRADIR%"=="" set ULTRADIR=C:\ULTRASND
 gus8888 /s >nul
 if not errorlevel 1 goto loaded

@@ -28,8 +28,8 @@
 /* Driver version, reported by IOCTL_IT8888_GET_VERSION.  Keep it the same
    as DriverVer in it8888vdma.inf. */
 #define IT8888_DRIVER_VERSION_MAJOR 0
-#define IT8888_DRIVER_VERSION_MINOR 6
-#define IT8888_DRIVER_VERSION_PATCH 0
+#define IT8888_DRIVER_VERSION_MINOR 7
+#define IT8888_DRIVER_VERSION_PATCH 1
 #define IT8888_DRIVER_VERSION_BUILD 0
 
 #define IT8888_POOL_TAG '8tII'
@@ -236,11 +236,28 @@ typedef struct _IT8888_CFGLOCK_STATE
   BOOLEAN KeepSpeed;         /* IT8888_CFG_FLAG_KEEP_SPEED: this one write only */
 } IT8888_CFGLOCK_STATE;
 
+/* The hardware interrupt (irq.c). */
+typedef struct _IT8888_IRQ_STATE_DATA
+{
+  BOOLEAN Have;                 /* connected, or about to be: Irql is valid */
+  KIRQL Irql;
+  ULONG RawVector;              /* the interrupt number */
+  ULONG Entry;                  /* how Windows set the line up (I/O APIC), 0 = not known */
+  KSPIN_LOCK Spin;              /* the handler, and every port access while Have */
+  KDPC Dpc;
+  PKINTERRUPT Object;           /* connected: between arm and disarm */
+  WDFFILEOBJECT By;
+  IT8888_IRQ_ARM Req;
+  ULONG Run, StillRun;          /* calls in a row: not ours, still active */
+  LONGLONG RunStart, LastQpc;
+  ULONG NotOurs, StillActive, Quieted;
+} IT8888_IRQ_STATE_DATA;
+
 typedef struct _DEVICE_CONTEXT
 {
   WDFDEVICE Device;
   WDFQUEUE Queue;
-  WDFINTERRUPT Interrupt;
+  IT8888_IRQ_STATE_DATA Irq;
   WDFDMAENABLER DmaEnabler;
   BUS_INTERFACE_STANDARD BusInterface;
   BOOLEAN BusInterfaceValid;
@@ -331,8 +348,20 @@ EVT_WDF_DRIVER_DEVICE_ADD It8888EvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE It8888EvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE It8888EvtReleaseHardware;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL It8888EvtIoDeviceControl;
-EVT_WDF_INTERRUPT_ISR It8888EvtInterruptIsr;
-EVT_WDF_INTERRUPT_DPC It8888EvtInterruptDpc;
+/* the hardware interrupt (irq.c) */
+VOID It8888IrqGlobalInit(VOID);
+BOOLEAN It8888IrqIsHelper(PWDFDEVICE_INIT init);
+NTSTATUS It8888IrqHelperAdd(PWDFDEVICE_INIT init);
+VOID It8888IrqInit(PDEVICE_CONTEXT ctx);
+VOID It8888IrqFind(PDEVICE_CONTEXT ctx, PIT8888_IRQ_FIND io);
+NTSTATUS It8888IrqSet(PDEVICE_CONTEXT ctx, PIT8888_IRQ_SET io);
+NTSTATUS It8888IrqArm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT file, PIT8888_IRQ_ARM io);
+VOID It8888IrqDisarm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT owner, BOOLEAN touchCard);
+VOID It8888IrqGet(PDEVICE_CONTEXT ctx, PIT8888_IRQ_INFO out);
+/* around one port access: the handler stays out */
+KIRQL It8888IrqHold(PDEVICE_CONTEXT ctx, PBOOLEAN held);
+VOID It8888IrqRelease(PDEVICE_CONTEXT ctx, KIRQL old, BOOLEAN held);
+BOOLEAN It8888PortAllowed(PDEVICE_CONTEXT ctx, USHORT port, UCHAR width);   /* it8888_io.c */
 
 NTSTATUS It8888PciRead(PDEVICE_CONTEXT ctx, USHORT offset, UCHAR width,
                        PULONG value);

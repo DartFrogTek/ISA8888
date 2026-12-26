@@ -6,6 +6,10 @@
  *   it8dos setup            once per boot
  *   gus8888                 load it (gusload.bat loads what it needs first)
  *   gus8888 /s              what it did so far
+ *   gus8888 /k=30,44,15     in 30 seconds, type these keys (scan codes, hex)
+ *                           into the game: a test ends it that way
+ *   gus8888 /c=DOOM         one line, PASS or FAIL, on what it did since the
+ *                           last /k or /c
  *
  * A game talks to a GUS at 240h, to the PC's DMA chip, and waits for IRQ 5.
  * The card is at 8240h, its DMA goes through the IT8888, and its interrupt
@@ -49,6 +53,8 @@ typedef uint64_t u64;
 
 #define SLOW_US   20000u
 #define TICK_HZ   1024u
+#define RTC_US    977u                /* 1 / TICK_HZ */
+#define PIO_MAX   256u                /* uploads up to this size without DMA */
 #define LOW_ID    0xD888u
 #define HEAP      (3500u * 1024u)
 #define JOB_STACK 16384u
@@ -64,8 +70,19 @@ typedef struct gus_status {
   u32 bad_mem, bios_waits, max_tick_us;
   u32 popfs;                    /* POPFDs replaced */
   isa8888_dosfront_stats f;
-  u32 uploads, upload_bytes, timeouts, background, joins, irqs, tc_late;
-  char last[120];               /* the last warning */
+  u32 uploads, upload_bytes, timeouts, background, joins, irqs;
+  u32 key_wait;                 /* clock ticks to the next key */
+  u8 key[12], n_keys, key_pos;  /* scan codes, 0 = no keys */
+  u16 keys_sent;
+  u32 m_uploads, m_irqs, m_timeouts, m_ticks, m_busy, m_now, m_bios; /* the counts at the last /k or /c */
+  u32 busy_us;                  /* time spent in here, not in the game */
+  u32 now_us;                   /* the clock at the last copy of the counts */
+  u32 made_up;                  /* lost timer interrupts given to the game later */
+  u32 pit_us, pit_sets;         /* the last timer period a game set */
+  u32 pio;                      /* uploads by the CPU */
+  u32 woken;                    /* times the clock's interrupt had stopped */
+  u8 woke[8];                   /* what was found the first time: wake_clock() */
+  char last[80];                /* the last warning */
 } gus_status;
 
 typedef char status_fits[sizeof(gus_status) <= 400u ? 1 : -1];
@@ -184,6 +201,7 @@ static u32 dma_phys;
 static u8 dma_card = 1, irq_card = 5;
 static int stopped;
 static int in_tick;
+static int in_call;                   /* a handler of the game is running */
 
 #define LIN(a) ((void *)((u32)(a) - base))
 
@@ -563,7 +581,20 @@ static int f_job_done(void *c, int wait)
 
 /* ---- the PC around the card (isa8888_dosfront) ---- */
 
+/* The time from an entry to its end, without the game's handlers inside. */
+static u32 acct_t;
+static void acct_in(void) { acct_t = now32(); }
+static void acct_out(void) { lo->st.busy_us += now32() - acct_t; }
+
 static u32 vec_of(unsigned irq) { return irq < 8u ? 8u + irq : 0x68u + irq; }
+
+/* "interrupts inside each other", below */
+#define HOLD_DEEP 1u                  /* two handlers deep */
+#define HOLD_CALL 2u                  /* a handler is called from here */
+static u8 held;                       /* why the timer waits, 0 = it does not */
+static unsigned level;                /* handlers at work */
+static void hold(u8 why);
+static void release(u8 why);
 
 static int f_irq_open(void *c, unsigned irq)
 {
@@ -579,8 +610,18 @@ static void f_irq_call(void *c, unsigned irq)
   g_ax = 0x204;                       /* whose handler is it now? */
   g_bx = vec_of(irq);
   dpmi_();
-  if (!g_cf)
+  if (!g_cf) {
+    int inside = level && !in_call;
+    if (inside)
+      hold(HOLD_CALL);
+    in_call++;
+    acct_out();                       /* the handler's time is the game's */
     call_vector(g_dx, g_cx & 0xFFFFu);
+    acct_in();
+    in_call--;
+    if (inside)
+      release(HOLD_CALL);
+  }
 }
 
 /* Memory by the address a game gave the DMA chip. */
@@ -646,7 +687,8 @@ typedef u8 __far *farp;
    So HDPMI32i tells us of each CLI (API function 9).  If a PUSHFD is just
    before it, the code behind it is read up to the end of the function, and
    each POPFD in it becomes a CLI too, one that we know: it does what the
-   POPFD should have done.  (An INT 3 would go to the game's DOS extender.) */
+   POPFD should have done.  (An INT 3 would go to the game's DOS extender.)
+   A 16-bit POPF, as in Apogee's sound code, becomes CLI and NOP. */
 
 /* The length of the 32-bit instruction at p; 0 = not one a compiler writes.
    *to = where a jump goes, relative to the next instruction, else 0. */
@@ -746,7 +788,7 @@ static unsigned insn_len(farp p, long *to)
 /* The POPFDs that are CLIs now, by linear address, with the code around each:
    another program may have a CLI of its own there later. */
 #define POPS 1024u
-static struct pop { u32 at, before, after; } pops[POPS];
+static struct pop { u32 at, before, after, word; } pops[POPS];
 
 static int pop_same(const struct pop *q)
 {
@@ -760,13 +802,14 @@ static struct pop *pop_find(u32 at)
       return &pops[k];
   return NULL;
 }
-static void pop_put(u32 at)
+static void pop_put(u32 at, u32 word)
 {
   u32 k = (at ^ (at >> 10)) & (POPS - 1u), n;
   for (n = 0; n < 16u; ++n, k = (k + 1u) & (POPS - 1u))
     if (pops[k].at == at || !pop_same(&pops[k])) {
       *(u8 *)LIN(at) = 0xFA;
       pops[k].at = at;
+      pops[k].word = word;
       pops[k].before = *(u32 *)LIN(at - 4u);
       pops[k].after = *(u32 *)LIN(at + 1u);
       lo->st.popfs++;
@@ -785,42 +828,63 @@ static u32 sel_base(u32 sel)
 /* The POPFDs from cs:eip to the end of the function. */
 static void patch_popfds(u32 cs, u32 eip, u32 csbase)
 {
-  u32 at, far_to = eip, found[16], n_found = 0;
+  u32 at, far_to = eip, found[16], word[16], n_found = 0, n_near = 0, k;
+  struct pop *near_by[32];
   for (at = eip; at - eip < 4096u;) {
     farp p = far_at(cs, at);
     long to;
     unsigned n = insn_len(p, &to), op = *p;
     if (n == 0)
       break;
-    if (op == 0x9D && n_found < 16u)
+    if (op == 0x66 && p[1] == 0x9D)
+      op = 0x9D;
+    if (op == 0x9D && n_found < 16u) {
+      word[n_found] = *p == 0x66;
       found[n_found++] = csbase + at;
+    }
     at += n;
     if (to > 0 && to < 4096 && at + (u32)to > far_to)
       far_to = at + (u32)to;
     if ((op == 0xC3 || op == 0xC2 || op == 0xCB || op == 0xCF || op == 0xE9 || op == 0xEB) && at > far_to)
       break;
   }
-  for (at = 0; at < n_found; ++at)      /* the bytes first: they may be next to each other */
+  /* an older one a few bytes away gets a new neighbour */
+  for (k = 0; k < POPS && n_found; ++k)
+    for (at = 0; at < n_found && n_near < 32u; ++at)
+      if (pops[k].at - found[at] + 8u <= 16u && pop_same(&pops[k])) {
+        near_by[n_near++] = &pops[k];
+        break;
+      }
+  for (at = 0; at < n_found; ++at) {    /* the bytes first: they may be next to each other */
     *(u8 *)LIN(found[at]) = 0xFA;
+    if (word[at])
+      *(u8 *)LIN(found[at] + 1u) = 0x90;
+  }
   for (at = 0; at < n_found; ++at)
-    pop_put(found[at]);
+    pop_put(found[at], word[at]);
+  for (k = 0; k < n_near; ++k) {
+    near_by[k]->before = *(u32 *)LIN(near_by[k]->at - 4u);
+    near_by[k]->after = *(u32 *)LIN(near_by[k]->at + 1u);
+  }
 }
 
 typedef struct cli_frame {
   u32 gs, fs, es, ds, edi, esi, ebp, esp0, ebx, edx, ecx, eax, eip, cs, efl;
 } cli_frame;
 
-/* 1 = this CLI stands for a POPFD */
+/* 1 = this CLI stands for a POPFD, 2 = for a 16-bit POPF */
 int pm_cli(cli_frame *f)
 {
   farp p = far_at(f->cs, f->eip - 1u);  /* the CLI */
+  const struct pop *q;
   u32 csbase;
   unsigned n;
   if (f->eip < 8u || !(sel_rights(f->cs) & 0x400000u))
     return 0;                           /* 16-bit code */
   csbase = sel_base(f->cs);
-  if (pop_find(csbase + f->eip - 1u))
-    return 1;
+  q = pop_find(csbase + f->eip - 1u);
+  if (q)
+    return q->word ? 2 : 1;
   for (n = 0; n < 5u && p[-1] != 0x9C; ++n, --p) /* registers saved or the flags fetched in between */
     if (!((p[-1] >= 0x50 && p[-1] <= 0x5F) || p[-1] == 0x1E || p[-1] == 0x06))
       return 0;
@@ -829,10 +893,341 @@ int pm_cli(cli_frame *f)
   return 0;
 }
 
+/* ---- keys for a test (/k) ----
+
+   The game's own keyboard handler is called as for IRQ 1, and gets the code
+   when it reads port 60h.  Nothing is sent while DOS has the keyboard. */
+
+static u32 key_vec0[4];               /* protected-mode vectors 9 and 8 with no game */
+static int key_there;
+static u8 key_code;
+
+static void keys_tick(void)
+{
+  gus_status *s = &lo->st;
+  static u32 last;
+  u32 now = now32(), n = (now - last) / RTC_US; /* ticks get lost, the time does not */
+  u8 code;
+  last += n * RTC_US;
+  if (!s->n_keys || in_call)
+    return;
+  if (s->key_wait) {
+    s->key_wait -= n < s->key_wait ? n : s->key_wait;
+    return;
+  }
+  g_ax = 0x204;
+  g_bx = 9;
+  dpmi_();
+  if (g_cf || (g_dx == key_vec0[0] && (g_cx & 0xFFFFu) == key_vec0[1]) || !f_irq_open(NULL, 1))
+    return;
+  code = s->key[s->key_pos >> 1];
+  key_code = (s->key_pos & 1u) ? (u8)(code | 0x80u) : code; /* pressed, then let go */
+  key_there = 1;
+  f_irq_call(NULL, 1);
+  key_there = 0;
+  s->keys_sent++;
+  s->key_wait = (s->key_pos & 1u) ? TICK_HZ * 3u / 4u : TICK_HZ * 3u / 10u;
+  if (++s->key_pos >= s->n_keys * 2u) {
+    s->key_pos = 0;
+    s->key_wait = TICK_HZ * 5u;       /* still there?  Once more */
+  }
+}
+
+/* ---- timer interrupts that got lost ----
+
+   Nothing else runs while a game's sound handler does its work behind caught
+   ports, and that can take 10 ms and more.  The interrupt controller remembers
+   one timer interrupt of that time; the others are gone, and a game that
+   counts them (its speed, its music) runs slow: Duke Nukem 3D at 60 to 75%.
+   So: a clock chip tick (IRQ 8) that takes long, or comes late, says for how
+   long interrupts were off, the timer's counter says how many requests there
+   were in that time, and the game's timer handler is called for them
+   afterwards. */
+
+#define DEBT_MAX  250000u             /* us of lost time to make up: not a whole load screen */
+static u32 pit_us;                    /* the timer's period, 0 = the BIOS's or too short to follow */
+static u32 pit_new;
+static u32 pit_n;                     /* the same in counts */
+static u8 pit_lohi, pit_half;
+static u8 pit_rd;                     /* the game has read half of the counter, */
+static u32 pit_rd_at;                 /* at this time */
+static u32 lost;                      /* interrupts still to be made up */
+static u32 tick_at, tick_len;         /* the last clock chip tick: when, how long */
+static u32 tick_n;                    /* ticks so far */
+
+static void pit_out(u16 port, u8 v)
+{
+  u32 n;
+  if (port == 0x43u) {
+    if ((v >> 6) == 0)
+      pit_rd = 0;
+    if ((v >> 6) == 0 && (v & 0x30u)) { /* counter 0, not a latch command */
+      pit_lohi = (u8)((v >> 4) & 3u);
+      pit_half = 0;
+    }
+    return;
+  }
+  if (port != 0x40u)
+    return;
+  if (pit_lohi == 3u && !pit_half) {
+    pit_new = v;
+    pit_half = 1;
+    return;
+  }
+  n = pit_lohi == 1u ? v : pit_lohi == 2u ? (u32)v << 8 : pit_new | ((u32)v << 8);
+  pit_half = 0;
+  if (!n)
+    n = 65536u;
+  pit_n = n;
+  n = (u32)(((u64)n * 54925u) >> 16); /* 65536 counts are 54925 us */
+  pit_us = n >= RTC_US && n < 54000u ? n : 0;
+  lost = 0;
+  if (pit_us)
+    lo->st.pit_us = pit_us;
+  lo->st.pit_sets++;
+}
+
+/* us since the timer's last interrupt request, from its counter */
+static u32 pit_since(void)
+{
+  u32 st, c;
+  out8(0x43, 0xC2);                   /* latch status and count of counter 0 */
+  st = in8(0x40);
+  c = in8(0x40);
+  c |= (u32)in8(0x40) << 8;
+  if (pit_rd)                         /* one half was read before: the high one came first */
+    c = (c >> 8) | ((c & 0xFFu) << 8);
+  if (!c)
+    c = 65536u;
+  c = c < pit_n ? pit_n - c : 0;
+  if ((st & 6u) == 6u) {              /* square wave: twice through, by twos */
+    c >>= 1;
+    if (!(st & 0x80u))
+      c += pit_n >> 1;
+  }
+  return (u32)(((u64)c * 54925u) >> 16);
+}
+
+/* Interrupts, or the timer's, were off from then on, and still are (now) or
+   were until just before.  One request waits in the interrupt controller, but
+   not for ever: it goes away with the timer's output, half a period later. */
+static void lost_since(u32 from, int now)
+{
+  static u32 counted;                 /* up to this time */
+  u32 w, since;
+  if (!pit_us || held || pit_half || (pit_rd && now32() - pit_rd_at < 200u))
+    return;                           /* held: at its end, all of it */
+  if ((int32_t)(counted - from) > 0)
+    from = counted;
+  w = now32() - from;
+  if (w > 1000000u || w <= (now ? pit_us / 2u : pit_us))
+    return;
+  since = pit_since();
+  counted = from + w;
+  if (w <= since)
+    return;                           /* none in that time */
+  lost += (w - since) / pit_us;       /* the requests in that time but one */
+  if (now) {
+    out8(0x20, 0x0A);
+    if (!(in8(0x20) & 1u))
+      lost++;
+  }
+  if (lost > DEBT_MAX / pit_us)
+    lost = DEBT_MAX / pit_us;
+}
+
+/* At a clock chip tick, before anything else: how late is it?  After a long
+   tick the timer interrupt that waited came first, so the time in that tick
+   and the time since are counted apart. */
+static void lost_note(u32 now)
+{
+  u32 end = tick_at + (tick_len > RTC_US ? tick_len : RTC_US);
+  tick_at = now;
+  tick_len = 0;                       /* not over yet */
+  if ((int32_t)(now - end) > 0)
+    lost_since(end, 0);
+}
+
+/* ---- interrupts inside each other ----
+
+   Doom's sound library (DMX) lets interrupts in while it handles one and bears
+   three inside each other.  At the fourth it stops telling the interrupt
+   controller, and that is the last interrupt of all.  Its handlers take longer
+   here than with a real GUS, so that did happen now and then.  A tick sees how
+   deep it is from the stack it comes in on: every handler further in starts
+   lower on the DOS extender's (DOS/4GW: 2C8h or 110h).  From two on, the timer
+   waits; also while a handler is called from here inside another one. */
+
+#define LEVELS    6u
+#define LEVEL_MIN 0x100u              /* less than this lower is the same level */
+#define HOLD_MAX  250000u             /* us */
+static u32 lev[LEVELS], lev_ss;       /* the stack at each level, lev[0] = no handler at work */
+static u32 base_at;                   /* the last time at level 0 */
+static u32 held_at;
+
+/* (frame): 15 dwords, then where the stack was.  0 = not known: on another
+   stack, such as in the middle of a DOS or BIOS call, perhaps a handler's. */
+static int level_now(const u32 *frame, u32 now)
+{
+  u32 sp = frame[15], ss = frame[16] & 0xFFFFu;
+  if (now - base_at > 1000000u || (ss == lev_ss && sp > lev[0])) {
+    lev_ss = ss;
+    lev[0] = sp;
+    level = 0;
+  }
+  if (ss != lev_ss)
+    return 0;
+  while (level && sp >= lev[level])
+    level--;
+  if (lev[level] - sp >= LEVEL_MIN && level + 1u < LEVELS)
+    lev[++level] = sp;
+  if (!level)
+    base_at = now;
+  return 1;
+}
+
+static void lost_since(u32 from, int now);
+
+static void hold(u8 why)
+{
+  if (held)
+    held |= why;
+  else if (pit_us && !(in8(0x21) & 1u)) {
+    held = why;
+    held_at = now32();
+    out8(0x21, (u8)(in8(0x21) | 1u));
+  }
+}
+
+static void release(u8 why)
+{
+  if (!(held & why))
+    return;
+  held &= (u8)~why;
+  if (!held) {
+    out8(0x21, (u8)(in8(0x21) & ~1u));
+    lost_since(held_at, 1);
+  }
+}
+
+/* At its end, and never inside another handler. */
+static void lost_repay(void)
+{
+  unsigned n;
+  if (in_call || !pit_us || !lost)
+    return;
+  g_ax = 0x204;
+  g_bx = 8;
+  dpmi_();
+  if (g_cf || (g_dx == key_vec0[2] && (g_cx & 0xFFFFu) == key_vec0[3])) {
+    lost = 0;                         /* no game has the timer */
+    return;
+  }
+  for (n = 0; n < 2u && pit_us && lost && f_irq_open(NULL, 0); ++n) {
+    --lost;
+    lo->st.made_up++;
+    hold(HOLD_CALL);                  /* the real one waits meanwhile */
+    f_irq_call(NULL, 0);
+    release(HOLD_CALL);
+  }
+}
+
+/* ---- the clock chip's interrupt ---- */
+
+static u8 cmos_rd(u8 r) { out8(0x70, r); return in8(0x71); }
+static void cmos_wr(u8 r, u8 v) { out8(0x70, r); out8(0x71, v); }
+
+/* Its next interrupt comes only after this.  Twice: the BIOS's own code
+   (system management mode) can come between the two halves of a read. */
+static void clock_ack(void)
+{
+  (void)cmos_rd(0x0C);
+  (void)cmos_rd(0x0C);
+}
+
+static void rtc_on(void)
+{
+  cmos_wr(0x8A, (u8)((cmos_rd(0x8A) & 0xF0u) | 6u)); /* 1024 Hz, the usual setting */
+  cmos_wr(0x8B, (u8)(cmos_rd(0x8B) | 0x40u));
+  clock_ack();
+  out8(0xA1, (u8)(in8(0xA1) & ~1u));
+  out8(0x21, (u8)(in8(0x21) & ~4u));
+}
+
+/* Seen on the M93p once (2026-12-25), 31 seconds into a game: no more ticks,
+   while the timer and the keyboard went on.  Without them no sound of the game
+   ends.  So every caught access looks: if none came for long and none waits
+   either, write down what the chips say and start them again. */
+#define WAKE_US   50000u
+static unsigned in_clock;             /* a tick is at work */
+
+static u8 pic_rd(u32 port, u8 what)
+{
+  u8 v;
+  out8(port, what);
+  v = in8(port);
+  out8(port, 0x0A);
+  return v;
+}
+
+static void wake_clock(void)
+{
+  static u32 last;
+  gus_status *s = &lo->st;
+  u32 now = now32(), dt = now - tick_at;
+  u8 w[8];
+  unsigned i;
+  if (dt < WAKE_US || (in_clock && dt < 2000000u) || now - last < 10000u)
+    return;
+  last = now;
+  w[0] = pic_rd(0x20, 0x0B);          /* in service, the first controller */
+  w[1] = pic_rd(0xA0, 0x0B);          /* the second */
+  w[2] = pic_rd(0xA0, 0x0A);          /* asked for */
+  w[3] = in8(0x21);                   /* masks */
+  w[4] = in8(0xA1);
+  if ((w[2] & 1u) && !(w[0] & 4u) && !(w[1] & 1u) && !(w[3] & 4u) && !(w[4] & 1u))
+    return;                           /* it waits for the game to let interrupts in */
+  if ((w[1] & 0xFEu) && dt < 500000u)
+    return;                           /* another handler of the second one */
+  w[5] = cmos_rd(0x8B);
+  w[6] = cmos_rd(0x0C);
+  w[7] = (u8)in_clock;
+  if (w[1] & 1u)
+    out8(0xA0, 0x60);                 /* never told that IRQ 8 is over */
+  if (w[0] & 4u)
+    out8(0x20, 0x62);
+  rtc_on();
+  if (!s->woken++)
+    for (i = 0; i < 8u; ++i)
+      s->woke[i] = w[i];
+  tick_at = now;
+  tick_len = 0;
+}
+
 /* ---- caught accesses ---- */
 
 static u32 one_port(u16 port, unsigned w, int out, u32 v)
 {
+  unsigned i;
+  if (port == 0x60u) {
+    if (!out && key_there)
+      return key_code;
+    v = uncaught(port, (u32)out, v);
+    return v;
+  }
+  if (port >= 0x40u && port <= 0x43u) {
+    u32 r = 0;
+    for (i = 0; i < w; ++i) {
+      if (out)
+        pit_out((u16)(port + i), (u8)(v >> (i * 8u)));
+      else if (port + i == 0x40u) {
+        pit_rd ^= 1u;
+        pit_rd_at = now32();
+      }
+      r |= (uncaught((u16)(port + i), (u32)out, (v >> (i * 8u)) & 0xFFu) & 0xFFu) << (i * 8u);
+    }
+    return r;
+  }
   if (out) {
     isa8888_dosfront_out(front, port, w, v);
     return v;
@@ -845,6 +1240,8 @@ void pm_port(trap_frame *f, int out)
 {
   u32 e = f->err;
   unsigned w = (e & 0x10u) ? ((e & 0x20u) ? 4u : 2u) : 1u, i;
+  acct_in();
+  wake_clock();
   lo->st.pm_ports++;
   if (!(e & 8u)) {
     u16 port = (e & 0x40u) ? (u16)((e >> 8) & 0xFFu) : (u16)f->edx;
@@ -881,12 +1278,15 @@ void pm_port(trap_frame *f, int out)
     }
   }
   f->eip += e & 7u;
+  acct_out();
 }
 
 /* QPI: AX = data, CX = what (bit 2 out, bit 3 word), DX = port */
 void pm_rmport(rm_regs *r, u32 ret)
 {
   u16 port = (u16)r->edx;
+  acct_in();
+  wake_clock();
   if (isa8888_dosfront_owns(front, port)) {
     unsigned w = (r->ecx & 8u) ? 2u : 1u;
     u32 v = one_port(port, w, (r->ecx & 4u) != 0, r->eax & 0xFFFFu);
@@ -904,20 +1304,10 @@ void pm_rmport(rm_regs *r, u32 ret)
     r->cs = (u16)(ret >> 16);
     r->sp += 4;
   }
+  acct_out();
 }
 
-/* ---- the clock chip's interrupt ---- */
-
-static u8 cmos_rd(u8 r) { out8(0x70, r); return in8(0x71); }
-static void cmos_wr(u8 r, u8 v) { out8(0x70, r); out8(0x71, v); }
-static void rtc_on(void)
-{
-  cmos_wr(0x8A, (u8)((cmos_rd(0x8A) & 0xF0u) | 6u)); /* 1024 Hz, the usual setting */
-  cmos_wr(0x8B, (u8)(cmos_rd(0x8B) | 0x40u));
-  (void)cmos_rd(0x0C);
-  out8(0xA1, (u8)(in8(0xA1) & ~1u));
-  out8(0x21, (u8)(in8(0x21) & ~4u));
-}
+/* ---- the clock chip's tick ---- */
 
 static void copy_stats(void)
 {
@@ -931,27 +1321,43 @@ static void copy_stats(void)
   o->background = s.gus_async_uploads;
   o->joins = s.gus_async_joins;
   o->irqs = s.irqs_raised;
+  o->pio = s.pio_uploads;
+  o->uploads += s.pio_uploads;
+  o->upload_bytes += (u32)s.pio_bytes;
+  o->now_us = now32();
 }
 
 void pm_timer(void *frame)
 {
-  static u32 n;
-  u32 t = now32();
-  (void)frame;
+  u32 t = now32(), n = ++tick_n;
+  int at_base;
+  in_clock++;
+  acct_in();
+  at_base = level_now((const u32 *)frame, t) && level == 0;
+  if (level >= 2u && t - base_at < HOLD_MAX)
+    hold(HOLD_DEEP);
+  else
+    release(HOLD_DEEP);
+  if (held && t - held_at > HOLD_MAX)
+    release(held);                    /* a handler may be waiting for it */
+  lost_note(t);
   if (*(u8 *)LIN(0x4A0) & 1u) {
     /* the BIOS waits with this interrupt too (INT 15h 83h): its turn first,
        and it switches it off at the end */
     lo->st.bios_waits++;
     call_vector(old_rtc[0], old_rtc[1]);
     cmos_wr(0x8B, (u8)(cmos_rd(0x8B) | 0x40u));
-    (void)cmos_rd(0x0C);
+    clock_ack();
   } else {
-    (void)cmos_rd(0x0C);
+    clock_ack();
     out8(0xA0, 0x20);
     out8(0x20, 0x20);
   }
   isa8888_dosfront_tick(front);
-  if ((++n & 63u) == 0 && !in_tick) {
+  keys_tick();
+  if (at_base)
+    lost_repay();
+  if ((n & 63u) == 0 && !in_tick) {
     in_tick = 1;
     copy_stats();
     in_tick = 0;
@@ -959,6 +1365,18 @@ void pm_timer(void *frame)
   t = now32() - t;
   if (t > lo->st.max_tick_us)
     lo->st.max_tick_us = t;
+  acct_out();
+  /* Interrupts were off for all of it, or since the last tick inside it if the
+     game's handler let some in. */
+  t = now32();
+  lost_since(tick_at + (n == tick_n ? 0 : tick_len), 1);
+  if (n == tick_n)
+    tick_len = t - tick_at;
+  else {
+    tick_at = t;
+    tick_len = 0;
+  }
+  in_clock--;
 }
 
 /* ---- the program part ---- */
@@ -996,13 +1414,19 @@ static int show(void)
       s->qpi ? "" : " (no QPI: protected-mode games only)");
   say("caught accesses     %u from protected mode, %u from real mode, %u to the DMA chip\n", s->pm_ports, s->rm_ports,
       s->f.dma_accesses);
-  say("uploads             %u (%u KB), %u in the background, %u waited for, %u with no end\n", s->uploads,
-      s->upload_bytes / 1024u, s->background, s->joins, s->timeouts);
+  say("uploads             %u (%u KB), %u in the background, %u waited for, %u by the CPU, %u with no end\n", s->uploads,
+      s->upload_bytes / 1024u, s->background, s->joins, s->pio, s->timeouts);
   say("interrupts          %u, not possible at once %u times\n", s->f.irqs, s->f.irq_waits);
   say("clock               %u ticks, %u while busy, the longest %u us, %u for the BIOS\n", s->f.ticks, s->f.busy_ticks,
       s->max_tick_us, s->bios_waits);
+  if (s->woken)
+    say("clock STOPPED       and started again %u times; found: %02X %02X %02X %02X %02X %02X %02X %02X\n", s->woken,
+        s->woke[0], s->woke[1], s->woke[2], s->woke[3], s->woke[4], s->woke[5], s->woke[6], s->woke[7]);
+  say("timer interrupts    %u lost ones made up, one every %u us at last, changed %u times\n", s->made_up, s->pit_us, s->pit_sets);
   say("POPFDs replaced     %u\n", s->popfs);
   say("card accesses       %u, the slowest %u us\n", s->accesses, s->max_us);
+  if (s->keys_sent || s->n_keys)
+    say("keys typed          %u\n", s->keys_sent);
   if (s->f.reentered || s->bad_mem)
     say("PROBLEM             %u accesses inside another one, %u reads of memory that is not there\n", s->f.reentered,
         s->bad_mem);
@@ -1010,6 +1434,63 @@ static int show(void)
     say("last warning        %s\n", s->last);
   if (s->stopped)
     say("STOPPED: an access at %Xh took %u us. Power off at the wall for 30 seconds.\n", s->slow_port, s->slow_us);
+  return 0;
+}
+
+/* /k=seconds,code,code...  and  /c=name */
+static int keys_or_check(const u8 *tail, int check)
+{
+  static char arg[128];
+  gus_status *s = resident();
+  char *p, *end;
+  u32 up, irq, t_o, i, sec, us, ticks, bios, busy, clock;
+  if (!s) {
+    if (check)
+      say("FAIL  gus8888 is not loaded\n");
+    else
+      say("gus8888 is not loaded.\n");
+    return 1;
+  }
+  memcpy(arg, tail + 1, tail[0] & 0x7Fu);
+  arg[tail[0] & 0x7Fu] = 0;
+  p = strchr(arg, '=') + 1;
+  s->n_keys = 0;
+  for (i = bios_ticks(); bios_ticks() - i < 3u;) { /* the counts are copied 16 times a second */
+  }
+  up = s->uploads - s->m_uploads;
+  irq = s->f.irqs - s->m_irqs;
+  t_o = s->timeouts - s->m_timeouts;
+  us = s->now_us - s->m_now;
+  bios = bios_ticks();
+  ticks = bios - s->m_bios;           /* less than none: midnight */
+  sec = us / 1000000u;
+  busy = (s->busy_us - s->m_busy) / (us / 100u + 1u);
+  clock = us > 1000000u && ticks < 0x100000u ? (u32)((u64)ticks * 54925u / (us / 100u)) : 100u;
+  s->m_bios = bios;
+  s->m_busy = s->busy_us;
+  s->m_now = s->now_us;
+  s->m_uploads = s->uploads;
+  s->m_irqs = s->f.irqs;
+  s->m_timeouts = s->timeouts;
+  s->m_ticks = s->f.ticks;
+  if (check) {
+    int bad = !up || !irq || t_o || s->stopped || s->f.reentered || s->bad_mem;
+    say("%s  %-24s %u uploads, %u with no end, %u interrupts in %u s, slowest access %u us, "
+        "driver %u%% of the time, the PC's clock at %u%%%s\n", bad ? "FAIL" : "PASS", p, up,
+        t_o, irq, sec, s->max_us, busy, clock, s->stopped ? ", STOPPED: power off" : "");
+    return bad ? 5 : 0;
+  }
+  sec = strtoul(p, &end, 10);
+  for (i = 0; *end == ',' && i < sizeof s->key; ++i)
+    s->key[i] = (u8)strtoul(end + 1, &end, 16);
+  if (!i || *end > ' ') {
+    say("For example: gus8888 /k=30,44,15\n");
+    return 1;
+  }
+  s->key_pos = 0;
+  s->keys_sent = 0;
+  s->key_wait = sec * TICK_HZ;
+  s->n_keys = (u8)i;                  /* last: from here on it counts */
   return 0;
 }
 
@@ -1234,12 +1715,18 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   tail = (const u8 *)LIN(((u32)lo->psp << 4) + 0x80u);
   if (has_word((const char *)tail + 1, tail[0], "/s"))
     return show();
+  if (has_word((const char *)tail + 1, tail[0], "/k="))
+    return keys_or_check(tail, 0);
+  if (has_word((const char *)tail + 1, tail[0], "/c="))
+    return keys_or_check(tail, 1);
   if (tail[0] > 1u) {
     say("gus8888: a GUS on the ISA8888 for games on real DOS\n"
         "  it8dos setup         first, once after the PC was switched on\n"
         "  hdpmi32i -r -x       the program it works through\n"
         "  gus8888              load it\n"
         "  gus8888 /s           what it did so far\n"
+        "  gus8888 /k=30,44,15  in 30 seconds, type these scan codes into the game\n"
+        "  gus8888 /c=DOOM      PASS or FAIL for what it did since the last /k or /c\n"
         "To take it out, restart the PC.\n");
     return has_word((const char *)tail + 1, tail[0], "/?") ? 0 : 1;
   }
@@ -1307,6 +1794,7 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   cfg.gus_upload_ddma = 1;            /* as DOSBox-X's defaults */
   cfg.gus_async = 1;
   cfg.gus_reg_gap_us = 50;
+  cfg.gus_pio_max = PIO_MAX;          /* the CPU is quicker than DMA there */
   isa8888_config_add_range(&cfg, 0x240, 0x24F, (u16)(alias + 0x240u));
   isa8888_config_add_range(&cfg, 0x340, 0x347, (u16)(alias + 0x340u));
   if (be.port_read(be.ctx, (u16)(alias + 0x246u), &v) || v == 0xFFu) {
@@ -1344,7 +1832,19 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     q.edx = (u32)cli;
     hdpmi_call(&q);
   }
-  lo->st.version = 1;
+  catch_pm(0x60, 1);
+  catch_pm(0x40, 4);
+  g_ax = 0x204;
+  g_bx = 9;
+  dpmi_();
+  key_vec0[0] = g_dx;
+  key_vec0[1] = g_cx & 0xFFFFu;
+  g_ax = 0x204;
+  g_bx = 8;
+  dpmi_();
+  key_vec0[2] = g_dx;
+  key_vec0[3] = g_cx & 0xFFFFu;
+  lo->st.version = 3;
   lo->st.irq = irq_card;
   lo->st.dma = dma_card;
   lo->st.qpi = (u8)catch_rm(&cfg);

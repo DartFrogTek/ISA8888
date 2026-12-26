@@ -121,6 +121,7 @@ static BOOL rule6_dioc(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out, D
   case IOCTL_IT8888_GET_STATE: case IOCTL_IT8888_GET_SAFETY: case IOCTL_IT8888_SET_SAFETY:
   case IOCTL_IT8888_GET_CARD: case IOCTL_IT8888_SET_CHANNELS: case IOCTL_IT8888_MEM_MAP:
   case IOCTL_IT8888_GET_ASPM: case IOCTL_IT8888_SET_ASPM:
+  case IOCTL_IT8888_IRQ_FIND: case IOCTL_IT8888_IRQ_SET: case IOCTL_IT8888_IRQ_INFO: case IOCTL_IT8888_IRQ_ACK:
     return xl_dioc(h, code, in, inb, out, outb, ret, ov);
   default:
     break;
@@ -3773,6 +3774,10 @@ static uint32_t ddst_features(HANDLE h) {
 #include <initguid.h>
 #include <devpkey.h>
 #pragma comment(lib, "cfgmgr32.lib")
+#include <setupapi.h>
+#include <newdev.h>
+#pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "newdev.lib")
 #include <winevt.h>
 #pragma comment(lib, "wevtapi.lib")
 /* The IT8888's devnode (present PCI\VEN_1283&DEV_8888).  The list is sized
@@ -10873,6 +10878,7 @@ static void usage(void) {
        " fdc-write-test (format + write + read back ONE scratch track)  fdc-write-image (an image file back onto a disk)\n"
        " cards (list the ISA8888 cards), version, state, safety (driver only, no bus cycle)\n"
        " channels (show or set the DMA channels this card may use)\n"
+       " irq (a real hardware interrupt from the ISA cards: show, on, off, test)\n"
        " several cards: it8888ctl card=<which> <command>, or set IT8888_CARD; <which> = number, slot (28.3), asm1083 or it8893\n"
        " bridge-path (read-only: the bridges above the IT8888)  bridge-open (open the alias block on them, once per boot)\n"
        " alias (print, auto or set the alias block)  bridge-reset (ASM1083: bus reset, gets config access back)\n"
@@ -10961,12 +10967,331 @@ static int cmd_channels(HANDLE h, int ac, char **av) {
          (c.Flags & IT8888_CHANNELS_PERSIST) ? ", saved" : ", until the driver restarts");
   return 0;
 }
+/* irq [on|off|test [ne2k] [gus] [n=1000]] (contract 6, 2026-12-25): a real
+   hardware interrupt from the ISA cards, for a card with the small board on the
+   slot's INTA# (driver/irq.c). */
+#ifndef IT8888CTL_FAKE
+typedef struct irq_card {
+  const char *name, *title;
+  uint16_t status, flag;                       /* 8xxx */
+  int (*start)(HANDLE h);                      /* 0 = answers, and quiet */
+  int (*raise)(HANDLE h);
+  uint32_t flags;
+  struct { uint16_t port; uint8_t v; } ack[IT8888_IRQ_OPS], quiet[IT8888_IRQ_OPS];
+} irq_card;
+
+/* a write with a read of the same card before it: two writes in a row upset this bus */
+static int irq_wr(HANDLE h, uint16_t status, uint16_t port, uint8_t v) {
+  uint8_t s;
+  return port_in8(h, status, &s) || port_out8(h, port, v);
+}
+#define NEW(r, v) irq_wr(h, 0x8307, (uint16_t)(0x8300 + (r)), (v))
+#define GUW(p, v) irq_wr(h, 0x8246, (uint16_t)(0x8240 + (p)), (v))
+static int irq_ne_start(HANDLE h) {
+  uint8_t v = 0, t = 0;
+  int i;
+  if (port_in8(h, 0x8300, &v) || v == 0xFF) return 1;
+  if (NEW(0x00, 0x21) || port_in8(h, 0x831F, &v) || port_out8(h, 0x831F, v)) return 1;   /* its reset */
+  for (i = 0; i < 100 && !(t & 0x80); ++i) { Sleep(1); if (port_in8(h, 0x8307, &t)) return 1; }
+  return NEW(0x00, 0x21) || NEW(0x0E, 0x48) || NEW(0x0C, 0x20) || NEW(0x0D, 0x02) ||   /* off the wire: monitor, loopback */
+         NEW(0x0F, 0x00) || NEW(0x07, 0xFF) || port_in8(h, 0x8307, &t);
+}
+/* reads two bytes of its own RAM: "remote DMA done" */
+static int irq_ne_raise(HANDLE h) {
+  uint8_t v;
+  return NEW(0x0F, 0x40) || NEW(0x00, 0x22) || NEW(0x0A, 2) || NEW(0x0B, 0) || NEW(0x08, 0) || NEW(0x09, 0x40) ||
+         NEW(0x00, 0x0A) || port_in8(h, 0x8310, &v) || port_in8(h, 0x8310, &v);
+}
+static int irq_gf(HANDLE h, uint8_t r, uint8_t v) { return GUW(0x103, r) || GUW(0x105, v); }
+static int irq_gu_start(HANDLE h) {
+  uint8_t s = 0;
+  if (port_in8(h, 0x8246, &s) || s == 0xFF) return 1;
+  if (irq_gf(h, 0x4C, 0)) return 1;
+  Sleep(2);
+  if (irq_gf(h, 0x4C, 1)) return 1;
+  Sleep(2);
+  return GUW(0, 0x0B) || irq_gf(h, 0x4C, 5) || irq_gf(h, 0x45, 0) || GUW(8, 4) || GUW(9, 0x60) || GUW(9, 0x80) ||
+         port_in8(h, 0x8246, &s);
+}
+/* its timer 1, about 1 ms */
+static int irq_gu_raise(HANDLE h) {
+  uint8_t s;
+  return irq_gf(h, 0x46, 0xF4) || irq_gf(h, 0x45, 4) || GUW(8, 4) || GUW(9, 1) || port_in8(h, 0x8246, &s);
+}
+#undef NEW
+#undef GUW
+static const irq_card irq_cards[2] = {
+  {"ne2k", "NE2000 at 300h", 0x8307, 0x40, irq_ne_start, irq_ne_raise, IT8888_IRQ_ACK_STATUS,
+   {{0, 0}}, {{0x830F, 0x00}, {0x8307, 0xFF}}},
+  {"gus", "Gravis Ultrasound at 240h", 0x8246, 0x04, irq_gu_start, irq_gu_raise, 0,
+   {{0x8343, 0x45}, {0x8345, 0x00}, {0x8248, 0x04}, {0x8249, 0x60}, {0x8249, 0x80}},
+   {{0x8343, 0x45}, {0x8345, 0x00}, {0x8248, 0x04}, {0x8249, 0x60}, {0x8249, 0x80}}},
+};
+static int irq_info(HANDLE h, IT8888_IRQ_INFO *i) {
+  DWORD r = 0;
+  return DeviceIoControl(h, IOCTL_IT8888_IRQ_INFO, NULL, 0, i, sizeof(*i), &r, NULL) ? 0 : 1;
+}
+/* 0 = passed, 1 = failed, 2 = not there */
+static int irq_test_card(HANDLE h, const irq_card *c, unsigned n) {
+  IT8888_IRQ_ARM a;
+  IT8888_IRQ_INFO f;
+  IT8888_WAIT_IRQ_REQUEST w = {200, 0};
+  LARGE_INTEGER fq, t0;
+  double us, sum = 0, most = 0;
+  unsigned i, got = 0, lost = 0;
+  uint8_t s = 0;
+  DWORD r = 0;
+  int k, rc = 1;
+  printf("\n%s\n", c->title);
+  if (c->start(h)) { printf("  it does not answer: not tested\n"); return 2; }
+  /* the card's own flag first, without any interrupt: is it the card or the wire? */
+  if (c->raise(h)) return 1;
+  for (i = 0; i < 50 && !(s & c->flag); ++i) { if (port_in8(h, c->status, &s)) return 1; if (!(s & c->flag)) Sleep(1); }
+  if (!(s & c->flag)) { printf("  RESULT %s: the card never asked for an interrupt (status %02X)\n", c->name, s); return 1; }
+  if (c->start(h)) return 1;
+  memset(&a, 0, sizeof(a));
+  a.Version = IT8888_IRQ_VERSION;
+  a.Flags = c->flags;
+  a.StatusPort = xl_real(c->status);
+  a.StatusMask = (uint8_t)c->flag;
+  for (k = 0; k < (int)IT8888_IRQ_OPS; ++k) {
+    if (c->ack[k].port) { a.Ack[k].Port = xl_real(c->ack[k].port); a.Ack[k].Value = c->ack[k].v; a.AckCount = (uint8_t)(k + 1); }
+    if (c->quiet[k].port) { a.Quiet[k].Port = xl_real(c->quiet[k].port); a.Quiet[k].Value = c->quiet[k].v; a.QuietCount = (uint8_t)(k + 1); }
+  }
+  if (!ioctl(h, IOCTL_IT8888_IRQ_ARM, &a, sizeof(a), &a, sizeof(a), &r)) return 1;
+  if (a.Result == IT8888_IRQ_ARM_CARD) { printf("  the card is not quiet (status %02X): not connected\n", a.Status); return 1; }
+  if (a.Result == IT8888_IRQ_ARM_LINE) {
+    printf("  something already holds the interrupt line (PIC IRQ bits %04X): not connected, it would hang the PC.\n"
+           "  Another ISA card? Take the jumpers of the other cards off, or power off for 30 s.\n", a.Lines);
+    return 1;
+  }
+  if (!irq_info(h, &f)) printf("  the line in the I/O APIC: %08X\n", f.Entry);
+  if (a.Result == IT8888_IRQ_ARM_MODE) {
+    printf("  RESULT %s: Windows did not set the line up as level triggered, active low: disconnected\n", c->name);
+    return 1;
+  }
+  QueryPerformanceFrequency(&fq);
+  for (i = 0; i < n; ++i) {
+    unsigned before = got;
+    (void)ioctl(h, IOCTL_IT8888_IRQ_ACK, NULL, 0, NULL, 0, &r);
+    QueryPerformanceCounter(&t0);
+    if (c->raise(h)) break;
+    (void)ioctl(h, IOCTL_IT8888_WAIT_IRQ, &w, sizeof(w), NULL, 0, &r);
+    if (irq_info(h, &f)) break;
+    got = f.Count;
+    if (got == before) { if (++lost >= 5) break; continue; }
+    us = (double)((LONGLONG)f.LastQpc - t0.QuadPart) * 1e6 / (double)fq.QuadPart;
+    sum += us;
+    if (us > most) most = us;
+    if (f.Quieted) break;
+  }
+  (void)ioctl(h, IOCTL_IT8888_IRQ_DISARM, NULL, 0, NULL, 0, &r);
+  if (irq_info(h, &f)) return 1;
+  printf("  %u of %u interrupts arrived, line still active after %u, calls for other devices %u\n", f.Count, n, f.StillActive, f.NotOurs);
+  if (f.Count)
+    printf("  from the first card access to the handler: %.0f us on average, %.0f us at most\n", sum / f.Count, most);
+  if (f.Quieted)
+    printf("  STOPPED by the driver: %s\n", f.Quieted == IT8888_IRQ_QUIET_STUCK ? "the card did not let go of the line" :
+           f.Quieted == IT8888_IRQ_QUIET_MASKED ? "the line stayed active with the card off, so the line was switched off. Restart the PC"
+                                                : "something else held the line");
+  rc = !(f.Count == n && !f.Quieted && !lost);
+  printf("  RESULT %s: %s\n", c->name, !rc ? "HARDWARE INTERRUPTS WORK IN WINDOWS" :
+         f.Count == 0 ? "no interrupt arrived (JP0 and this card's jumper on? the right number?)" : "interrupts arrive, but not one for one");
+  return rc;
+}
+/* ROOT\IT8888IRQ, the second device of the driver: Windows gives it the
+   interrupt that the card itself cannot ask for (driver/irq.c). */
+static const char irq_hwid[] = "ROOT\\IT8888IRQ\0";      /* a list: two zeros at the end */
+static int irq_dev_find(HDEVINFO *set, SP_DEVINFO_DATA *dev) {
+  DWORD i;
+  char id[256];
+  *set = SetupDiGetClassDevsA(NULL, "ROOT", NULL, DIGCF_ALLCLASSES);
+  if (*set == INVALID_HANDLE_VALUE) return 0;
+  for (i = 0; ; ++i) {
+    memset(dev, 0, sizeof(*dev));
+    dev->cbSize = sizeof(*dev);
+    if (!SetupDiEnumDeviceInfo(*set, i, dev)) break;
+    memset(id, 0, sizeof(id));
+    if (SetupDiGetDeviceRegistryPropertyA(*set, dev, SPDRP_HARDWAREID, NULL, (BYTE *)id, sizeof(id) - 2, NULL) &&
+        !_stricmp(id, irq_hwid)) return 1;
+  }
+  SetupDiDestroyDeviceInfoList(*set);
+  *set = INVALID_HANDLE_VALUE;
+  return 0;
+}
+static int irq_dev_say(const char *what) {
+  DWORD e = GetLastError();
+  printf("IRQ: %s failed: error %lu (0x%lX)%s\n", what, (unsigned long)e, (unsigned long)e,
+         e == ERROR_ACCESS_DENIED ? ": run this as administrator" : "");
+  return 0;
+}
+/* 1 = it is there and has the driver */
+static int irq_dev_make(void) {
+  static const GUID system_class = {0x4d36e97d, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+  HDEVINFO set;
+  SP_DEVINFO_DATA dev;
+  BOOL reboot = FALSE;
+  ULONG status = 0, problem = 0;
+  int ok = 0, made = 0;
+  if (!irq_dev_find(&set, &dev)) {
+    set = SetupDiCreateDeviceInfoList(&system_class, NULL);
+    if (set == INVALID_HANDLE_VALUE) return irq_dev_say("making the interrupt device (list)");
+    memset(&dev, 0, sizeof(dev));
+    dev.cbSize = sizeof(dev);
+    if (!SetupDiCreateDeviceInfoA(set, "IT8888IRQ", &system_class, "ISA8888 hardware interrupt", NULL, DICD_GENERATE_ID, &dev) ||
+        !SetupDiSetDeviceRegistryPropertyA(set, &dev, SPDRP_HARDWAREID, (const BYTE *)irq_hwid, sizeof(irq_hwid)) ||
+        !SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &dev)) {
+      irq_dev_say("making the interrupt device");
+      SetupDiDestroyDeviceInfoList(set);
+      return 0;
+    }
+    made = 1;
+  }
+  ok = CM_Get_DevNode_Status(&status, &problem, dev.DevInst, 0) == CR_SUCCESS && (status & DN_DRIVER_LOADED);
+  if (!ok) {                               /* new, or its driver went with a reinstall */
+    ok = DiInstallDevice(NULL, set, &dev, NULL, 0, &reboot);
+    if (!ok) {
+      irq_dev_say("installing the driver for the interrupt device");
+      if (made) SetupDiCallClassInstaller(DIF_REMOVE, set, &dev);
+    } else if (reboot) puts("IRQ: Windows wants a restart of the PC for the interrupt device");
+  }
+  SetupDiDestroyDeviceInfoList(set);
+  return ok;
+}
+/* A new start of the device: it asks again.  Its CM problem, or -1. */
+static int irq_dev_restart(void) {
+  HDEVINFO set;
+  SP_DEVINFO_DATA dev;
+  ULONG status = 0, problem = 0;
+  CONFIGRET c;
+  if (!irq_dev_find(&set, &dev)) return -1;
+  c = CM_Disable_DevNode(dev.DevInst, 0);
+  if (c != CR_SUCCESS) printf("IRQ: the interrupt device could not be stopped (CM %lu)\n", (unsigned long)c);
+  Sleep(300);
+  c = CM_Enable_DevNode(dev.DevInst, 0);
+  if (c != CR_SUCCESS) printf("IRQ: the interrupt device could not be started (CM %lu)\n", (unsigned long)c);
+  Sleep(300);
+  c = CM_Get_DevNode_Status(&status, &problem, dev.DevInst, 0);
+  SetupDiDestroyDeviceInfoList(set);
+  return c != CR_SUCCESS ? -1 : (status & DN_HAS_PROBLEM) ? (int)problem : 0;
+}
+static int irq_dev_remove(void) {
+  HDEVINFO set;
+  SP_DEVINFO_DATA dev;
+  int n = 0;
+  while (n < 4 && irq_dev_find(&set, &dev)) {
+    BOOL ok = SetupDiCallClassInstaller(DIF_REMOVE, set, &dev);
+    if (!ok) irq_dev_say("removing the interrupt device");
+    SetupDiDestroyDeviceInfoList(set);
+    if (!ok) return -1;
+    ++n;
+  }
+  return n;
+}
+/* Asks each way in turn until Windows gives the number.  0 = given. */
+static int irq_on(HANDLE h, uint32_t gsi) {
+  static const char *const way[] = {"PCI bus 0", "the ISA bus"};
+  IT8888_IRQ_INFO f;
+  IT8888_IRQ_SET s;
+  DWORD r = 0;
+  uint32_t b;
+  int i, problem;
+  if (!irq_dev_make()) return 1;
+  for (b = IT8888_IRQ_BUS_PCI; b <= IT8888_IRQ_BUS_ISA; ++b) {
+    for (i = 0; i < 50 && !irq_info(h, &f) && !(f.Flags & IT8888_IRQ_F_DEVICE); ++i) Sleep(100);
+    if (!(f.Flags & IT8888_IRQ_F_DEVICE)) { puts("IRQ: the interrupt device did not start"); return 1; }
+    memset(&s, 0, sizeof(s));
+    s.Version = IT8888_IRQ_VERSION; s.Enable = 1; s.Gsi = gsi; s.Bus = b;
+    if (!ioctl(h, IOCTL_IT8888_IRQ_SET, &s, sizeof(s), NULL, 0, &r)) return 1;
+    printf("asking for interrupt %u through %s\n", gsi, way[b]);
+    problem = irq_dev_restart();
+    for (i = 0; i < 50 && !irq_info(h, &f); ++i) {
+      if ((f.Flags & IT8888_IRQ_F_GIVEN) || f.State >= IT8888_IRQ_STATE_REFUSED) break;
+      Sleep(100);
+    }
+    printf("  problem code %d, state %u, asked %u (status %08X), vector %X level %u\n", problem, f.State,
+           (f.Flags & IT8888_IRQ_F_ASKED) ? 1u : 0u, f.AskStatus, f.Vector, f.Level);
+    if ((f.Flags & IT8888_IRQ_F_GIVEN) && f.GivenGsi == gsi) { printf("IRQ: GIVEN %u, now and at every start\n", gsi); return 0; }
+  }
+  puts("IRQ: REFUSED by Windows, both ways");
+  return 1;
+}
+static int cmd_irq(HANDLE h, int ac, char **av) {
+  static const char *const st[] = {"off", "on", "asked, start not finished", "REFUSED by Windows", "FAILED: the start that asked for it never finished"};
+  static const char *const why[] = {"", "the bridges above the card were not found", "no interrupt table above the card",
+                                    "the table does not have this slot", "the table names a link device, not a number"};
+  IT8888_IRQ_INFO f;
+  IT8888_IRQ_FIND d;
+  IT8888_IRQ_SET s;
+  DWORD r = 0;
+  unsigned i, n = 1000, want = 0;
+  const char *sub = ac > 2 ? av[2] : "";
+  setvbuf(stdout, NULL, _IONBF, 0);
+  if (*sub && strcmp(sub, "on") && strcmp(sub, "off") && strcmp(sub, "test")) {
+    puts("irq        what the driver has, and the interrupt number of this slot (no card access)\n"
+         "irq on     find the number and get it from Windows, now and at every start (administrator); irq off gives it back\n"
+         "irq test [ne2k] [gus] [n=1000]   real interrupts from the cards, after `setup`\n"
+         "  Needs the board that connects the ISA IRQs to the slot's INTA#. A PicoGUS must be in GUS mode.");
+    return 2;
+  }
+  if (irq_info(h, &f)) { puts("IRQ: this driver has no hardware interrupts (before contract 6)"); return 1; }
+  if (!strcmp(sub, "test")) {
+    int bad = 0, ok = 0;
+    for (i = 3; i < (unsigned)ac; ++i) {
+      if (!strcmp(av[i], "ne2k")) want |= 1;
+      else if (!strcmp(av[i], "gus")) want |= 2;
+      else if (!strncmp(av[i], "n=", 2) && u32(av[i] + 2)) n = u32(av[i] + 2);
+      else { printf("irq test: %s?\n", av[i]); return 2; }
+    }
+    if (!(f.Flags & IT8888_IRQ_F_GIVEN)) { puts("IRQ: Windows has given the card no interrupt. Run `irq on` first"); return 1; }
+    printf("interrupt %u\n", f.GivenGsi);
+    for (i = 0; i < 2; ++i) {
+      int c;
+      if (want && !(want & (1u << i))) continue;
+      c = irq_test_card(h, &irq_cards[i], n);
+      if (c == 0) ++ok; else if (c == 1 || want) ++bad;
+    }
+    printf("\nIRQ TEST: %s\n", bad ? "FAILED" : ok ? "PASSED" : "NO CARD");
+    return bad || !ok;
+  }
+  if (!strcmp(sub, "off")) {
+    memset(&s, 0, sizeof(s));
+    s.Version = IT8888_IRQ_VERSION;
+    if (f.Flags & IT8888_IRQ_F_DEVICE && !ioctl(h, IOCTL_IT8888_IRQ_SET, &s, sizeof(s), NULL, 0, &r)) return 1;
+    if (irq_dev_remove() < 0) return 1;
+    puts("IRQ: OFF");
+    return 0;
+  }
+  memset(&d, 0, sizeof(d));
+  if (!ioctl(h, IOCTL_IT8888_IRQ_FIND, NULL, 0, &d, sizeof(d), &r)) return 1;
+  for (i = 0; i < d.Steps && i < IT8888_IRQ_FIND_STEPS; ++i)
+    printf("  bridge %u:%u.%u: INT%c# below it\n", d.Step[i].Bus, d.Step[i].Device, d.Step[i].Function, 'A' + (d.Step[i].Pin & 3));
+  if (d.Result != IT8888_IRQ_FIND_OK) printf("the slot's interrupt number: not found (%s)\n", d.Result < 5 ? why[d.Result] : "?");
+  else printf("the slot's interrupt number: %u\n", d.Gsi);
+  if (!strcmp(sub, "on")) {
+    if (d.Result != IT8888_IRQ_FIND_OK) { puts("IRQ: NOT CHANGED"); return 1; }
+    return irq_on(h, d.Gsi);
+  }
+  printf("asking Windows for it: %s%s\n", f.State < 5 ? st[f.State] : "?", f.State == IT8888_IRQ_STATE_ON && !(f.Flags & IT8888_IRQ_F_ASKED) ?
+         ", from the next start of the device" : "");
+  if (!(f.Flags & IT8888_IRQ_F_DEVICE)) puts("the interrupt device is not there (`irq on` makes it)");
+  if (f.Flags & IT8888_IRQ_F_GIVEN) printf("IRQ: GIVEN %u%s\n", f.GivenGsi, f.GivenGsi == d.Gsi ? "" : " (not this slot's number: run `irq on` again)");
+  else puts("IRQ: NONE");
+  return 0;
+}
+#else
+static int cmd_irq(HANDLE h, int ac, char **av) {
+  (void)h; (void)ac; (void)av;
+  puts("IRQ: not in the simulated card");
+  return 1;
+}
+#endif
 /* commands that show the driver's answers as they are; every other one compares with 8xxx values */
 static int is_raw_cmd(const char *c) {
   static const char *const raw[] = {"info", "setup", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
     "bridge-path", "bridge-open", "bridge-iowin", "bridge-reset", "recover", "ddma-precheck", "pci-dumpcfg", "pci-cfgread", "pci-cfgwrite",
     "ddma-arm", "ddma-start", "ddma-poll", "ddma-status", "ddma-finish", "ddma-r8", "ddma-w8", "ddma-clear", "trace", "trace-clear",
-    "channels", "irq-status", "irq-ack", "wait-irq", "panic-reset", "clear-errors", "version", "state", "safety"};
+    "channels", "irq", "irq-status", "irq-ack", "wait-irq", "panic-reset", "clear-errors", "version", "state", "safety"};
   unsigned i;
   for (i = 0; i < sizeof(raw) / sizeof(raw[0]); ++i) if (!strcmp(c, raw[i])) return 1;
   return !strncmp(c, "dma-", 4) || (c[0] == 'v' && strlen(c) < 9);
@@ -11111,6 +11436,8 @@ int main(int ac, char **av) {
     rc = cmd_ddma_status(h, IOCTL_IT8888_DDMA_STATUS); else if (IS("ddma-r8")) rc = cmd_ddma_r8(h, ac, av); else if (IS("ddma-w8")) rc = cmd_ddma_w8(h, ac, av); 
   else if (IS("ddma-clear"))
     rc = cmd_simple(h, IOCTL_IT8888_DDMA_CLEAR);
+  else if (IS("irq"))
+    rc = cmd_irq(h, ac, av);
   else if (IS("irq-status"))
     rc = cmd_irq_status(h);
   else if (IS("irq-ack"))

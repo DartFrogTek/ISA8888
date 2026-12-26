@@ -719,7 +719,7 @@ static int show(void) {
     say(" us. Power off at the wall for 30 seconds.");
   }
   say("\r\n");
-  return 0;
+  return p->errors || p->stopped ? 2 : 0;
 }
 
 static int unload(void) {

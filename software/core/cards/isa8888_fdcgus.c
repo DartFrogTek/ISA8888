@@ -16,6 +16,7 @@ typedef struct fg {
   const isa8888_backend *raw;
   isa8888_backend fdc;         /* what the floppy engine runs on: raw, with a hook in sleep_ms */
   isa8888_backend gus;         /* what the GF1 code runs on: raw, with timed ports */
+  isa8888_backend io3;         /* the third card's ports, timed */
   const isa8888_fdcgus_opts *o;
   isa8888_fdcgus_result *res;
   isa8888_fdcgus_part *part;
@@ -23,7 +24,8 @@ typedef struct fg {
   int dead;                    /* no more card access */
   int fdc_armed;
   uint64_t next_us;            /* the next group */
-  uint32_t seq, nup;
+  uint32_t seq, nup, turn;
+  int third;                   /* it is the third card's turn */
   uint8_t up[FG_MAX_UP], back[FG_MAX_UP];
   uint8_t sec[512];            /* with no img */
 } fg;
@@ -56,14 +58,22 @@ static void fg_stop_all(void *c)
 
 /* ---- PicoGUS ports, timed ---- */
 
-static int gus_io(fg *g, int wr, uint16_t port, uint8_t *v)
+/* width 1 or 2 */
+static int card_io(fg *g, int wr, unsigned width, uint16_t port, uint16_t *v)
 {
+  const char *card = g->third ? "third card" : "PicoGUS";
   uint64_t t0, dt;
+  uint8_t b = (uint8_t)*v;
   int rc;
   if (g->dead)
     return -1;
   t0 = fg_now(g);
-  rc = wr ? g->raw->port_write(g->raw->ctx, port, *v) : g->raw->port_read(g->raw->ctx, port, v);
+  if (width == 2u)
+    rc = wr ? g->raw->port_write16(g->raw->ctx, port, *v) : g->raw->port_read16(g->raw->ctx, port, v);
+  else
+    rc = wr ? g->raw->port_write(g->raw->ctx, port, b) : g->raw->port_read(g->raw->ctx, port, &b);
+  if (width == 1u)
+    *v = b;
   dt = fg_now(g) - t0;
   if (dt > g->res->slowest_us)
     g->res->slowest_us = (uint32_t)dt;
@@ -71,14 +81,26 @@ static int gus_io(fg *g, int wr, uint16_t port, uint8_t *v)
     g->part->slowest_us = (uint32_t)dt;
   if (rc != 0 || dt >= FG_SLOW_US) {
     fg_stop_all(g); /* first: nothing more may reach the card */
-    fgsay(g, 0, "PicoGUS %s %04X %s after %u us%s: no more card access until a power-off", wr ? "write" : "read",
+    fgsay(g, 0, "%s %s %04X %s after %u us%s: no more card access until a power-off", card, wr ? "write" : "read",
           (unsigned)port, rc != 0 ? "refused" : "SLOW", (unsigned)dt, g->fdc_armed ? ", during the floppy's DMA" : "");
     return -1;
   }
   return 0;
 }
-static int gus_rd(void *c, uint16_t port, uint8_t *v) { return gus_io((fg *)c, 0, port, v); }
-static int gus_wr(void *c, uint16_t port, uint8_t v) { return gus_io((fg *)c, 1, port, &v); }
+static int gus_rd(void *c, uint16_t port, uint8_t *v)
+{
+  uint16_t w = 0;
+  int rc = card_io((fg *)c, 0, 1, port, &w);
+  *v = (uint8_t)w;
+  return rc;
+}
+static int gus_wr(void *c, uint16_t port, uint8_t v)
+{
+  uint16_t w = v;
+  return card_io((fg *)c, 1, 1, port, &w);
+}
+static int third_rd16(void *c, uint16_t port, uint16_t *v) { return card_io((fg *)c, 0, 2, port, v); }
+static int third_wr16(void *c, uint16_t port, uint16_t v) { return card_io((fg *)c, 1, 2, port, &v); }
 static int gus_arm(void *c, unsigned ch, uint32_t n, uint64_t dl)
 {
   fg *g = (fg *)c;
@@ -99,6 +121,23 @@ static void gus_group(fg *g)
     if (++g->part->group_bad <= 5u)
       fgsay(g, 0, "PicoGUS DRAM %05X during the floppy's DMA: wrote %02X, read %02X", (unsigned)at, want, v);
   }
+}
+
+/* The third card's turn.  Its last access is a read, as the group's. */
+static void third_turn(fg *g)
+{
+  int rc;
+  g->third = 1;
+  rc = g->o->third(g->o->ctx, &g->io3);
+  g->third = 0;
+  if (rc < 0) {
+    if (!g->dead)
+      fg_stop_all(g);
+    return;
+  }
+  ++g->part->thirds;
+  if (rc && ++g->part->third_bad <= 5u)
+    fgsay(g, 0, "third card, turn %u during the floppy's DMA: wrong bytes", (unsigned)g->part->thirds);
 }
 
 /* ---- the floppy engine's backend ---- */
@@ -151,7 +190,10 @@ static void f_sleep(void *c, uint32_t ms)
   while (!g->dead && (now = fg_now(g)) < end) {
     uint64_t until = g->next_us < end ? g->next_us : end;
     if (now >= g->next_us) {
-      gus_group(g);
+      if (g->o->third && (g->turn++ & 1u))
+        third_turn(g);
+      else
+        gus_group(g);
       g->next_us = fg_now(g) + (uint64_t)pace * 1000u;
     } else {
       g->raw->sleep_ms(g->raw->ctx, (uint32_t)((until - now + 999u) / 1000u));
@@ -249,6 +291,15 @@ int isa8888_fdcgus_run(const isa8888_backend *be, const isa8888_fdcgus_opts *o, 
   g->gus.now_us = fg_now;
   g->gus.sleep_ms = f_sleep;
 
+  g->io3.ctx = g;
+  g->io3.port_read = gus_rd;
+  g->io3.port_write = gus_wr;
+  if (be->port_read16 && be->port_write16) {
+    g->io3.port_read16 = third_rd16;
+    g->io3.port_write16 = third_wr16;
+  }
+  g->io3.now_us = fg_now;
+
   g->fdc.ctx = g;
   g->fdc.port_read = f_rd;
   g->fdc.port_write = f_wr;
@@ -344,6 +395,6 @@ int isa8888_fdcgus_run(const isa8888_backend *be, const isa8888_fdcgus_opts *o, 
   if (g->dead)
     res->stopped = 1;
   for (p = 0; p < ISA8888_FDCGUS_PARTS; ++p)
-    bad += res->part[p].sectors_bad + res->part[p].upload_bad + res->part[p].group_bad;
+    bad += res->part[p].sectors_bad + res->part[p].upload_bad + res->part[p].group_bad + res->part[p].third_bad;
   return res->stopped || res->ended ? 2 : bad ? 1 : 0;
 }

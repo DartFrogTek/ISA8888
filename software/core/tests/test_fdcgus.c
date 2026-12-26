@@ -16,6 +16,16 @@ static int fails;
 static uint8_t disk[SECT * 512u], img[SECT * 512u];
 static int stop_after, verbose;
 static int stopper(void *c) { (void)c; return stop_after && --stop_after == 0; }
+static int with_third, third_n, third_wrong_at, third_fail_at;
+static int third(void *c, const isa8888_backend *io)
+{
+  uint8_t v;
+  (void)c;
+  ++third_n;
+  if (third_n == third_fail_at) return -1;
+  if (io->port_read(io->ctx, 0x8246, &v)) return -1;
+  return third_n == third_wrong_at;
+}
 static void logf_(void *c, const char *m) { (void)c; if (verbose) printf("    | %s\n", m); }
 
 static int run(isa8888_fdc_sim_opts *so, isa8888_fdcgus_result *r, isa8888_fdc_sim_stats *st, char *err)
@@ -35,6 +45,8 @@ static int run(isa8888_fdc_sim_opts *so, isa8888_fdcgus_result *r, isa8888_fdc_s
   memcpy(o.pace, pace, sizeof(pace));
   o.stop = stopper;
   o.log = logf_;
+  third_n = 0;
+  if (with_third) o.third = third;
   memset(img, 0xEE, sizeof(img));
   rc = isa8888_fdcgus_run(&be, &o, img, r, err, 160);
   isa8888_fdc_sim_get_stats(&be, st);
@@ -67,6 +79,18 @@ int main(int ac, char **av)
   for (i = 0; i < 4; ++i) CHECK(r.part[i].tracks == 20 && r.part[i].sectors_ok == 180 && r.part[i].uploads == 20 && r.part[i].short_tracks == 0);
   CHECK(st.gus_while_fdc == (r.part[1].groups + r.part[2].groups + r.part[3].groups) * 15u);
   total = st.port_reads + st.port_writes;
+
+  /* a third card takes every second turn; its wrong bytes and a refused access count */
+  with_third = 1;
+  CHECK(run(&so, &r, &st, NULL) == 0 && !memcmp(img, disk, sizeof(disk)) && r.part[0].thirds == 0);
+  k = r.part[1].thirds + r.part[2].thirds + r.part[3].thirds;
+  i = r.part[1].groups + r.part[2].groups + r.part[3].groups;
+  CHECK(k == (uint32_t)third_n && k > 100 && i - k <= 1u);
+  third_wrong_at = 30;
+  CHECK(run(&so, &r, &st, NULL) == 1 && r.part[1].third_bad + r.part[2].third_bad == 1);
+  third_wrong_at = 0; third_fail_at = 30;
+  CHECK(run(&so, &r, &st, NULL) == 2 && r.stopped && third_n == 30);
+  with_third = third_fail_at = 0;
 
   /* a CRC error once: the track is short, the retry clears it */
   crc.lba = 400; crc.kind = ISA8888_FDC_SIM_CRC; crc.tries = 1;

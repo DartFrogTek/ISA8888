@@ -121,14 +121,30 @@ trap_out_:
 ; and become the flags in it.
 cli_:   save_
         enter_ 15
-        call pm_cli_                    ; (frame): 1 = a POPFD
+        call pm_cli_                    ; (frame): 1 = a POPFD, 2 = a POPF
         mov ebp, eax
         leave_ 15
         test ebp, ebp
         jnz short ispop
         rest_
         iretd
-ispop:  rest_
+ispop:  cmp ebp, 1
+        je  short pop32
+        rest_                           ; EIP, CS, EFL, 16 bits of flags
+        push eax
+        movzx eax, word ptr [esp+16]
+        mov [esp+14], eax               ; two bytes less to pop
+        mov eax, [esp+8]
+        mov [esp+10], eax               ; CS
+        mov eax, [esp+4]
+        mov [esp+6], eax                ; EIP
+        test word ptr [esp+14], 200h
+        pop eax
+        lea esp, [esp+2]
+        jz short @f
+        sti
+@@:     iretd
+pop32:  rest_
         push eax
         mov eax, [esp+8]
         mov [esp+12], eax               ; CS
@@ -209,6 +225,7 @@ call_vector_:                           ; (EAX = offset, EDX = selector)
         mov word ptr [vec+4], dx
         pushfd
         call fword ptr [vec]
+        cli                             ; its IRETD left interrupts as they were (IOPL 0)
         cld
         pop gs
         pop fs

@@ -36,6 +36,9 @@ typedef struct isa8888_ne2k {
 int isa8888_ne2k_probe(const isa8888_backend *be, uint16_t base, isa8888_ne2k *n);
 /* After a good probe: 16 words at three places, two patterns. */
 int isa8888_ne2k_ram_test(const isa8888_backend *be, uint16_t base, isa8888_ne2k *n);
+/* After that: 16 words that depend on `seq` to one of 64 places and back, about
+   100 accesses.  Counts in n->words and n->words_bad too.  1 = a wrong word. */
+int isa8888_ne2k_ram_turn(const isa8888_backend *be, uint16_t base, isa8888_ne2k *n, uint32_t seq);
 
 #ifdef __cplusplus
 }

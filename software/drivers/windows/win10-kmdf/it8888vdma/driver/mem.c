@@ -88,7 +88,8 @@ NTSTATUS It8888MemAccess(PDEVICE_CONTEXT ctx, const IT8888_MEM_ACCESS *req, PUCH
   p = ctx->Mem.Va + (a.Address - IT8888_MEM_FIRST);
   It8888CfgLockArm(ctx);
   for (i = 0; i < a.Count; i += a.Width) {
-    KIRQL old;
+    KIRQL old, irql;
+    BOOLEAN held;
     LONGLONG t0;
     ULONG v = 0;
     if (It8888IsSlowLatched(ctx))
@@ -96,6 +97,7 @@ NTSTATUS It8888MemAccess(PDEVICE_CONTEXT ctx, const IT8888_MEM_ACCESS *req, PUCH
     if (write)
       RtlCopyMemory(&v, data + i, a.Width);
     t0 = It8888AccBegin(&old);
+    irql = It8888IrqHold(ctx, &held);
     if (write) {
       if (a.Width == 1)
         WRITE_REGISTER_UCHAR(p + i, (UCHAR)v);
@@ -111,6 +113,7 @@ NTSTATUS It8888MemAccess(PDEVICE_CONTEXT ctx, const IT8888_MEM_ACCESS *req, PUCH
       else
         v = READ_REGISTER_ULONG((volatile ULONG *)(p + i));
     }
+    It8888IrqRelease(ctx, irql, held);
     (VOID)It8888AccEnd(ctx, t0, old, write ? IT8888_ACC_MEM_WRITE : IT8888_ACC_MEM_READ,
                        (USHORT)((a.Address + i) >> 4));
     if (!write)

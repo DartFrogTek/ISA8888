@@ -7,8 +7,9 @@
  *   cards [pgus]   setup, then the list of cards that answer
  *   test [options] setup, cards, then a test of each card that answers, with
  *                  the names and the order of software/testbed/regress.ps1:
- *                  floppy READ ID and whole disk, PicoGUS DMA uploads, both at
- *                  once, NE2000 address and buffer RAM, then the counters
+ *                  floppy READ ID and whole disk, PicoGUS DMA uploads, NE2000
+ *                  address and buffer RAM, all of them at once, then the
+ *                  counters
  *
  * The order of the setup, the card list, the floppy, the PicoGUS and the
  * NE2000 are core code, shared with Windows and compiled into this file.
@@ -540,11 +541,21 @@ static void test_gus(void) {
   result("PicoGUS DDMA upload", "PASS", "11 uploads, 13312 bytes, none wrong, %lu KB/s", 13312000ul / (total ? total : 1ul));
 }
 
-static void test_both(const char *hex1) {
+/* the NE2000's turn while a floppy track comes in */
+static isa8888_ne2k ne;
+static u16 ne_base;
+static u32 ne_seq;
+static int ne_turn(void *c, const isa8888_backend *io) {
+  (void)c;
+  return isa8888_ne2k_ram_turn(io, ne_base, &ne, ne_seq++);
+}
+
+static void test_together(const char *hex1, int with_ne2k) {
+  const char *name = with_ne2k ? "all three cards at once" : "floppy and GUS at once";
   static isa8888_fdcgus_result r;
   isa8888_fdcgus_opts o;
   char err[96], hex[65];
-  u32 up = 0, grp = 0, bad = 0;
+  u32 up = 0, grp = 0, bad = 0, third = 0;
   int i, rc;
   memset(&o, 0, sizeof o);
   o.fdc_base = isa8888_setup_port(it8_alias, 0x3F0);
@@ -557,51 +568,56 @@ static void test_both(const char *hex1) {
   o.log = cb_say;
   o.detail = cb_note;
   o.sector = take_sector;
-  say("Floppy and PicoGUS at once: the whole disk again, an upload after each track");
+  if (with_ne2k) {
+    o.third = ne_turn;
+    ne_seq = 0;
+  }
+  say("%s at once: the whole disk again, an upload after each track", with_ne2k ? "Floppy, PicoGUS and NE2000" : "Floppy and PicoGUS");
   sha_start(&sh);
   sectors_bad = 0;
   rc = isa8888_fdcgus_run(B, &o, NULL, &r, err, sizeof err);
   putchar('\n');
   if (rc < 0) {
-    result("floppy and GUS at once", "FAIL", "%s", err);
+    result(name, "FAIL", "%s", err);
     return;
   }
   for (i = 0; i < (int)ISA8888_FDCGUS_PARTS; ++i) {
     up += r.part[i].uploads;
     grp += r.part[i].groups;
-    bad += r.part[i].upload_bad + r.part[i].group_bad;
+    bad += r.part[i].upload_bad + r.part[i].group_bad + r.part[i].third_bad;
+    third += r.part[i].thirds;
   }
   if (rc == 2) {
-    result("floppy and GUS at once", "FAIL", "%s after %lu uploads", r.stopped ? "stopped" : "ended", up);
+    result(name, "FAIL", "%s after %lu uploads", r.stopped ? "stopped" : "ended", up);
     return;
   }
   sha_hex(&sh, hex);
   if (rc || strcmp(hex, hex1))
-    result("floppy and GUS at once", "FAIL", "%lu PicoGUS errors, %lu bad sectors, disk %s", bad, sectors_bad,
+    result(name, "FAIL", "%lu PicoGUS or NE2000 errors, %lu bad sectors, disk %s", bad, sectors_bad,
            strcmp(hex, hex1) ? "differs from the first read" : "the same");
   else
-    result("floppy and GUS at once", "PASS", "%lu uploads and %lu checks during a whole disk, same disk", up, grp);
+    result(name, "PASS", with_ne2k ? "%lu uploads, %lu PicoGUS and %lu NE2000 checks during a whole disk, same disk"
+                                   : "%lu uploads and %lu checks during a whole disk, same disk", up, grp, third);
 }
 
 static void test_ne2k(void) {
-  static isa8888_ne2k n;
-  u16 base = isa8888_setup_port(it8_alias, 0x300);
+  u16 base = ne_base = isa8888_setup_port(it8_alias, 0x300);
   int k;
   say("NE2000: station address and buffer RAM");
-  k = isa8888_ne2k_probe(B, base, &n);
+  k = isa8888_ne2k_probe(B, base, &ne);
   if (k) {
-    result("NE2000 address", "FAIL", k < 0 ? "stopped" : "no 8390 at 300h (00h reads %02X)", n.cr);
+    result("NE2000 address", "FAIL", k < 0 ? "stopped" : "no 8390 at 300h (00h reads %02X)", ne.cr);
     return;
   }
-  result("NE2000 address", "PASS", "%02X:%02X:%02X:%02X:%02X:%02X%s", n.mac[0], n.mac[1], n.mac[2], n.mac[3], n.mac[4],
-         n.mac[5], n.slot8 ? ", in an 8-bit slot" : "");
-  k = isa8888_ne2k_ram_test(B, base, &n);
-  result("NE2000 buffer RAM", k ? "FAIL" : "PASS", k < 0 ? "stopped" : "%u words written and read back, %u wrong", n.words,
-         n.words_bad);
+  result("NE2000 address", "PASS", "%02X:%02X:%02X:%02X:%02X:%02X%s", ne.mac[0], ne.mac[1], ne.mac[2], ne.mac[3], ne.mac[4],
+         ne.mac[5], ne.slot8 ? ", in an 8-bit slot" : "");
+  k = isa8888_ne2k_ram_test(B, base, &ne);
+  result("NE2000 buffer RAM", k ? "FAIL" : "PASS", k < 0 ? "stopped" : "%u words written and read back, %u wrong", ne.words,
+         ne.words_bad);
 }
 
 static void usage(void) {
-  puts("it8dos test [disk=360k|360k-250|320k|320k-250|1200k] [sha=<first digits>] [out=<file>] [skip=fdc,gus,ne2k] [log=<file>]");
+  puts("it8dos test [disk=360k|360k-250|320k|320k-250|1200k] [sha=<first digits>] [out=<file>] [skip=fdc,gus,ne2k] [log=<file>] [sum=<file>]");
 }
 
 /* fd8888 (fd8888.c) has the floppy controller and answers this BIOS call */
@@ -616,13 +632,13 @@ static int fd8888_resident(void) {
 int it8_cmd_cards(int argc, char **argv) {
   int testing = !strcmp(argv[1], "test"), listing = testing || !strcmp(argv[1], "cards");
   int fifth = ISA8888_SETUP_VGA, i, rc;
-  const char *skip = "", *log = "IT8DOS.LOG", *out = NULL;
+  const char *skip = "", *log = "IT8DOS.LOG", *out = NULL, *sum = NULL;
   static su s;
   static isa8888_found f;
   static char hex[65];
   isa8888_svc_stats st;
   u32 us;
-  int stopped;
+  int stopped, gus_ok, ne_ok;
 
   for (i = 2; i < argc; ++i) {
     char *v = strchr(argv[i], '=');
@@ -632,6 +648,7 @@ int it8_cmd_cards(int argc, char **argv) {
     else if (testing && v && !strncmp(argv[i], "disk=", 5) && isa8888_fdc_geometry_by_name(v)) geom = v;
     else if (testing && v && *v && strlen(v) <= 64 && !strncmp(argv[i], "sha=", 4)) want_sha = v;
     else if (testing && v && *v && !strncmp(argv[i], "out=", 4)) out = v;
+    else if (testing && v && *v && !strncmp(argv[i], "sum=", 4)) sum = v;
     else if (testing && v && !strncmp(argv[i], "skip=", 5)) skip = v;
     else {
       usage();
@@ -692,14 +709,19 @@ int it8_cmd_cards(int argc, char **argv) {
         if (!i)
           hex[0] = 0;
       }
+      gus_ok = ne_ok = 0;
       if (f.gus && !strstr(skip, "gus") && !dead() && !broke) {
         i = n_fail;
         test_gus();
-        if (n_fail == i && hex[0] && !dead() && !broke)
-          test_both(hex);
+        gus_ok = n_fail == i;
       }
-      if (f.ne2k && !strstr(skip, "ne2k") && !dead() && !broke)
+      if (f.ne2k && !strstr(skip, "ne2k") && !dead() && !broke) {
+        i = n_fail;
         test_ne2k();
+        ne_ok = n_fail == i;
+      }
+      if (gus_ok && hex[0] && !dead() && !broke)
+        test_together(hex, ne_ok);
     }
   }
   if (img) {
@@ -727,6 +749,13 @@ done:
     for (i = 0; i < n_res; ++i)
       say("%-4s  %-24s %s", res[i].status, res[i].name, res[i].detail);
     say(rc ? "FAIL" : "PASS");
+    if (sum) {   /* the results alone, added to a report */
+      FILE *q = fopen(sum, "a");
+      for (i = 0; q && i < n_res; ++i)
+        fprintf(q, "%-4s  %-24s %s\n", res[i].status, res[i].name, res[i].detail);
+      if (q)
+        fclose(q);
+    }
   }
   if (lf)
     fclose(lf);

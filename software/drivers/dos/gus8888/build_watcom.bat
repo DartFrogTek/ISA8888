@@ -46,7 +46,10 @@ if errorlevel 1 goto fail
 copy /b /y %OBJ%\ldr.exe+%OBJ%\gus.bin dist\%NAME%.exe >nul
 if errorlevel 1 goto fail
 copy /y gusload.bat dist\ >nul
-echo Build OK: dist\%NAME%.exe
+rem a GUS test that runs in real mode, for regress.bat
+wcl -q -ml -3 -bt=dos -fo=%OBJ%\gustest.obj -fr=%OBJ%\gustest.err -fe=dist\gustest.exe gustest.c
+if errorlevel 1 goto fail
+echo Build OK: dist\%NAME%.exe and dist\gustest.exe
 exit /b 0
 
 :fail

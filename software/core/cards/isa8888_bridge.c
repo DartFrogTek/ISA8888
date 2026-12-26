@@ -1248,7 +1248,7 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   map_from_state(&map, &st);
   map.autoinit = 0;
   stream_read(br, &map, 0, br->scratch, n);
-  if (!br->cfg.gus_upload_ddma) {
+  if (!br->cfg.gus_upload_ddma || n <= br->cfg.gus_pio_max) {
     br->gus_uploads++;
     gus_pio_upload(br, kick, n, st.page_base + st.cur_addr);
     return;
@@ -1291,7 +1291,7 @@ static void gus_deferred_start(isa8888_bridge *br, int wait) {
 
 /* The upload of n bytes in scratch, from the arm on. */
 static void gus_start(isa8888_bridge *br, uint8_t kick, uint32_t n, const isa8888_dma_state *st) {
-  uint32_t rate, expect_ms, timeout;
+  uint32_t rate, expect_ms, timeout, i;
   uint64_t now;
   uint16_t data_port = (uint16_t)(br->cfg.base + GUS_DATAHI);
   int up_lvl = ISA8888_LOG_DEBUG;
@@ -1344,6 +1344,9 @@ static void gus_start(isa8888_bridge *br, uint8_t kick, uint32_t n, const isa888
      and the guest's IRQ comes from our latch.  Bit 7 (invert MSB) and the
      data-size bit stay, they change what lands in DRAM. */
   hw_kick = br->cfg.gus_raw_kick ? kick : (uint8_t)(kick & ~0x38);
+  /* the PIO uploads' copy of DRAM is old from here on */
+  for (i = 0; i < n; ++i)
+    dram_invalidate(br, ((uint32_t)br->gus_r42 << 4) + i);
   raw_write(br, data_port, hw_kick); /* the only place bit 0 goes to the card */
   br->card41 = hw_kick;
   memset(x, 0, sizeof(*x));

@@ -63,9 +63,12 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   WDFDEVICE device;
   PDEVICE_CONTEXT ctx;
   WDF_IO_QUEUE_CONFIG qcfg;
-  WDF_INTERRUPT_CONFIG icfg; WDF_DMA_ENABLER_CONFIG dmacfg; WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+  WDF_DMA_ENABLER_CONFIG dmacfg; WDF_PNPPOWER_EVENT_CALLBACKS pnp;
   WDF_FILEOBJECT_CONFIG fcfg;
   WDF_OBJECT_ATTRIBUTES fattrs;
+
+  if (It8888IrqIsHelper(DeviceInit))      /* ROOT\IT8888IRQ, not a card (irq.c) */
+    return It8888IrqHelperAdd(DeviceInit);
 
   /* 2026-12-14: file callbacks for the single owner and the close record
      (IT8888_SAFE_SINGLE_OWNER / IT8888_SAFE_CLOSE).  Must be set before
@@ -106,6 +109,8 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   status = It8888AspmInit(ctx);
   if (!NT_SUCCESS(status))
     return status;
+
+  It8888IrqInit(ctx);
 
   It8888TraceInit(ctx);
   It8888SafetyInit(ctx);  /* Part E: modes to their defaults */
@@ -149,26 +154,12 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     It8888Trace(ctx, IT8888_TRACE_ERROR, 0xD001, (ULONGLONG)status, 0);
   }
 
-  WDF_INTERRUPT_CONFIG_INIT(&icfg, It8888EvtInterruptIsr,
-                            It8888EvtInterruptDpc);
-  status = WdfInterruptCreate(device, &icfg, WDF_NO_OBJECT_ATTRIBUTES,
-                              &ctx->Interrupt);
-  if (!NT_SUCCESS(status))
-  {
-    ctx->Interrupt = NULL;
-    It8888Trace(ctx, IT8888_TRACE_ERROR, 0xD002, (ULONGLONG)status, 0);
-    status =
-        STATUS_SUCCESS; // IRQ can be added later; keep diagnostic driver alive.
-  }
-
   return status;
 }
 
 NTSTATUS It8888EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
                                   WDFCMRESLIST Translated)
 {
-  UNREFERENCED_PARAMETER(Raw);
-  UNREFERENCED_PARAMETER(Translated);
   PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
   NTSTATUS status;
   ULONG val;
@@ -232,6 +223,7 @@ NTSTATUS It8888EvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState
 NTSTATUS It8888EvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
 {
   UNREFERENCED_PARAMETER(TargetState);
+  It8888IrqDisarm(DeviceGetContext(Device), NULL, TRUE);
   DeviceGetContext(Device)->LeftD0 = TRUE;
   It8888AspmPowerDown(DeviceGetContext(Device));
   It8888CfgLockBusReset(DeviceGetContext(Device));
@@ -242,6 +234,7 @@ NTSTATUS It8888EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
   UNREFERENCED_PARAMETER(Translated);
   PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
+  It8888IrqDisarm(ctx, NULL, FALSE);
   It8888DmaFree(ctx);
   It8888MemUnmap(ctx);
   if (ctx->BusInterfaceValid && ctx->BusInterface.InterfaceDereference)
@@ -253,59 +246,11 @@ NTSTATUS It8888EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
   return STATUS_SUCCESS;
 }
 
-BOOLEAN It8888EvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageID)
-{
-  PDEVICE_CONTEXT ctx = DeviceGetContext(WdfInterruptGetDevice(Interrupt));
-  /*
-   * DIRQL: only counters and the DPC request live here.  KeSetEvent and the
-   * trace ring (WDF spinlock) require <= DISPATCH_LEVEL, so they moved to the
-   * DPC.  The ISR still claims the interrupt unconditionally; on a shared
-   * INTx line that must be revisited before relying on IRQ delivery.
-   */
-  InterlockedIncrement(&ctx->IrqPending);
-  ctx->IrqCount++;
-  ctx->LastIrqVector = MessageID;
-  ctx->LastIrqStatus = 0;
-  WdfInterruptQueueDpcForIsr(Interrupt);
-  return TRUE;
-}
-
-VOID It8888EvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
-{
-  PDEVICE_CONTEXT ctx = DeviceGetContext(WdfInterruptGetDevice(Interrupt));
-  UNREFERENCED_PARAMETER(AssociatedObject);
-
-  It8888Trace(ctx, IT8888_TRACE_IRQ, ctx->IrqCount, ctx->LastIrqVector, 0);
-
-  /*
-   * An ISA IRQ while a DDMA channel is armed is, for every device we care
-   * about (GF1 DMA-TC, SB DSP block done), the completion signal.  Tear the
-   * channel down with posted writes BEFORE user mode gets the event and
-   * starts touching the bridge, otherwise the next config/window read can
-   * freeze the machine (see ddma.c).
-   */
-  /* IT8888_SAFE_DPC_ONESHOT (2026-12-14): not for AUTOINIT arms.  A looping
-     channel raises an IRQ per block (SB) and must stay live; finishing it here
-     would end the stream at its first block.  (No ISA IRQ reaches this driver
-     on the rev 00 board, so neither path runs there today.) */
-  if (ctx->Ddma.Armed
-#if IT8888_SAFE_DPC_ONESHOT
-      && !(ctx->Ddma.Flags & IT8888_DDMA_FLAG_AUTOINIT)
-#endif
-      ) {
-    if (It8888DdmaFinishRaw(ctx))
-      ctx->Ddma.AutoFinishCount++;
-  }
-
-  KeSetEvent(&ctx->IrqEvent, IO_NO_INCREMENT, FALSE);
-}
-
-
 /* ---- 2026-12-14: single owner, close record, state (FIX_PLACEMENT_AUDIT.md) ---- */
 
 ULONG It8888SafeFeatures(VOID)
 {
-  return 0 | IT8888_FEATURE_CARDS | IT8888_FEATURE_ISA_MEMORY
+  return 0 | IT8888_FEATURE_HW_IRQ | IT8888_FEATURE_CARDS | IT8888_FEATURE_ISA_MEMORY
 #if IT8888_SAFE_SINGLE_OWNER
          | IT8888_FEATURE_SINGLE_OWNER
 #endif
@@ -355,6 +300,7 @@ VOID It8888EvtFileCleanup(WDFFILEOBJECT FileObject)
   PIT8888_FILE_CONTEXT fc = It8888FileGetContext(FileObject);
   BOOLEAN abandoned = FALSE;
 
+  It8888IrqDisarm(ctx, FileObject, TRUE);   /* its card would hold a shared line for good */
   WdfSpinLockAcquire(ctx->OwnerLock);
 #if IT8888_SAFE_CLOSE
   if (ctx->ArmedBy == FileObject && ctx->Ddma.Armed &&
