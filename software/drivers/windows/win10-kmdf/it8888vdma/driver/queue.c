@@ -32,11 +32,9 @@ static BOOLEAN It8888IoctlIsHardwareFree(ULONG code)
   case IOCTL_IT8888_GET_SAFETY:   /* Part E; SET_SAFETY claims ownership */
   case IOCTL_IT8888_GET_ASPM:     /* SET_ASPM claims ownership */
   case IOCTL_IT8888_GET_CARD:
-  case IOCTL_IT8888_IRQ_STATUS:
   case IOCTL_IT8888_TRACE_GET:
   case IOCTL_IT8888_DMA_INFO:
   case IOCTL_IT8888_8237_SNAPSHOT:
-  case IOCTL_IT8888_WAIT_IRQ:
   case IOCTL_IT8888_IRQ_INFO:
   case IOCTL_IT8888_IRQ_FIND:     /* config reads of the bridges above, never on the card's bus */
     return TRUE;
@@ -53,28 +51,63 @@ static BOOLEAN It8888ArmLiveOrAbandoned(PDEVICE_CONTEXT ctx)
 }
 #endif
 
-#if IT8888_SAFE_WAITIRQ_PARALLEL
-/* WAIT_IRQ, forwarded from the sequential queue to the parallel WaitQueue. */
-VOID It8888EvtIoWaitIrq(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBufferLength,
-                        size_t InputBufferLength, ULONG IoControlCode)
+/* WAIT_IRQ, IRQ_STATUS and IRQ_RESUME run here, in the calling thread, and never
+   enter the queue: they only use the driver's own memory.  Until 0.7.2 WAIT_IRQ
+   was forwarded from the sequential queue to a parallel one.  The framework ran
+   it inside that forward call, so the sequential queue stood still for as long
+   as it waited, and every card access with it (a 47 ms port read in DOSBox-X,
+   2026-12-25). */
+VOID It8888EvtIoInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
 {
-  PDEVICE_CONTEXT ctx = DeviceGetContext(WdfIoQueueGetDevice(Queue));
-  PIT8888_WAIT_IRQ_REQUEST in = NULL;
-  size_t inLen = 0;
+  PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
+  WDF_REQUEST_PARAMETERS p;
   NTSTATUS status;
-  UNREFERENCED_PARAMETER(OutputBufferLength);
-  UNREFERENCED_PARAMETER(InputBufferLength);
-  UNREFERENCED_PARAMETER(IoControlCode);
-  status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, &inLen);
-  if (NT_SUCCESS(status)) {
-    LARGE_INTEGER timeout;
-    timeout.QuadPart = -((LONGLONG)in->TimeoutMs * 10000LL);
-    status = KeWaitForSingleObject(&ctx->IrqEvent, Executive, KernelMode,
-                                   FALSE, in->TimeoutMs ? &timeout : NULL);
+  size_t len = 0;
+  WDF_REQUEST_PARAMETERS_INIT(&p);
+  WdfRequestGetParameters(Request, &p);
+  if (p.Type == WdfRequestTypeDeviceControl) {
+    switch (p.Parameters.DeviceIoControl.IoControlCode) {
+    case IOCTL_IT8888_WAIT_IRQ:
+    {
+      PIT8888_WAIT_IRQ_REQUEST in = NULL;
+      status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, &len);
+      if (NT_SUCCESS(status)) {
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -((LONGLONG)in->TimeoutMs * 10000LL);
+        /* UserMode: the wait ends when the thread is told to stop */
+        status = KeWaitForSingleObject(&ctx->IrqEvent, UserRequest, UserMode, FALSE,
+                                       in->TimeoutMs ? &timeout : NULL);
+        if (status != STATUS_SUCCESS && status != STATUS_TIMEOUT)
+          status = STATUS_CANCELLED;
+      }
+      WdfRequestComplete(Request, status);
+      return;
+    }
+    case IOCTL_IT8888_IRQ_STATUS:
+    {
+      PIT8888_IRQ_STATUS out = NULL;
+      status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, &len);
+      if (NT_SUCCESS(status)) {
+        RtlZeroMemory(out, sizeof(*out));
+        out->IrqCount = ctx->IrqCount;
+        out->LastVector = ctx->LastIrqVector;
+        out->LastStatus = ctx->LastIrqStatus;
+        out->Pending = (UCHAR)(ctx->IrqPending != 0);
+      }
+      WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? sizeof(*out) : 0);
+      return;
+    }
+    case IOCTL_IT8888_IRQ_RESUME:
+      WdfRequestComplete(Request, It8888IrqResume(ctx));
+      return;
+    default:
+      break;
+    }
   }
-  WdfRequestComplete(Request, status);
+  status = WdfDeviceEnqueueRequest(Device, Request);
+  if (!NT_SUCCESS(status))
+    WdfRequestComplete(Request, status);
 }
-#endif
 
 VOID It8888EvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                               size_t OutputBufferLength,
@@ -478,7 +511,7 @@ case IOCTL_IT8888_DMA_CHECK: {
         break;
       }
 #endif
-      if (ctx->Irq.Object && !(in->Flags & IT8888_DDMA_FLAG_DRY_RUN)) {
+      if (ctx->Irq.Have && !(in->Flags & IT8888_DDMA_FLAG_DRY_RUN)) {
         status = STATUS_DEVICE_BUSY;   /* the interrupt handler and DMA: not together yet (irq.c) */
         break;
       }
@@ -555,17 +588,6 @@ case IOCTL_IT8888_DDMA_PROBE: {
       COMPLETE(sizeof(*out));
       break;
     }
-    case IOCTL_IT8888_IRQ_STATUS:
-    {
-      GET_OUT(IT8888_IRQ_STATUS, out);
-      RtlZeroMemory(out, sizeof(*out));
-      out->IrqCount = ctx->IrqCount;
-      out->LastVector = ctx->LastIrqVector;
-      out->LastStatus = ctx->LastIrqStatus;
-      out->Pending = (UCHAR)(ctx->IrqPending != 0);
-      COMPLETE(sizeof(*out));
-      break;
-    }
     case IOCTL_IT8888_IRQ_INFO:
     {
       GET_OUT(IT8888_IRQ_INFO, out);
@@ -607,25 +629,6 @@ case IOCTL_IT8888_DDMA_PROBE: {
       InterlockedExchange(&ctx->IrqPending, 0);
       KeClearEvent(&ctx->IrqEvent);
       break;
-    }
-    case IOCTL_IT8888_WAIT_IRQ:
-    {
-#if IT8888_SAFE_WAITIRQ_PARALLEL
-      status = WdfRequestForwardToIoQueue(Request, ctx->WaitQueue);
-      if (NT_SUCCESS(status))
-        return;   /* completed by It8888EvtIoWaitIrq */
-      break;
-#else
-      GET_IN(IT8888_WAIT_IRQ_REQUEST, in);
-      LARGE_INTEGER timeout;
-      timeout.QuadPart = -((LONGLONG)in->TimeoutMs * 10000LL);
-      status = KeWaitForSingleObject(&ctx->IrqEvent, Executive, KernelMode,
-                                     FALSE, in->TimeoutMs ? &timeout : NULL);
-      if (status == STATUS_SUCCESS)
-      {
-      }
-      break;
-#endif
     }
     case IOCTL_IT8888_TRACE_GET:
     {

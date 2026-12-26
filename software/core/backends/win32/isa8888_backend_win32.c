@@ -1090,6 +1090,106 @@ int isa8888_win32_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *va
   return 0;
 }
 
+/* ---- a real interrupt (contract 7) ---- */
+struct isa8888_win32_irq {
+  HANDLE dev; /* not the owner's handle: that one is busy during a card access */
+};
+
+int isa8888_win32_irq_open(isa8888_backend *be, isa8888_win32_irq **irq, unsigned *number, char *err, size_t errlen) {
+  win32_ctx *c = be ? (win32_ctx *)be->ctx : NULL;
+  isa8888_win32_irq *q;
+  isa8888_card_id id;
+  IT8888_IRQ_INFO f;
+  IT8888_IRQ_ARM a;
+  DWORD r = 0;
+  *irq = NULL;
+  if (err && errlen)
+    err[0] = 0;
+  if (!c)
+    return -1;
+  if (!(c->ver.Features & IT8888_FEATURE_IRQ_GENERIC)) {
+    if (err) snprintf(err, errlen, "the installed driver cannot do it");
+    return -1;
+  }
+  memset(&f, 0, sizeof(f));
+  if (!raw_ioctl(c, IOCTL_IT8888_IRQ_INFO, NULL, 0, &f, sizeof(f)) || !(f.Flags & IT8888_IRQ_F_GIVEN)) {
+    if (err) snprintf(err, errlen, "Windows has given the driver no interrupt (run it8888vdma\\tests\\irq_try.ps1 -On once)");
+    return -1;
+  }
+  q = (isa8888_win32_irq *)calloc(1, sizeof(*q));
+  if (!q)
+    return -1;
+  q->dev = card_open(c->card.number, &id);
+  if (q->dev == INVALID_HANDLE_VALUE) {
+    if (err) snprintf(err, errlen, "the driver does not open a second time (error %lu)", (unsigned long)GetLastError());
+    free(q);
+    return -1;
+  }
+  memset(&a, 0, sizeof(a));
+  a.Version = IT8888_IRQ_VERSION;
+  a.Flags = IT8888_IRQ_GENERIC;
+  if (!DeviceIoControl(c->dev, IOCTL_IT8888_IRQ_ARM, &a, sizeof(a), &a, sizeof(a), &r, NULL) ||
+      a.Result != IT8888_IRQ_ARM_OK) {
+    if (err) {
+      if (a.Result == IT8888_IRQ_ARM_MODE)
+        snprintf(err, errlen, "Windows did not set interrupt %u up as level triggered, active low", (unsigned)f.GivenGsi);
+      else
+        snprintf(err, errlen, "interrupt %u could not be connected (error %lu)", (unsigned)f.GivenGsi, (unsigned long)GetLastError());
+    }
+    CloseHandle(q->dev);
+    free(q);
+    return -1;
+  }
+  if (number)
+    *number = (unsigned)f.GivenGsi;
+  *irq = q;
+  return 0;
+}
+
+int isa8888_win32_irq_wait(isa8888_win32_irq *q, unsigned ms) {
+  IT8888_WAIT_IRQ_REQUEST w;
+  IT8888_IRQ_STATUS s;
+  DWORD r = 0;
+  memset(&w, 0, sizeof(w));
+  w.TimeoutMs = ms;
+  /* a timeout is a success for DeviceIoControl, so ask what is pending */
+  if (!DeviceIoControl(q->dev, IOCTL_IT8888_WAIT_IRQ, &w, sizeof(w), NULL, 0, &r, NULL))
+    return -1;
+  memset(&s, 0, sizeof(s));
+  if (!DeviceIoControl(q->dev, IOCTL_IT8888_IRQ_STATUS, NULL, 0, &s, sizeof(s), &r, NULL))
+    return -1;
+  if (s.Pending)
+    return 1;
+  /* nothing: also clears a signal that came just as the last resume went out.
+     If the card asked in between, it asks again. */
+  return isa8888_win32_irq_resume(q) == 0 ? 0 : -1;
+}
+
+int isa8888_win32_irq_resume(isa8888_win32_irq *q) {
+  DWORD r = 0;
+  return DeviceIoControl(q->dev, IOCTL_IT8888_IRQ_RESUME, NULL, 0, NULL, 0, &r, NULL) ? 0 : -1;
+}
+
+int isa8888_win32_irq_count(isa8888_win32_irq *q, uint32_t *count, uint32_t *late) {
+  IT8888_IRQ_INFO f;
+  DWORD r = 0;
+  if (!DeviceIoControl(q->dev, IOCTL_IT8888_IRQ_INFO, NULL, 0, &f, sizeof(f), &r, NULL))
+    return -1;
+  *count = f.Count;
+  *late = f.StillActive;
+  return 0;
+}
+
+void isa8888_win32_irq_close(isa8888_backend *be, isa8888_win32_irq *q) {
+  win32_ctx *c = be ? (win32_ctx *)be->ctx : NULL;
+  if (!q)
+    return;
+  if (c)
+    raw_ioctl(c, IOCTL_IT8888_IRQ_DISARM, NULL, 0, NULL, 0); /* no bus cycle in this mode */
+  CloseHandle(q->dev);
+  free(q);
+}
+
 #else /* !_WIN32 or ISA8888_NO_DRIVER */
 
 #include <stdio.h>
@@ -1129,6 +1229,16 @@ int isa8888_win32_driver_safety(const isa8888_backend *be, char *buf, size_t n) 
 int isa8888_win32_driver_version(const isa8888_backend *be, char *buf, size_t n) { (void)be; (void)buf; (void)n; return -1; }
 int isa8888_win32_alias(const isa8888_backend *be, uint16_t *alias) { (void)be; (void)alias; return -1; }
 int isa8888_win32_cards(isa8888_card_id *out, int max) { (void)out; (void)max; return 0; }
+int isa8888_win32_irq_open(isa8888_backend *be, isa8888_win32_irq **irq, unsigned *number, char *err, size_t errlen) {
+  (void)be; (void)number;
+  *irq = NULL;
+  if (err && errlen) snprintf(err, errlen, "no driver code in this build");
+  return -1;
+}
+int isa8888_win32_irq_wait(isa8888_win32_irq *irq, unsigned ms) { (void)irq; (void)ms; return -1; }
+int isa8888_win32_irq_resume(isa8888_win32_irq *irq) { (void)irq; return -1; }
+int isa8888_win32_irq_count(isa8888_win32_irq *irq, uint32_t *count, uint32_t *late) { (void)irq; (void)count; (void)late; return -1; }
+void isa8888_win32_irq_close(isa8888_backend *be, isa8888_win32_irq *irq) { (void)be; (void)irq; }
 int isa8888_win32_open_card(const char *selector, void **handle, isa8888_card_id *id, char *err, size_t errlen) {
   (void)selector; (void)handle; (void)id;
   if (err && errlen) err[0] = 0;

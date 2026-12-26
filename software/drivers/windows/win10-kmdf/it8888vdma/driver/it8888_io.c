@@ -61,6 +61,7 @@ BOOLEAN It8888IoctlIsHostOnly(ULONG code)
   case IOCTL_IT8888_GET_ASPM: case IOCTL_IT8888_SET_ASPM:   /* SET: root port only, with its own checks (aspm.c) */
   case IOCTL_IT8888_IRQ_STATUS: case IOCTL_IT8888_IRQ_ACK: case IOCTL_IT8888_WAIT_IRQ:
   case IOCTL_IT8888_IRQ_FIND: case IOCTL_IT8888_IRQ_SET: case IOCTL_IT8888_IRQ_INFO:
+  case IOCTL_IT8888_IRQ_RESUME:
   case IOCTL_IT8888_IRQ_DISARM:   /* touches the card only when it may (irq.c) */
   case IOCTL_IT8888_TRACE_GET: case IOCTL_IT8888_TRACE_CLEAR:
   case IOCTL_IT8888_DMA_ALLOC: case IOCTL_IT8888_DMA_FREE: case IOCTL_IT8888_DMA_INFO:

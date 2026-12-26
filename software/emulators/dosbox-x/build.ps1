@@ -161,6 +161,7 @@ $files = @(
     @{ Src = Join-Path $core "cards\isa8888_bridge.h";                       Dst = "isa8888core\cards\isa8888_bridge.h" },
     @{ Src = Join-Path $core "cards\isa8888_share.c";                        Dst = "isa8888core\cards\isa8888_share.c" },
     @{ Src = Join-Path $core "cards\isa8888_share.h";                        Dst = "isa8888core\cards\isa8888_share.h" },
+    @{ Src = Join-Path $core "cards\isa8888_irqline.h";                      Dst = "isa8888core\cards\isa8888_irqline.h" },
     @{ Src = Join-Path $core "fdc\fdc.c";                                    Dst = "isa8888core\fdc\fdc.c" },
     @{ Src = Join-Path $core "include\isa8888\fdc.h";                        Dst = "isa8888core\include\isa8888\fdc.h" },
     @{ Src = Join-Path $core "include\isa8888\types.h";                      Dst = "isa8888core\include\isa8888\types.h" },

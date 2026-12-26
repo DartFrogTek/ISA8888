@@ -11031,18 +11031,64 @@ static int irq_info(HANDLE h, IT8888_IRQ_INFO *i) {
   DWORD r = 0;
   return DeviceIoControl(h, IOCTL_IT8888_IRQ_INFO, NULL, 0, i, sizeof(*i), &r, NULL) ? 0 : 1;
 }
-/* 0 = passed, 1 = failed, 2 = not there */
-static int irq_test_card(HANDLE h, const irq_card *c, unsigned n) {
+/* as the guest's own driver would: acknowledge the card, then the line may come back */
+static int irq_serve(HANDLE h, const irq_card *c) {
+  uint8_t s;
+  int k;
+  if ((c->flags & IT8888_IRQ_ACK_STATUS) && irq_wr(h, c->status, c->status, (uint8_t)c->flag)) return 1;
+  for (k = 0; k < (int)IT8888_IRQ_OPS && c->ack[k].port; ++k)
+    if (irq_wr(h, c->status, c->ack[k].port, c->ack[k].v)) return 1;
+  return port_in8(h, c->status, &s);
+}
+/* Another thread waits for an interrupt, as in DOSBox-X: card accesses must not
+   wait with it.  The slowest of them in us, or -1. */
+static volatile LONG irq_waiter_stop;
+static DWORD WINAPI irq_waiter(LPVOID p) {
+  IT8888_WAIT_IRQ_REQUEST w = {100, 0};
+  DWORD r = 0;
+  while (!irq_waiter_stop && DeviceIoControl((HANDLE)p, IOCTL_IT8888_WAIT_IRQ, &w, sizeof(w), NULL, 0, &r, NULL)) {}
+  return 0;
+}
+static double irq_wait_blocks(HANDLE h, uint16_t status) {
+  void *h2 = NULL;
+  isa8888_card_id id;
+  char err[256] = "";
+  HANDLE t;
+  LARGE_INTEGER fq, a, b;
+  double most = -1;
+  uint8_t v;
+  int i;
+  if (isa8888_win32_open_card(getenv("IT8888_CARD"), &h2, &id, err, sizeof(err)) != 0) { printf("  %s\n", err); return -1; }
+  irq_waiter_stop = 0;
+  t = CreateThread(NULL, 0, irq_waiter, h2, 0, NULL);
+  QueryPerformanceFrequency(&fq);
+  for (i = 0; t && i < 60; ++i) {
+    double us;
+    Sleep(7);
+    QueryPerformanceCounter(&a);
+    if (port_in8(h, status, &v)) { most = -1; break; }
+    QueryPerformanceCounter(&b);
+    us = (double)(b.QuadPart - a.QuadPart) * 1e6 / (double)fq.QuadPart;
+    if (us > most) most = us;
+  }
+  irq_waiter_stop = 1;
+  if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); }
+  CloseHandle((HANDLE)h2);
+  return most;
+}
+/* 0 = passed, 1 = failed, 2 = not there.  generic: the driver does not know the
+   card, it only switches the line off and on (IT8888_IRQ_GENERIC). */
+static int irq_test_card(HANDLE h, const irq_card *c, unsigned n, int generic) {
   IT8888_IRQ_ARM a;
   IT8888_IRQ_INFO f;
   IT8888_WAIT_IRQ_REQUEST w = {200, 0};
   LARGE_INTEGER fq, t0;
-  double us, sum = 0, most = 0;
+  double us, sum = 0, most = 0, held = 0;
   unsigned i, got = 0, lost = 0;
   uint8_t s = 0;
   DWORD r = 0;
   int k, rc = 1;
-  printf("\n%s\n", c->title);
+  printf("\n%s%s\n", c->title, generic ? ", the driver does not touch the card" : "");
   if (c->start(h)) { printf("  it does not answer: not tested\n"); return 2; }
   /* the card's own flag first, without any interrupt: is it the card or the wire? */
   if (c->raise(h)) return 1;
@@ -11051,10 +11097,9 @@ static int irq_test_card(HANDLE h, const irq_card *c, unsigned n) {
   if (c->start(h)) return 1;
   memset(&a, 0, sizeof(a));
   a.Version = IT8888_IRQ_VERSION;
-  a.Flags = c->flags;
-  a.StatusPort = xl_real(c->status);
-  a.StatusMask = (uint8_t)c->flag;
-  for (k = 0; k < (int)IT8888_IRQ_OPS; ++k) {
+  a.Flags = generic ? IT8888_IRQ_GENERIC : c->flags;
+  if (!generic) { a.StatusPort = xl_real(c->status); a.StatusMask = (uint8_t)c->flag; }
+  for (k = 0; !generic && k < (int)IT8888_IRQ_OPS; ++k) {
     if (c->ack[k].port) { a.Ack[k].Port = xl_real(c->ack[k].port); a.Ack[k].Value = c->ack[k].v; a.AckCount = (uint8_t)(k + 1); }
     if (c->quiet[k].port) { a.Quiet[k].Port = xl_real(c->quiet[k].port); a.Quiet[k].Value = c->quiet[k].v; a.QuietCount = (uint8_t)(k + 1); }
   }
@@ -11070,14 +11115,16 @@ static int irq_test_card(HANDLE h, const irq_card *c, unsigned n) {
     printf("  RESULT %s: Windows did not set the line up as level triggered, active low: disconnected\n", c->name);
     return 1;
   }
+  if (generic) held = irq_wait_blocks(h, c->status);
   QueryPerformanceFrequency(&fq);
   for (i = 0; i < n; ++i) {
     unsigned before = got;
-    (void)ioctl(h, IOCTL_IT8888_IRQ_ACK, NULL, 0, NULL, 0, &r);
+    if (!generic) (void)ioctl(h, IOCTL_IT8888_IRQ_ACK, NULL, 0, NULL, 0, &r);
     QueryPerformanceCounter(&t0);
     if (c->raise(h)) break;
     (void)ioctl(h, IOCTL_IT8888_WAIT_IRQ, &w, sizeof(w), NULL, 0, &r);
     if (irq_info(h, &f)) break;
+    if (generic && (irq_serve(h, c) || !ioctl(h, IOCTL_IT8888_IRQ_RESUME, NULL, 0, NULL, 0, &r))) break;
     got = f.Count;
     if (got == before) { if (++lost >= 5) break; continue; }
     us = (double)((LONGLONG)f.LastQpc - t0.QuadPart) * 1e6 / (double)fq.QuadPart;
@@ -11085,16 +11132,23 @@ static int irq_test_card(HANDLE h, const irq_card *c, unsigned n) {
     if (us > most) most = us;
     if (f.Quieted) break;
   }
+  if (generic) { Sleep(20); (void)c->start(h); }   /* a late one would still be counted; then its interrupt is off */
   (void)ioctl(h, IOCTL_IT8888_IRQ_DISARM, NULL, 0, NULL, 0, &r);
   if (irq_info(h, &f)) return 1;
-  printf("  %u of %u interrupts arrived, line still active after %u, calls for other devices %u\n", f.Count, n, f.StillActive, f.NotOurs);
+  if (generic) printf("  %u of %u interrupts arrived, not answered in time %u\n", f.Count, n, f.StillActive);
+  else printf("  %u of %u interrupts arrived, line still active after %u, calls for other devices %u\n", f.Count, n, f.StillActive, f.NotOurs);
   if (f.Count)
     printf("  from the first card access to the handler: %.0f us on average, %.0f us at most\n", sum / f.Count, most);
   if (f.Quieted)
     printf("  STOPPED by the driver: %s\n", f.Quieted == IT8888_IRQ_QUIET_STUCK ? "the card did not let go of the line" :
            f.Quieted == IT8888_IRQ_QUIET_MASKED ? "the line stayed active with the card off, so the line was switched off. Restart the PC"
                                                 : "something else held the line");
+  if (generic) printf("  slowest of 60 card accesses while another thread waits for an interrupt: %.0f us\n", held);
   rc = !(f.Count == n && !f.Quieted && !lost);
+  if (!rc && (held < 0 || held >= 20000)) {
+    printf("  RESULT %s: the interrupts arrive, but waiting for one holds up the card accesses\n", c->name);
+    return 1;
+  }
   printf("  RESULT %s: %s\n", c->name, !rc ? "HARDWARE INTERRUPTS WORK IN WINDOWS" :
          f.Count == 0 ? "no interrupt arrived (JP0 and this card's jumper on? the right number?)" : "interrupts arrive, but not one for one");
   return rc;
@@ -11225,12 +11279,14 @@ static int cmd_irq(HANDLE h, int ac, char **av) {
   IT8888_IRQ_SET s;
   DWORD r = 0;
   unsigned i, n = 1000, want = 0;
+  int generic = 0;
   const char *sub = ac > 2 ? av[2] : "";
   setvbuf(stdout, NULL, _IONBF, 0);
   if (*sub && strcmp(sub, "on") && strcmp(sub, "off") && strcmp(sub, "test")) {
     puts("irq        what the driver has, and the interrupt number of this slot (no card access)\n"
          "irq on     find the number and get it from Windows, now and at every start (administrator); irq off gives it back\n"
-         "irq test [ne2k] [gus] [n=1000]   real interrupts from the cards, after `setup`\n"
+         "irq test [ne2k] [gus] [n=1000] [generic]   real interrupts from the cards, after `setup`\n"
+         "  generic: the driver only switches the line off and on and never touches the card, as for DOSBox-X\n"
          "  Needs the board that connects the ISA IRQs to the slot's INTA#. A PicoGUS must be in GUS mode.");
     return 2;
   }
@@ -11240,6 +11296,7 @@ static int cmd_irq(HANDLE h, int ac, char **av) {
     for (i = 3; i < (unsigned)ac; ++i) {
       if (!strcmp(av[i], "ne2k")) want |= 1;
       else if (!strcmp(av[i], "gus")) want |= 2;
+      else if (!strcmp(av[i], "generic")) generic = 1;
       else if (!strncmp(av[i], "n=", 2) && u32(av[i] + 2)) n = u32(av[i] + 2);
       else { printf("irq test: %s?\n", av[i]); return 2; }
     }
@@ -11248,7 +11305,7 @@ static int cmd_irq(HANDLE h, int ac, char **av) {
     for (i = 0; i < 2; ++i) {
       int c;
       if (want && !(want & (1u << i))) continue;
-      c = irq_test_card(h, &irq_cards[i], n);
+      c = irq_test_card(h, &irq_cards[i], n, generic);
       if (c == 0) ++ok; else if (c == 1 || want) ++bad;
     }
     printf("\nIRQ TEST: %s\n", bad ? "FAILED" : ok ? "PASSED" : "NO CARD");

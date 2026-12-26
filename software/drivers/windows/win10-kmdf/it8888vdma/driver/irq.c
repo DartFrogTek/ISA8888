@@ -27,6 +27,11 @@ NTKERNELAPI NTSTATUS IoEnumerateDeviceObjectList(PDRIVER_OBJECT DriverObject, PD
  * how to ask the card, how to acknowledge it and how to switch its interrupt
  * off, and the handler uses the last one by itself when the line stays active.
  *
+ * Generic mode (contract 7) needs none of that and never touches the card.  The
+ * handler runs at PASSIVE_LEVEL (Windows 8 and later): Windows keeps a level
+ * triggered line switched off until such a handler returns, and this one
+ * returns when the caller says IRQ_RESUME.  Made for a guest's own card driver.
+ *
  * Asking for the interrupt can go wrong in Windows itself, at a point where the
  * driver is not running.  The registry value InterruptState is therefore set to
  * TRYING, and written to the disk, before each request, and back to ON when the
@@ -687,6 +692,41 @@ static BOOLEAN IrqIsr(PKINTERRUPT object, PVOID context)
   return TRUE;
 }
 
+/* Generic mode, PASSIVE_LEVEL: the line is off while this runs. */
+static BOOLEAN IrqPassive(PKINTERRUPT object, PVOID context)
+{
+  PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)context;
+  IT8888_IRQ_STATE_DATA *q = &ctx->Irq;
+  LARGE_INTEGER limit;
+  UNREFERENCED_PARAMETER(object);
+  KeClearEvent(&q->Resume);               /* before Stop is looked at: see IrqDisconnect */
+  if (q->Stop)
+    return TRUE;
+  if (!InterlockedExchange(&q->Waiting, 1)) {
+    q->LastQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    ctx->IrqCount++;
+    ctx->LastIrqVector = q->RawVector;
+    InterlockedIncrement(&ctx->IrqPending);
+  }
+  KeSetEvent(&ctx->IrqEvent, IO_NO_INCREMENT, FALSE);
+  /* not for ever: Windows may have other handlers in line behind this one */
+  limit.QuadPart = -(LONGLONG)IT8888_IRQ_RESUME_MS * 10000LL;
+  if (KeWaitForSingleObject(&q->Resume, Executive, KernelMode, FALSE, &limit) == STATUS_TIMEOUT)
+    q->StillActive++;
+  return TRUE;
+}
+
+NTSTATUS It8888IrqResume(PDEVICE_CONTEXT ctx)
+{
+  if (!ctx->Irq.Generic || !ctx->Irq.Object)
+    return STATUS_DEVICE_NOT_READY;
+  InterlockedExchange(&ctx->IrqPending, 0);
+  KeClearEvent(&ctx->IrqEvent);
+  InterlockedExchange(&ctx->Irq.Waiting, 0);
+  KeSetEvent(&ctx->Irq.Resume, IO_NO_INCREMENT, FALSE);
+  return STATUS_SUCCESS;
+}
+
 static VOID IrqDpc(PKDPC dpc, PVOID context, PVOID a, PVOID b)
 {
   PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)context;
@@ -701,6 +741,7 @@ VOID It8888IrqInit(PDEVICE_CONTEXT ctx)
 {
   KeInitializeSpinLock(&ctx->Irq.Spin);
   KeInitializeDpc(&ctx->Irq.Dpc, IrqDpc, ctx);
+  KeInitializeEvent(&ctx->Irq.Resume, SynchronizationEvent, FALSE);
 }
 
 /* ---- connecting it ---- */
@@ -752,11 +793,15 @@ static VOID IrqDisconnect(PDEVICE_CONTEXT ctx, BOOLEAN touchCard)
     IrqWrites(ctx, ctx->Irq.Req.Quiet, ctx->Irq.Req.QuietCount);
     It8888IrqRelease(ctx, old, held);
   }
+  if (ctx->Irq.Generic) {                 /* let a waiting handler go, or the next line waits for it */
+    InterlockedExchange(&ctx->Irq.Stop, 1);
+    KeSetEvent(&ctx->Irq.Resume, IO_NO_INCREMENT, FALSE);
+  }
   IoDisconnectInterruptEx(&p);
   KeFlushQueuedDpcs();
   ctx->Irq.Object = NULL;
   ctx->Irq.By = NULL;
-  ctx->Irq.Have = FALSE;
+  ctx->Irq.Have = ctx->Irq.Generic = FALSE;
   if (ctx->CardIndex)
     g_Armed[ctx->CardIndex - 1] = NULL;
   It8888Trace(ctx, IT8888_TRACE_INFO, 0x18000005u, ctx->IrqCount, ctx->Irq.NotOurs);
@@ -792,16 +837,21 @@ NTSTATUS It8888IrqArm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT file, PIT8888_IRQ_ARM i
   IO_CONNECT_INTERRUPT_PARAMETERS p;
   ULONG v = 0;
   NTSTATUS st;
+  BOOLEAN generic = (io->Flags == IT8888_IRQ_GENERIC);
 
   io->Lines = io->Status = 0;
   io->Result = IT8888_IRQ_ARM_OK;
-  if (io->Version != IT8888_IRQ_VERSION || (io->Flags & ~(IT8888_IRQ_ACK_STATUS | IT8888_IRQ_FORCE)) ||
-      !io->StatusMask || !io->QuietCount || !IrqOpsOk(ctx, io->Ack, io->AckCount) ||
+  if (io->Version != IT8888_IRQ_VERSION)
+    return STATUS_INVALID_PARAMETER;
+  if (generic) {
+    if (io->StatusPort || io->StatusMask || io->AckCount || io->QuietCount)
+      return STATUS_INVALID_PARAMETER;
+  } else if ((io->Flags & ~(IT8888_IRQ_ACK_STATUS | IT8888_IRQ_FORCE)) || !io->StatusMask || !io->QuietCount || !IrqOpsOk(ctx, io->Ack, io->AckCount) ||
       !IrqOpsOk(ctx, io->Quiet, io->QuietCount) || !It8888PortAllowed(ctx, io->StatusPort, 1) ||
       ISA8888_IS_DDMA_REG(io->StatusPort))
     return STATUS_INVALID_PARAMETER;
-  if (ctx->Ddma.Armed || ctx->Abandoned)
-    return STATUS_DEVICE_BUSY;            /* not together with DMA yet */
+  if (!generic && (ctx->Ddma.Armed || ctx->Abandoned))
+    return STATUS_DEVICE_BUSY;            /* a handler that uses the card: not together with DMA yet */
 
   IrqLock();
   if (!g_Irq.Have || !ctx->CardIndex) {
@@ -812,20 +862,22 @@ NTSTATUS It8888IrqArm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT file, PIT8888_IRQ_ARM i
     st = STATUS_DEVICE_BUSY;
     goto done;
   }
-  /* the card must answer and be quiet before the line is let through */
-  st = It8888PortRead(ctx, io->StatusPort, 1, &v);
-  if (!NT_SUCCESS(st))
-    goto done;
-  if ((v & 0xFF) == 0xFF || (v & io->StatusMask)) {
-    io->Status = v & 0xFF;
-    io->Result = IT8888_IRQ_ARM_CARD;
-    goto done;
-  }
   ctx->Irq.RawVector = g_Irq.RawVector;
-  io->Lines = IrqLinesActive(ctx);
-  if (io->Lines && !(io->Flags & IT8888_IRQ_FORCE)) {
-    io->Result = IT8888_IRQ_ARM_LINE;
-    goto done;
+  if (!generic) {
+    /* the card must answer and be quiet before the line is let through */
+    st = It8888PortRead(ctx, io->StatusPort, 1, &v);
+    if (!NT_SUCCESS(st))
+      goto done;
+    if ((v & 0xFF) == 0xFF || (v & io->StatusMask)) {
+      io->Status = v & 0xFF;
+      io->Result = IT8888_IRQ_ARM_CARD;
+      goto done;
+    }
+    io->Lines = IrqLinesActive(ctx);
+    if (io->Lines && !(io->Flags & IT8888_IRQ_FORCE)) {
+      io->Result = IT8888_IRQ_ARM_LINE;
+      goto done;
+    }
   }
   ctx->Irq.Req = *io;
   ctx->Irq.Run = ctx->Irq.StillRun = 0;
@@ -837,7 +889,9 @@ NTSTATUS It8888IrqArm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT file, PIT8888_IRQ_ARM i
 
   ctx->Irq.Entry = 0;
   ctx->Irq.Irql = g_Irq.Irql;
-  ctx->Irq.Have = TRUE;                   /* from here port accesses keep the handler out */
+  ctx->Irq.Generic = generic;
+  ctx->Irq.Waiting = ctx->Irq.Stop = 0;
+  ctx->Irq.Have = !generic;               /* from here port accesses keep the handler out */
 
   RtlZeroMemory(&p, sizeof(p));
   p.Version = g_Irq.Group ? CONNECT_FULLY_SPECIFIED_GROUP : CONNECT_FULLY_SPECIFIED;
@@ -854,6 +908,15 @@ NTSTATUS It8888IrqArm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT file, PIT8888_IRQ_ARM i
   p.FullySpecified.InterruptMode = LevelSensitive;
   p.FullySpecified.ProcessorEnableMask = g_Irq.Affinity;
   p.FullySpecified.Group = g_Irq.Group;
+  if (generic) {
+    /* the documented way to ask for a handler at PASSIVE_LEVEL.  Not shared: the
+       line is off for as long as the caller likes. */
+    p.FullySpecified.ServiceRoutine = IrqPassive;
+    p.FullySpecified.SpinLock = NULL;
+    p.FullySpecified.SynchronizeIrql = PASSIVE_LEVEL;
+    p.FullySpecified.Irql = PASSIVE_LEVEL;
+    p.FullySpecified.ShareVector = FALSE;
+  }
   st = IoConnectInterruptEx(&p);
   if (NT_SUCCESS(st)) {
     ctx->Irq.By = file;
@@ -867,7 +930,7 @@ NTSTATUS It8888IrqArm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT file, PIT8888_IRQ_ARM i
     }
   } else {
     ctx->Irq.Object = NULL;
-    ctx->Irq.Have = FALSE;
+    ctx->Irq.Have = ctx->Irq.Generic = FALSE;
   }
   It8888Trace(ctx, NT_SUCCESS(st) ? IT8888_TRACE_INFO : IT8888_TRACE_ERROR, 0x18000004u, ctx->Irq.RawVector,
               (ULONGLONG)(ULONG)st);

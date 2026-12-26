@@ -78,6 +78,9 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fattrs, IT8888_FILE_CONTEXT);
   WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, &fattrs);
 
+  /* sees every request before the queue: WAIT_IRQ and what goes with it (queue.c) */
+  WdfDeviceInitSetIoInCallerContextCallback(DeviceInit, It8888EvtIoInCallerContext);
+
   WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_IT8888VDMA);
   WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered); WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp); pnp.EvtDevicePrepareHardware = It8888EvtPrepareHardware; pnp.EvtDeviceReleaseHardware = It8888EvtReleaseHardware; pnp.EvtDeviceD0Entry = It8888EvtD0Entry; pnp.EvtDeviceD0Exit = It8888EvtD0Exit; WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp); WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
   attrs.EvtCleanupCallback = It8888EvtDeviceCleanup;   /* out of the card table */
@@ -127,19 +130,6 @@ NTSTATUS It8888EvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
       WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Queue);
   if (!NT_SUCCESS(status))
     return status;
-
-#if IT8888_SAFE_WAITIRQ_PARALLEL
-  /* WAIT_IRQ is forwarded here, so a long wait no longer holds the sequential
-     queue (every other IOCTL used to wait behind it). */
-  {
-    WDF_IO_QUEUE_CONFIG wcfg;
-    WDF_IO_QUEUE_CONFIG_INIT(&wcfg, WdfIoQueueDispatchParallel);
-    wcfg.EvtIoDeviceControl = It8888EvtIoWaitIrq;
-    status = WdfIoQueueCreate(device, &wcfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->WaitQueue);
-    if (!NT_SUCCESS(status))
-      return status;
-  }
-#endif
 
   WDF_DMA_ENABLER_CONFIG_INIT(
       &dmacfg, WdfDmaProfilePacket64,
@@ -250,7 +240,7 @@ NTSTATUS It8888EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 
 ULONG It8888SafeFeatures(VOID)
 {
-  return 0 | IT8888_FEATURE_HW_IRQ | IT8888_FEATURE_CARDS | IT8888_FEATURE_ISA_MEMORY
+  return 0 | IT8888_FEATURE_HW_IRQ | IT8888_FEATURE_IRQ_GENERIC | IT8888_FEATURE_CARDS | IT8888_FEATURE_ISA_MEMORY
 #if IT8888_SAFE_SINGLE_OWNER
          | IT8888_FEATURE_SINGLE_OWNER
 #endif
@@ -266,9 +256,7 @@ ULONG It8888SafeFeatures(VOID)
 #if IT8888_SAFE_DPC_ONESHOT
          | IT8888_FEATURE_DPC_ONESHOT
 #endif
-#if IT8888_SAFE_WAITIRQ_PARALLEL
          | IT8888_FEATURE_WAITIRQ_PARALLEL
-#endif
 #if IT8888_SAFE_NO_FREE_ARMED
          | IT8888_FEATURE_NO_FREE_ARMED
 #endif

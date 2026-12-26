@@ -14,14 +14,17 @@
 #                                  #   (DNS), then TELNET to a BBS (default telehack.com)
 #   .\dev_ne2k.ps1 -Internet -Telnet vert.synchro.net   # another telnet host
 #
-# The bridge polls the 8390 ISR every emulated ms (the board has no IRQ
-# line); -PollUs 250 adds a poll every 250 us between them.
+# The bridge polls the 8390 ISR every emulated ms; -PollUs 250 adds a poll every
+# 250 us between them.  -HwIrq uses the card's real interrupt and does not poll:
+# it needs the interrupt board on the ISA8888 and, once, `irq_try.ps1 -On` in
+# drivers\windows\win10-kmdf\it8888vdma\tests.
 
 param(
     [switch]$Ping,
     [switch]$Internet,         # -Ping, then pings out to the internet and a TELNET session (needs mTCP's TELNET.EXE)
     [string]$Telnet = "telehack.com",  # the host -Internet telnets to
     [int]$PollUs = 0,
+    [switch]$HwIrq,            # the card's real interrupt (the interrupt board on the ISA8888), no polling
     [switch]$Trace,            # bridge trace file in hdd: every card access, IRQ, guest CS:IP each 100 ms
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [string]$FloppySlot = "",  # also the real floppy as A:, on this other ISA8888 (e.g. asm1083)
@@ -80,6 +83,7 @@ if ($FloppySlot -and -not $DryRun) {     # the real floppy as A: on the other IS
 }
 if ($NoIdle) { $dbArgs += @("-set", "dos dos idle api=false"); Say "-NoIdle: INT 2Fh AX=1680h (release time slice) does not halt the CPU" }
 if ($PollUs -gt 0) { $dbArgs += @("-set", "isa8888 ne2k irq poll us=$PollUs") }
+if ($HwIrq) { $dbArgs += @("-set", "isa8888 hardware irq=true"); Say "-HwIrq: the NE2000's real interrupt, no polling" }
 $tracef = Join-Path $t ("trace-ne2k-{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
 if ($Trace) { $dbArgs += @("-set", "isa8888 trace file=$tracef", "-set", "isa8888 trace io=true"); Say "trace: $tracef (every card access, IRQ, and the guest CS:IP every 100 ms)" }
 # mTCP's config file.  DHCP.EXE rewrites it, and a power-off just after that can leave it as zero bytes.
@@ -115,6 +119,9 @@ if ($DryRun) { Write-Host "(dry run: DOSBox-X not started)"; exit 0 }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()
 Say "DOSBox-X exited (code $($p.ExitCode))."
+if ($HwIrq -and (Test-Path $dlog) -and -not (Select-String -Path $dlog -Pattern "hardware irq: the card's real interrupt" -SimpleMatch -Quiet)) {
+    Say "-HwIrq: the real interrupt was NOT used in this run (see the 'hardware irq' line below, or rebuild with build.ps1)."
+}
 if (Test-Path $dlog) {
     Say "ISA8888 lines from the DOSBox-X log ($dlog):"
     Get-Content $dlog | Where-Object { $_ -match 'ISA8888' } | ForEach-Object { Say "  $_" }

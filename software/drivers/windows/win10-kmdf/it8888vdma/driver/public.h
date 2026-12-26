@@ -277,7 +277,7 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_CHANNEL_ALLOW   0x00000040u /* DDMA unmask/START only on channels in the allow mask (GET_STATE.ChannelAllowMask) */
 #define IT8888_FEATURE_VDMA16_FIX      0x00000080u /* shadow 8237: channels 5/7 address/count and D0h-DEh control ports decoded */
 #define IT8888_FEATURE_DPC_ONESHOT     0x00000100u /* the interrupt DPC auto-finishes single-cycle arms only (not AUTOINIT) */
-#define IT8888_FEATURE_WAITIRQ_PARALLEL 0x00000200u /* WAIT_IRQ waits in its own queue, not in front of every other IOCTL */
+#define IT8888_FEATURE_WAITIRQ_PARALLEL 0x00000200u /* WAIT_IRQ does not hold up other IOCTLs (true from 0.7.3 on: before, it did) */
 #define IT8888_FEATURE_NO_FREE_ARMED   0x00000400u /* DMA_FREE / DMA_ALLOC refused while a channel is armed (the card would DMA from freed memory) */
 #define IT8888_FEATURE_RULE6_WATCH     0x00000800u /* rule 6 checked in the driver (card write -> card read -> gap -> config/DDMA); counts, refuses only in IT8888_RULE6_REFUSE (GET_SAFETY/SET_SAFETY) */
 #define IT8888_FEATURE_SLOW_LATCH      0x00001000u /* every IT8888 port/config access timed; the arm/finish settle read is a gate; IT8888_SLOW_LATCH mode latches a stop for every handle */
@@ -292,6 +292,7 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_RECOVER         0x00080000u /* IOCTL_IT8888_RECOVER, and IT8888_CFG_FLAG_KEEP_SPEED */
 
 #define IT8888_FEATURE_HW_IRQ          0x00100000u /* IOCTL_IT8888_IRQ_FIND / SET / ARM / DISARM / INFO: a real interrupt from the ISA cards */
+#define IT8888_FEATURE_IRQ_GENERIC     0x00200000u /* IT8888_IRQ_GENERIC and IOCTL_IT8888_IRQ_RESUME */
 
 /* A real hardware interrupt from the ISA cards (contract 6, 2026-12-25), for an
    ISA8888 with the small board that pulls the slot's INTA# from the ISA IRQs.
@@ -315,6 +316,18 @@ typedef struct IT8888_INFO
        LINE: something else holds the line active (Lines, the PIC's IRQ bits),
          which would hang the PC.  FORCE leaves this check out.
        MODE: Windows did not set the line up as level triggered, active low.
+   IRQ_ARM with IT8888_IRQ_GENERIC (contract 7): for a caller that brings its own
+     card driver, such as an emulator.  The handler knows nothing of the card
+     and never touches it: Windows switches the line off, WAIT_IRQ wakes, and
+     the line stays off until IRQ_RESUME.  So the caller's driver has the card
+     to itself in between.  Only Flags is used, ports and counts are 0.  DMA may
+     run at the same time.  The line must not be shared with another device:
+     the connect fails then.  Results: OK or MODE.
+   IRQ_RESUME: the card has been served, switch the line on again.  A card that
+     still asks interrupts again at once.  Any handle, no bus cycle.
+     ERROR_NOT_READY (21): not armed that way.
+     Nobody calls it for IT8888_IRQ_RESUME_MS: the line comes on by itself for
+     a moment (StillActive counts that), WAIT_IRQ stays signalled.
    IRQ_DISARM: card off, interrupt disconnected.
    IRQ_INFO: driver state only, any handle. */
 #define IOCTL_IT8888_IRQ_FIND \
@@ -327,6 +340,8 @@ typedef struct IT8888_INFO
   IT8888_IOCTL(0x866, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_IT8888_IRQ_INFO \
   IT8888_IOCTL(0x867, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_IT8888_IRQ_RESUME \
+  IT8888_IOCTL(0x868, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IT8888_IRQ_VERSION 2u
 #define IT8888_IRQ_GSI_MAX 1023u
 #define IT8888_IRQ_FIND_STEPS 8u
@@ -362,6 +377,8 @@ typedef struct IT8888_IRQ_SET
 #define IT8888_IRQ_OPS 6u
 #define IT8888_IRQ_ACK_STATUS 0x00000001u
 #define IT8888_IRQ_FORCE      0x00000002u
+#define IT8888_IRQ_GENERIC    0x00000004u /* alone: see IRQ_ARM */
+#define IT8888_IRQ_RESUME_MS  2000u
 #define IT8888_IRQ_ARM_OK   0u
 #define IT8888_IRQ_ARM_CARD 1u
 #define IT8888_IRQ_ARM_LINE 2u
@@ -375,7 +392,7 @@ typedef struct IT8888_IRQ_OP
 typedef struct IT8888_IRQ_ARM
 {
   uint32_t Version;
-  uint32_t Flags;         /* IT8888_IRQ_ACK_STATUS, IT8888_IRQ_FORCE */
+  uint32_t Flags;         /* IT8888_IRQ_ACK_STATUS and IT8888_IRQ_FORCE, or IT8888_IRQ_GENERIC */
   uint16_t StatusPort;
   uint8_t  StatusMask;
   uint8_t  AckCount;
@@ -404,7 +421,7 @@ typedef struct IT8888_IRQ_INFO
   uint32_t GivenGsi;
   uint32_t Count;         /* since the last ARM: interrupts from the card */
   uint32_t NotOurs;       /*   calls for another device on the line */
-  uint32_t StillActive;   /*   acknowledged, and the card still asked */
+  uint32_t StillActive;   /*   acknowledged, and the card still asked; GENERIC: no IRQ_RESUME in time */
   uint32_t Quieted;       /*   IT8888_IRQ_QUIET_* */
   uint32_t Bus;           /* as in IRQ_SET */
   uint32_t AskStatus;     /* NTSTATUS of adding it to the requirements */
@@ -775,7 +792,7 @@ typedef struct IT8888_ASPM
 
    IT8888_VERSION never grows (callers pass exactly its size); new fields
    take the Reserved words. */
-#define IT8888_CONTRACT_VERSION 6u
+#define IT8888_CONTRACT_VERSION 7u
 #define IT8888_CONTRACT_OLDEST  1u
 #define IOCTL_IT8888_GET_VERSION \
   IT8888_IOCTL(0x894, METHOD_BUFFERED, FILE_ANY_ACCESS)

@@ -29,7 +29,7 @@
    as DriverVer in it8888vdma.inf. */
 #define IT8888_DRIVER_VERSION_MAJOR 0
 #define IT8888_DRIVER_VERSION_MINOR 7
-#define IT8888_DRIVER_VERSION_PATCH 1
+#define IT8888_DRIVER_VERSION_PATCH 3
 #define IT8888_DRIVER_VERSION_BUILD 0
 
 #define IT8888_POOL_TAG '8tII'
@@ -70,7 +70,6 @@
  * IT8888_SAFE_VDMA16_FIX: shadow 8237 decode of channels 5/7 and D0h-DEh.
  * IT8888_SAFE_DPC_ONESHOT: the interrupt DPC auto-finish skips AUTOINIT arms
  *   (it would end a looping stream at its first block IRQ).
- * IT8888_SAFE_WAITIRQ_PARALLEL: WAIT_IRQ waits in a parallel queue.
  * IT8888_SAFE_NO_FREE_ARMED: DMA_FREE / DMA_ALLOC refused while armed or
  *   abandoned (STATUS_DEVICE_BUSY).
  * IT8888_SAFE_RULE6 (Part E): track card write -> card read -> gap before
@@ -108,9 +107,6 @@
 #endif
 #ifndef IT8888_SAFE_DPC_ONESHOT
 #define IT8888_SAFE_DPC_ONESHOT 1
-#endif
-#ifndef IT8888_SAFE_WAITIRQ_PARALLEL
-#define IT8888_SAFE_WAITIRQ_PARALLEL 1
 #endif
 #ifndef IT8888_SAFE_NO_FREE_ARMED
 #define IT8888_SAFE_NO_FREE_ARMED 1
@@ -239,7 +235,7 @@ typedef struct _IT8888_CFGLOCK_STATE
 /* The hardware interrupt (irq.c). */
 typedef struct _IT8888_IRQ_STATE_DATA
 {
-  BOOLEAN Have;                 /* connected, or about to be: Irql is valid */
+  BOOLEAN Have;                 /* connected, or about to be: Irql is valid.  Not in generic mode */
   KIRQL Irql;
   ULONG RawVector;              /* the interrupt number */
   ULONG Entry;                  /* how Windows set the line up (I/O APIC), 0 = not known */
@@ -251,6 +247,10 @@ typedef struct _IT8888_IRQ_STATE_DATA
   ULONG Run, StillRun;          /* calls in a row: not ours, still active */
   LONGLONG RunStart, LastQpc;
   ULONG NotOurs, StillActive, Quieted;
+  BOOLEAN Generic;              /* IT8888_IRQ_GENERIC: the handler waits for Resume */
+  volatile LONG Waiting;        /*   told the caller, no IRQ_RESUME yet */
+  volatile LONG Stop;           /*   being disconnected: do not wait */
+  KEVENT Resume;
 } IT8888_IRQ_STATE_DATA;
 
 typedef struct _DEVICE_CONTEXT
@@ -297,7 +297,6 @@ typedef struct _DEVICE_CONTEXT
                                    "ChannelAllowMask" in Device Parameters, default
                                    IT8888_DDMA_CHANNEL_ALLOW); channel 4 is never allowed */
   ULONG RefusedFreeArmed;
-  WDFQUEUE WaitQueue;           /* IT8888_SAFE_WAITIRQ_PARALLEL */
   /* Part E (IT8888_SAFE_RULE6 / IT8888_SAFE_SLOW_LATCH).  Modes and counters
      in GET_SAFETY's layout.  Written from the sequential queue (PASSIVE) and,
      for the timing counters only, from the interrupt DPC: the counters are
@@ -329,7 +328,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DEVICE_FILE_CREATE It8888EvtFileCreate;
 EVT_WDF_FILE_CLEANUP It8888EvtFileCleanup;
-EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL It8888EvtIoWaitIrq;
+EVT_WDF_IO_IN_CALLER_CONTEXT It8888EvtIoInCallerContext;
 ULONG It8888SafeFeatures(VOID);
 VOID It8888GetState(PDEVICE_CONTEXT ctx, WDFFILEOBJECT caller, PIT8888_STATE st);
 BOOLEAN It8888ClaimOwner(PDEVICE_CONTEXT ctx, WDFFILEOBJECT f);
@@ -357,6 +356,7 @@ VOID It8888IrqFind(PDEVICE_CONTEXT ctx, PIT8888_IRQ_FIND io);
 NTSTATUS It8888IrqSet(PDEVICE_CONTEXT ctx, PIT8888_IRQ_SET io);
 NTSTATUS It8888IrqArm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT file, PIT8888_IRQ_ARM io);
 VOID It8888IrqDisarm(PDEVICE_CONTEXT ctx, WDFFILEOBJECT owner, BOOLEAN touchCard);
+NTSTATUS It8888IrqResume(PDEVICE_CONTEXT ctx);
 VOID It8888IrqGet(PDEVICE_CONTEXT ctx, PIT8888_IRQ_INFO out);
 /* around one port access: the handler stays out */
 KIRQL It8888IrqHold(PDEVICE_CONTEXT ctx, PBOOLEAN held);

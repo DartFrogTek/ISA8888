@@ -100,6 +100,22 @@ int isa8888_win32_driver_version(const isa8888_backend *be, char *buf, size_t n)
    slot's root bus.  A driver without IT8888_FEATURE_ALIAS gives 8000h.
    0 = filled, -1 = not open / not Windows / the query failed. */
 int isa8888_win32_alias(const isa8888_backend *be, uint16_t *alias);
+/* A real interrupt from the card, for a guest's own card driver (contract 7,
+   IT8888_IRQ_GENERIC).  The driver never touches the card for it, so it goes
+   with DMA and with card = ne2k's no-config rule.  Needs `it8888ctl irq on`.
+   open connects it (0 = connected, else -1 and `err` says why).  wait: 1 = the
+   card asked and its line is off now, 0 = not within ms, -1 = the driver does
+   not answer.  resume: the guest has served the card, the line comes on again.
+   wait and resume have a handle of their own: one thread for the two, any
+   thread but the one that is in a card access.  close: after that thread has
+   ended, before isa8888_win32_close. */
+typedef struct isa8888_win32_irq isa8888_win32_irq;
+int isa8888_win32_irq_open(isa8888_backend *be, isa8888_win32_irq **irq, unsigned *number, char *err, size_t errlen);
+int isa8888_win32_irq_wait(isa8888_win32_irq *irq, unsigned ms);
+int isa8888_win32_irq_resume(isa8888_win32_irq *irq);
+/* late: the line waited 2 s or more for resume. */
+int isa8888_win32_irq_count(isa8888_win32_irq *irq, uint32_t *count, uint32_t *late);
+void isa8888_win32_irq_close(isa8888_backend *be, isa8888_win32_irq *irq);
 
 #ifdef __cplusplus
 }

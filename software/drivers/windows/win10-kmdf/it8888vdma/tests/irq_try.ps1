@@ -2,7 +2,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File .\irq_try.ps1            show only, changes nothing
 #   powershell -ExecutionPolicy Bypass -File .\irq_try.ps1 -On        find the number and get it from Windows, through a small second device
-#   powershell -ExecutionPolicy Bypass -File .\irq_try.ps1 -Test      card setup, then real interrupts from the cards
+#   powershell -ExecutionPolicy Bypass -File .\irq_try.ps1 -Test      card setup, then real interrupts from the cards, served by the driver, then as DOSBox-X does it
 #   powershell -ExecutionPolicy Bypass -File .\irq_try.ps1 -Off       give it back and remove that device (administrator)
 #
 # SAVE YOUR WORK before -On and -Test.  If Windows stops with a blue screen
@@ -63,6 +63,8 @@ elseif ($Test) {
     if ($rc -ne 0) { Say 'IRQ TRY: the card setup failed'; exit 1 }
     Invoke-Ctl @('irq', 'test', "n=$Count")
     $result = $rc
+    # the same again as DOSBox-X uses it: the driver only switches the line off and on
+    if ($result -eq 0) { Invoke-Ctl @('irq', 'test', "n=$Count", 'generic'); $result = $rc }
     if ($result -ne 0) { Invoke-Ctl @('trace') }
     $script:rc = $result
 }

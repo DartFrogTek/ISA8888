@@ -99,6 +99,19 @@ Passed on the M93p on 2026-12-23, behind the ASM1083, with an Edimax EN-2000PXA 
 - Network accesses wait for the end of a PicoGUS upload, and are at least 20 us apart while a floppy track comes in.
 - In a conf file: `net = true`, with `net base` (default 300) and `net irq` (default 3), next to `card = gus` and `floppy = true` (or `video = true`).
 
+### A real interrupt
+
+For an ISA8888 with the small board that pulls the slot's INTA# from the ISA IRQs. It needs driver 0.7.3. Passed on the M93p on 2026-12-25 with an NE2000 (`dev_ne2k.ps1 -HwIrq -Internet`: 252 interrupts, all served, 0.43 ms on average until DOS's IRQ). `card = generic` is tested in simulation only.
+
+1. Once: `irq_try.ps1 -On` in `it8888vdma\tests`, from an administrator PowerShell. Again after a driver reinstall.
+2. `dev_ne2k.ps1 -HwIrq`, or `hardware irq = true` in a conf file with `card = ne2k` or `card = generic`. `irq` is the guest's IRQ.
+
+- The card raises the IRQ in DOS itself. DOSBox-X does not poll it.
+- Nothing in this knows the card. The driver switches the interrupt line off when a card asks, and on again when DOS has finished its interrupt routine. If the card still asks, DOS gets another IRQ.
+- One card per ISA8888 for now: all ISA IRQs share one wire, so DOSBox-X could not tell which card asked. Other cards may stay fitted if they do not hold their IRQ.
+- If the driver has no interrupt, the log says why. The NE2000 is then polled as before, and a `generic` card has no IRQ.
+- When DOSBox-X closes, the log counts the interrupts and how long they took to reach DOS.
+
 ### A 16-bit NE2000 in an 8-bit slot
 
 A Realtek RTL8019 type card checks the slot width at reset. In an 8-bit slot it moves only bytes and has 8 KB of buffer RAM instead of 16 KB. DOS packet drivers expect a 16-bit card, so the bridge shows them one: it moves each word as two bytes and keeps the receive ring inside the 8 KB. `ne2k bus = auto` (the default) finds the width from the card's PROM; `8` and `16` set it by hand. Passed on the M93p on 2026-12-23 with DHCP, the pings above and a TELNET session to telehack.com (`dev_ne2k.ps1 -Internet`).
@@ -132,7 +145,7 @@ ems = false
 - Every other guest access is one driver call, so a program that runs from the card's RAM is slow.
 - `boot card = true` starts the guest from the card's BIOS (its INT 19h) in place of DOSBox-X's own DOS.
 - If the memory cannot be used, the log says why and the ports still work.
-- The card's IRQ does not reach the guest with `card = generic`.
+- The card's IRQ does not reach the guest with `card = generic`, unless `hardware irq = true` ([above](#a-real-interrupt)).
 - A VGA card has its own setting, `card = vga`, below.
 
 ## A PicoMEM
