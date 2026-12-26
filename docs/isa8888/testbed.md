@@ -193,10 +193,10 @@ The Jaton Communicator V.90 takes COM1 with jumpers on pins 5, 7 and 11, COM2 wi
 `it8888ctl modem-sound` tries the sound of a voice modem. **The speaker half passed on the M93p on 2026-12-26** with the Jaton: the beep, and four notes that took 2.05 s without running dry. The microphone works in 16 bits only: in its 8-bit format the chip cuts the samples off and gives noise. So the test records in 16 bits, which passed with a wireless microphone. Plug speakers or headphones into the speaker jack, with the volume low, and a microphone into the other one. No phone line is needed: the modem stays on hook.
 
 ```powershell
-.\it8888ctl.exe modem-sound       # a beep, four notes, then 5 seconds of recording, played back
+.\it8888ctl.exe modem-sound       # a beep, four notes, then 5 seconds of recording, played back at two levels
 ```
 
-It also saves the recording as `modem-mic.wav` in the current folder. `modem-sound 10` records 10 seconds. The modem gets its samples through the serial port (8000 Hz, 8 bits to the speaker and 16 from the microphone), so it needs no DMA channel. It has no Sound Blaster registers, so DOS games cannot use it as a sound card.
+It also saves the recording as `modem-mic.wav` in the current folder. `modem-sound 10` records 10 seconds. The modem gets its samples through the serial port (8000 Hz; unsigned 8-bit samples to the speaker, signed 16-bit ones from the microphone), so it needs no DMA channel. It has no Sound Blaster registers, so DOS games cannot use it as a sound card.
 
 ## Recovery without a power-off
 

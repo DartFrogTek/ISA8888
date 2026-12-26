@@ -9235,8 +9235,8 @@ static int cmd_modem_test(HANDLE h, int ac, char **av) {
 /* ---- modem-sound (2026-12-26): the speaker and microphone jacks of a voice modem ----
    Voice mode (IS-101) as in the CL-MD56XX Programmer's Guide v0.7, chapter 6: the samples go
    through the serial port, between CONNECT and <DLE><ETX>; no DMA.  It uses +VLS=0, 4 (speaker)
-   and 6 (microphone) only: the modem stays off the phone line.  LIN1 is 8-bit signed PCM, LIN2
-   16-bit signed, low byte first (the guide says unsigned). */
+   and 6 (microphone) only: the modem stays off the phone line.  It plays
+   LIN1 (8 bits) and records LIN2 (16 bits, signed, low byte first): see md_play and below. */
 #define MD_RATE 8000
 #define MD_DLE  0x10
 #define MD_ETX  0x03
@@ -9253,7 +9253,9 @@ static int md_back(md_ctx *m, unsigned ms) {
   }
   return 0;
 }
-/* play n samples.  Up to 16 bytes at a time while the modem has CTS on and its transmit FIFO is empty. */
+/* play n samples: 8 bits, unsigned.  The CL-MD56xx takes the 8-bit format like that, whatever the
+   guide says (signed ones sound badly distorted), and it plays the 16-bit format as 8-bit too:
+   32000 bytes took 4.1 s in place of 2 (2026-12-26).  Up to 16 bytes at a time while the modem has CTS on and its transmit FIFO is empty. */
 static int md_play(md_ctx *m, const int8_t *pcm, uint32_t n, md_events *ev) {
   const int burst = (md_r(m, 2) & 0xC0) == 0xC0 ? 16 : 1;
   uint64_t end;
@@ -9321,6 +9323,7 @@ static long md_record(md_ctx *m, int8_t *pcm, uint32_t n, md_events *ev) {
   return md_back(m, 2000) ? (long)i : -1;
 }
 static int md_s16(const int8_t *p, uint32_t i) { return (int16_t)((uint8_t)p[2 * i] | (unsigned)(uint8_t)p[2 * i + 1] << 8); }
+static void md_put16(int8_t *p, uint32_t i, int v) { p[2 * i] = (int8_t)(uint8_t)(v & 255); p[2 * i + 1] = (int8_t)(uint8_t)((unsigned)v >> 8 & 255); }
 /* No loop over the four bytes: Visual Studio 2022 17.13 made SSE code of it that shifts one of
    the values with psrld in place of vpsrlvd, and the length came out as 0 (2026-12-26). */
 static void md_put32(uint8_t *p, uint32_t v) {
@@ -9350,7 +9353,7 @@ static int cmd_modem_sound(HANDLE h, int ac, char **av) {
   uint32_t port = 0, sec = 5, n, i;
   long got = 0;
   int k, ok, beep = 0, played = 0, pcm_ok = 0, bad = ac > 4, prio;
-  int8_t *pcm;
+  int8_t *pcm, *out;
   uint64_t t;
   for (k = 2; k < ac && !bad; ++k) {
     uint32_t v = u32(av[k]);
@@ -9366,9 +9369,9 @@ static int cmd_modem_sound(HANDLE h, int ac, char **av) {
     return 2;
   }
   if ((k = md_find(h, port, &m)) != 0) return k;
-  n = MD_RATE * 2 * sec;                    /* 16-bit samples; the notes need 2 seconds of 8-bit ones */
-  if (n < MD_RATE * 2u) n = MD_RATE * 2u;
-  if ((pcm = (int8_t *)calloc(n, 1)) == NULL) { puts("RESULT: NOT STARTED: no memory"); return 2; }
+  n = MD_RATE * (sec > 2 ? sec : 2);        /* the notes need 2 seconds */
+  if ((pcm = (int8_t *)calloc(n, 3)) == NULL) { puts("RESULT: NOT STARTED: no memory"); return 2; }
+  out = pcm + 2 * n;                        /* 16-bit samples from the microphone, then 8-bit ones for the speaker */
   memset(&ev, 0, sizeof(ev));
   /* 115200 bit/s, 8 bits, no interrupts, FIFOs on if it has them, DTR and RTS */
   md_w(&m, 3, 0x83); md_w(&m, 0, 1); md_w(&m, 1, 0); md_w(&m, 3, 0x03); md_w(&m, 1, 0); md_w(&m, 2, 0x07); md_w(&m, 4, 0x03);
@@ -9401,10 +9404,10 @@ static int cmd_modem_sound(HANDLE h, int ac, char **av) {
       for (i = 0; i < MD_RATE * 2; ++i) {   /* triangle waves, each note fading out */
         const uint32_t q = i % (MD_RATE / 2), ph = q * (uint32_t)note[i / (MD_RATE / 2)] % MD_RATE;
         const int tri = ph < MD_RATE / 2 ? (int)ph * 4 - MD_RATE : MD_RATE * 3 - (int)ph * 4;
-        pcm[i] = (int8_t)(tri * 80 / MD_RATE * (int)(MD_RATE / 2 - q) / (MD_RATE / 2));
+        out[i] = (int8_t)(uint8_t)(128 + tri * 80 / MD_RATE * (int)(MD_RATE / 2 - q) / (MD_RATE / 2));
       }
       t = su_now_us(NULL);
-      played = md_play(&m, pcm, MD_RATE * 2, &ev);
+      played = md_play(&m, out, MD_RATE * 2, &ev);
       printf("  %s after %u ms (2000 expected), ran dry %u times\n", played ? "done" : "FAILED", (unsigned)((su_now_us(NULL) - t) / 1000), ev.under);
     }
     if (pcm_ok && !m.bad && md_ask(&m, "AT+VLS=6", 1500)) {
@@ -9429,19 +9432,19 @@ static int cmd_modem_sound(HANDLE h, int ac, char **av) {
         printf("  %ld samples in %u ms, lost data %u times, loudest %d of 32767%s\n", got, (unsigned)((su_now_us(NULL) - t) / 1000), ev.over, peak,
                clip > got / 100 ? ": too loud, turn the microphone down" : peak < 1000 ? ": very quiet. Is the microphone on, and in the right jack?" : "");
         puts(md_wav("modem-mic.wav", pcm, (uint32_t)got) ? "  saved as modem-mic.wav (16 bits)" : "  could not write modem-mic.wav");
-        /* back to 8 bits for the speaker, louder if it is quiet, but no more than about 13 times.
-           Peaks at 100 sounded distorted from the Jaton's jack, the recording itself did not */
         if (peak < 1000) peak = 1000;
-        for (i = 0; i < (uint32_t)got; ++i) {
-          int v = i < MD_START ? 0 : (md_s16(pcm, i) - mean) * 50 / peak;
-          pcm[i] = (int8_t)(v > 127 ? 127 : v < -127 ? -127 : v);
-        }
-        if (md_ask(&m, lin1[pcm_ok - 1], 1500) && md_ask(&m, "AT+VLS=4", 1500)) {
-          puts("speaker: the recording");
-          ev.under = 0;
-          k = md_play(&m, pcm, (uint32_t)got, &ev);
-          printf("  %s, ran dry %u times\n", k ? "done" : "FAILED", ev.under);
-          if (!k) played = 0;
+        for (i = 0; i < (uint32_t)got; ++i) md_put16(pcm, i, i < MD_START ? 0 : (md_s16(pcm, i) - mean) * 120 / peak);
+        if (md_ask(&m, "AT+VLS=4", 1500) && md_ask(&m, lin1[pcm_ok - 1], 1500)) {
+          for (k = 0; k < 2; ++k) {             /* first at half level, then at full level */
+            for (i = 0; i < (uint32_t)got; ++i) out[i] = (int8_t)(uint8_t)(128 + md_s16(pcm, i) / (k ? 1 : 2));
+            Sleep(700);
+            printf("speaker: your recording at %s level\n", k ? "full" : "half");
+            fflush(stdout);
+            ev.under = 0;
+            t = su_now_us(NULL);
+            if (!md_play(&m, out, (uint32_t)got, &ev)) played = 0;
+            printf("  %s after %u ms, ran dry %u times\n", played ? "done" : "FAILED", (unsigned)((su_now_us(NULL) - t) / 1000), ev.under);
+          }
         }
       } else puts("  FAILED");
     }
@@ -9455,7 +9458,7 @@ static int cmd_modem_sound(HANDLE h, int ac, char **av) {
   if (m.bad) return md_stopped();
   printf("beep: %s; samples to the speaker: %s; microphone: %s\n", beep ? "ok" : "no", played ? "ok" : "no", got > MD_START ? "ok" : "no");
   ok = beep && played && got > MD_START;
-  puts(ok ? "RESULT: PASS: all steps ran. Did you hear the beep, the notes and your recording?" : "RESULT: FAIL: a step did not work (lines above)");
+  puts(ok ? "RESULT: PASS: all steps ran. Did the notes and your recording sound clean?" : "RESULT: FAIL: a step did not work (lines above)");
   return ok ? 0 : 1;
 }
 /* the core on the driver, with memory; 0 = open */

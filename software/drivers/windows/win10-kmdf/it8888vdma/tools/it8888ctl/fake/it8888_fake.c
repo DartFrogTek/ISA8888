@@ -346,7 +346,7 @@ static int fk_pnp_port(uint16_t port, uint8_t *v, int write) {
   return 1;
 }
 /* IT8888_FAKE_MODEM=<ISA port in hex>: a serial port with a modem that answers AT commands.
-   In voice mode it plays (AT+VTX, a 512-byte buffer that empties at 8000 bytes a second) and
+   In voice mode it plays (AT+VTX, a 512-byte buffer that empties at 8000 bytes a second in every format) and
    records (AT+VRX, a 500 Hz tone; in 8 bits only 127 and -128, as the
    Jaton's CL-MD56xx does).  IT8888_FAKE_MODEM_NOVOICE=1: data modem only. */
 static struct { int mode, voice, dle, over; double t0, level; unsigned long got, sent; } fk_v;   /* mode 1 = plays, 2 = records */
@@ -372,7 +372,7 @@ static int fk_modem(uint16_t port, uint8_t *v, int write) {
       fk_play_run();
       if (fk_v.dle) {
         fk_v.dle = 0;
-        if (*v == 3) { fprintf(stderr, "fake modem: played %lu samples\n", fk_v.got); fk_v.mode = 0; at = 0; n = (size_t)snprintf(out, sizeof(out), "\r\nVCON\r\n"); return 1; }
+        if (*v == 3) { fprintf(stderr, "fake modem: played %lu bytes\n", fk_v.got); fk_v.mode = 0; at = 0; n = (size_t)snprintf(out, sizeof(out), "\r\nVCON\r\n"); return 1; }
         if (*v != 0x10) return 1;
       } else if (*v == 0x10) { fk_v.dle = 1; return 1; }
       ++fk_v.got; fk_v.level += 1;
