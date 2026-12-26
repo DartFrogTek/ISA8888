@@ -13,6 +13,8 @@ struct isa8888_dosfront {
   int busy;     /* inside the bridge */
   int pending;  /* the card asks for its interrupt */
   int in_irq;   /* the game's handler is running */
+  unsigned again;  /* rounds that left the card asking: 0 = quiet */
+  uint32_t next;   /* then not before this tick */
   isa8888_dosfront_stats st;
 };
 
@@ -274,23 +276,23 @@ void isa8888_dosfront_out(isa8888_dosfront *f, uint16_t port, unsigned width, ui
   f->busy = 0;
 }
 
-void isa8888_dosfront_tick(isa8888_dosfront *f)
+/* What is pending goes to the game's handler. */
+static void give(isa8888_dosfront *f)
 {
-  unsigned n;
-  ++f->st.ticks;
-  if (f->busy) {
-    ++f->st.busy_ticks;
-    return;
-  }
-  f->busy = 1;
-  isa8888_tick(f->br);
-  f->busy = 0;
+  unsigned n, most;
   if (f->cfg.irq < 0 || f->in_irq)
     return;
   /* After a handler the card is asked again: with several voices the next
      event is often there already.  A few times at most, so a handler that
-     does not acknowledge its card cannot hold the PC. */
-  for (n = 0; f->pending && n < 4u; ++n) {
+     does not acknowledge its card cannot hold the PC.  If the card still asks
+     then, it is let alone for a while, longer each time: on a real ISA bus the
+     line that stays up would be no interrupt at all.  Doom's sound library
+     leaves an event like that for seconds, and its game stood nearly still
+     with a call at each tick (simulation, 2026-12-26). */
+  if (f->pending && f->again && (int32_t)(f->next - f->st.ticks) > 0)
+    return;
+  most = f->again > 1u ? 1u : 4u;
+  for (n = 0; f->pending && n < most; ++n) {
     if (!f->env.irq_open(f->env.ctx, (unsigned)f->cfg.irq)) {
       ++f->st.irq_waits;
       return;
@@ -306,6 +308,57 @@ void isa8888_dosfront_tick(isa8888_dosfront *f)
     isa8888_poll_irq(f->br);
     f->busy = 0;
   }
+  if (!f->pending) {
+    f->again = 0;
+  } else if (n) {
+    if (f->again < 5u)
+      ++f->again;
+    else
+      ++f->st.irq_stays;
+    f->next = f->st.ticks + (1u << (f->again - 1u));
+  }
+}
+
+void isa8888_dosfront_tick(isa8888_dosfront *f)
+{
+  ++f->st.ticks;
+  if (f->busy) {
+    ++f->st.busy_ticks;
+    return;
+  }
+  f->busy = 1;
+  isa8888_tick(f->br);
+  f->busy = 0;
+  give(f);
+}
+
+int isa8888_dosfront_look(isa8888_dosfront *f)
+{
+  int r;
+  if (f->busy || f->in_irq)
+    return 2;
+  f->busy = 1;
+  r = isa8888_irq_look(f->br);
+  f->busy = 0;
+  return r;
+}
+
+int isa8888_dosfront_wire(isa8888_dosfront *f, int *asked)
+{
+  unsigned n;
+  for (n = 0; n < 4u; ++n) {
+    int r = isa8888_dosfront_look(f);
+    if (r == 1)
+      *asked = 1;
+    else if (r == 2)
+      return 1;
+    give(f);
+    if (f->pending)
+      return 1;
+    if (r != 1)
+      return 0;
+  }
+  return 1;
 }
 
 isa8888_bridge *isa8888_dosfront_bridge(isa8888_dosfront *f) { return f->br; }

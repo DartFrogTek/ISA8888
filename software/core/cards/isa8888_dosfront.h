@@ -53,6 +53,7 @@ typedef struct isa8888_dosfront_stats {
   uint32_t irqs;          /* handler calls */
   uint32_t irq_waits;     /* ticks on which an interrupt could not be given */
   uint32_t reentered;     /* accesses that came during another one: refused (must be 0) */
+  uint32_t irq_stays;     /* handler calls that left the card asking, after five rounds of that */
 } isa8888_dosfront_stats;
 
 /* cfg as for isa8888_create; its ranges are the ports to catch.  NULL when
@@ -72,6 +73,15 @@ void isa8888_dosfront_out(isa8888_dosfront *f, uint16_t port, unsigned width, ui
 /* About every millisecond, from a timer interrupt already acknowledged at
    the PIC.  Runs the bridge's tick and gives the game its interrupt. */
 void isa8888_dosfront_tick(isa8888_dosfront *f);
+
+/* The card's real interrupt (after isa8888_set_irq_line(bridge, 2)): it came,
+   and the caller has switched the line off.  Gives the game its interrupt for
+   as long as the card asks.  0 = the card is quiet: the line can come on
+   again.  1 = not yet, call again at the next tick: an upload has the card, or
+   the game cannot take the interrupt.  *asked = the card did ask. */
+int isa8888_dosfront_wire(isa8888_dosfront *f, int *asked);
+/* One look at the card with the line on (isa8888_irq_look, 2 = not now). */
+int isa8888_dosfront_look(isa8888_dosfront *f);
 
 isa8888_bridge *isa8888_dosfront_bridge(isa8888_dosfront *f);
 void isa8888_dosfront_get_stats(const isa8888_dosfront *f, isa8888_dosfront_stats *st);

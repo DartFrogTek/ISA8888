@@ -209,7 +209,7 @@ struct isa8888_bridge {
   uint16_t gus_r42, gus_r43, gus_r44; /* guest's DMA start / DRAM address regs */
   uint8_t gus_serviced;     /* guest touched the IRQ sources since the last raise (irq_line: 1 + the looks since) */
   uint8_t gus_4c;           /* the guest's last 4Ch: bit 2 = the card's interrupt on */
-  int irq_line;             /* the card's real interrupt is used: no status polls by the ticks */
+  int irq_line;             /* the card's real interrupt is used: no status polls by the ticks (isa8888_set_irq_line) */
   uint8_t gus_voice;        /* guest's voice select (2x2), for the IRQ trace */
   uint64_t gus_vtrace_t;     /* real time of the last traced voice control write */
   uint8_t gus_wlo, gus_rlo;  /* irq trace: last data-low byte written / read (16-bit regs) */
@@ -889,7 +889,7 @@ static void gus_update_irq(isa8888_bridge *br, uint8_t status) {
      pending.  The bridge only sees the status every poll, so it cannot see
      the status drop to 0 between two events: a guest service is the cue. */
   int again = br->gus_serviced;
-  if (br->irq_line && again) {
+  if (br->irq_line == 1 && again) {
     /* the looks come every 0.2 ms: the handler may still be at it */
     again = br->gus_serviced > 4;
     if (!again)

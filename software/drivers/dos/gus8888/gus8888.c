@@ -8,13 +8,20 @@
  *   gus8888 /s              what it did so far
  *   gus8888 /k=30,44,15     in 30 seconds, type these keys (scan codes, hex)
  *                           into the game: a test ends it that way
+ *   gus8888 /g=5,60,44,15   play: from 5 to 60 seconds run forward and fire,
+ *                           then type these keys
+ *   gus8888 /g=5,60,44,15+1C,1C   before that, type the keys behind the +
+ *                           (through a menu); -02 at the end: this one too in
+ *                           every round (a weapon that is safe near a wall)
  *   gus8888 /c=DOOM         one line, PASS or FAIL, on what it did since the
  *                           last /k or /c
+ *   gus8888 /p              load it, and do not use the card's real interrupt
  *
  * A game talks to a GUS at 240h, to the PC's DMA chip, and waits for IRQ 5.
  * The card is at 8240h, its DMA goes through the IT8888, and its interrupt
- * line is not connected.  This program sits between: it catches the port
- * accesses and gives the game the interrupt.
+ * comes on a PCI line, if the small interrupt board is on the ISA8888 at all.
+ * This program sits between: it catches the port accesses and gives the game
+ * the interrupt.
  *
  *   protected-mode games: HDPMI32i calls us for a caught port (its vendor
  *                         API, functions 6, 8 and 9);
@@ -26,6 +33,8 @@
  *
  * The time comes from the clock chip's periodic interrupt (IRQ 8, 1024 a
  * second), which games leave alone, and from the CPU's time stamp counter.
+ * With the interrupt board the card is asked when its real interrupt comes, else
+ * at each of these ticks.
  *
  * Everything here runs with interrupts off, on stacks of gus_pm.asm.  One bus
  * access of 20 ms or more stops all card access until the PC is powered off.
@@ -82,6 +91,12 @@ typedef struct gus_status {
   u32 pio;                      /* uploads by the CPU */
   u32 woken;                    /* times the clock's interrupt had stopped */
   u8 woke[8];                   /* what was found the first time: wake_clock() */
+  u8 w_irq, w_pirq, w_was, w_given_up; /* the card's real interrupt: IRQ (0 = not used), PIRQ 1-8, its old IRQ */
+  u32 play;                     /* clock ticks of playing left, once key_wait is over (/g) */
+  u8 n_first, first_pos;        /* keys before playing: the last n_first of key[], behind the n_keys */
+  u8 each, pad2;                /* a key for every round of playing, 0 = none */
+  u16 freed;                    /* times the timer was in service for good: timer_free() */
+  u32 w_came, w_nobody, w_missed, m_wire; /* it came; the card had nothing; the card asked and it did not come */
   char last[80];                /* the last warning */
 } gus_status;
 
@@ -112,7 +127,7 @@ typedef struct rm_regs {
 
 typedef struct pm_regs { u32 eax, ebx, ecx, edx, esi, edi, cf; } pm_regs;
 
-extern void trap_in(void), trap_out(void), cli(void), int_rtc(void), rm_port(void);
+extern void trap_in(void), trap_out(void), cli(void), int_rtc(void), int_wire(void), rm_port(void);
 extern void call_vector(u32 off, u32 sel);
 extern void hdpmi_call(pm_regs *r);
 extern void co_switch(u32 *save, u32 to);
@@ -611,7 +626,9 @@ static void f_irq_call(void *c, unsigned irq)
   g_bx = vec_of(irq);
   dpmi_();
   if (!g_cf) {
-    int inside = level && !in_call;
+    /* The timer waits, or its handler could come inside this one: a tick in
+       there does not see how deep it is, the stack is ours. */
+    int inside = !in_call;
     if (inside)
       hold(HOLD_CALL);
     in_call++;
@@ -902,6 +919,61 @@ static u32 key_vec0[4];               /* protected-mode vectors 9 and 8 with no 
 static int key_there;
 static u8 key_code;
 
+/* /g: these keys, over and over.  Forward and run stay down, the others are
+   let go now and then: a pistol wants that, turning gets it off a wall, and
+   Space opens doors and starts again after a death. */
+static const struct { u16 ms; u8 code; } moves[] = {
+  {0, 0x48}, {50, 0x36}, {100, 0x1D}, {500, 0xFE}, {700, 0xFD}, {1300, 0x9D}, {1400, 0x39}, {1500, 0xB9}, {1600, 0x1D},
+  {2000, 0xFE}, {2200, 0xFD}, {2600, 0x4D}, {3000, 0xCD}, {3100, 0x9D}, {3200, 0xFF}
+};
+static const u8 let_go[] = {0x9D, 0xB9, 0xCD, 0xB6, 0xC8};
+
+static void type_code(u8 code)
+{
+  key_code = code;
+  key_there = 1;
+  f_irq_call(NULL, 1);
+  key_there = 0;
+  lo->st.keys_sent++;
+}
+
+/* n ticks later; one key at most.  At the end all keys go up. */
+static void play_tick(gus_status *s, u32 n)
+{
+  static u32 at;                      /* us into the round */
+  static u8 pos, up;
+  if (s->first_pos < s->n_first * 2u) {
+    u8 code = s->key[s->n_keys + (s->first_pos >> 1)];
+    type_code((s->first_pos & 1u) ? (u8)(code | 0x80u) : code);
+    s->key_wait = (s->first_pos++ & 1u) ? TICK_HZ * 2u : TICK_HZ / 2u;
+    at = pos = up = 0;
+    return;
+  }
+  if (s->play > 1u) {
+    if (!s->keys_sent)
+      at = pos = up = 0;
+    s->play = s->play > n + 1u ? s->play - n : 1u;
+    at += n * RTC_US;
+    if (at >= moves[pos].ms * 1000u) {
+      if (moves[pos].code == 0xFF)
+        at = pos = 0;
+      else {
+        u8 code = moves[pos++].code;
+        if (code < 0xFDu)
+          type_code(code);
+        else if (s->each)
+          type_code(code == 0xFEu ? s->each : (u8)(s->each | 0x80u));
+      }
+    }
+    return;
+  }
+  type_code(let_go[up]);
+  if (++up == sizeof let_go) {
+    s->play = 0;
+    s->key_wait = TICK_HZ;
+  }
+}
+
 static void keys_tick(void)
 {
   gus_status *s = &lo->st;
@@ -920,12 +992,12 @@ static void keys_tick(void)
   dpmi_();
   if (g_cf || (g_dx == key_vec0[0] && (g_cx & 0xFFFFu) == key_vec0[1]) || !f_irq_open(NULL, 1))
     return;
+  if (s->play) {
+    play_tick(s, n);
+    return;
+  }
   code = s->key[s->key_pos >> 1];
-  key_code = (s->key_pos & 1u) ? (u8)(code | 0x80u) : code; /* pressed, then let go */
-  key_there = 1;
-  f_irq_call(NULL, 1);
-  key_there = 0;
-  s->keys_sent++;
+  type_code((s->key_pos & 1u) ? (u8)(code | 0x80u) : code); /* pressed, then let go */
   s->key_wait = (s->key_pos & 1u) ? TICK_HZ * 3u / 4u : TICK_HZ * 3u / 10u;
   if (++s->key_pos >= s->n_keys * 2u) {
     s->key_pos = 0;
@@ -1145,6 +1217,7 @@ static void clock_ack(void)
   (void)cmos_rd(0x0C);
 }
 
+static void timer_last(void);
 static void rtc_on(void)
 {
   cmos_wr(0x8A, (u8)((cmos_rd(0x8A) & 0xF0u) | 6u)); /* 1024 Hz, the usual setting */
@@ -1152,6 +1225,7 @@ static void rtc_on(void)
   clock_ack();
   out8(0xA1, (u8)(in8(0xA1) & ~1u));
   out8(0x21, (u8)(in8(0x21) & ~4u));
+  timer_last();
 }
 
 /* Seen on the M93p once (2026-12-25), 31 seconds into a game: no more ticks,
@@ -1168,6 +1242,35 @@ static u8 pic_rd(u32 port, u8 what)
   v = in8(port);
   out8(port, 0x0A);
   return v;
+}
+
+/* DMX again: the handler at its limit (the fourth inside each other) neither
+   tells the controller at the start nor at the end, so the timer stays in
+   service for good, and with the usual priorities that shuts out every other
+   interrupt.  The holding above makes that rare, not impossible: on another
+   stack the depth is not known.  So the timer and the keyboard come last here:
+   the clock chip and the card still get in, and a tick ends what no handler is
+   going to end. */
+static void timer_last(void) { out8(0x20, 0xC1); }
+
+static void timer_free(int at_base, u32 now)
+{
+  static u32 since, seen;
+  static int in;
+  if (!(pic_rd(0x20, 0x0B) & 1u)) {
+    in = 0;
+    return;
+  }
+  if (!in || now - seen > 20000u) {
+    in = 1;
+    since = now;
+  }
+  seen = now;
+  if (now - since < (at_base ? 3000u : 50000u))
+    return;
+  out8(0x20, 0x60);
+  in = 0;
+  lo->st.freed++;
 }
 
 static void wake_clock(void)
@@ -1202,6 +1305,342 @@ static void wake_clock(void)
       s->woke[i] = w[i];
   tick_at = now;
   tick_len = 0;
+}
+
+/* ---- the card's real interrupt ----
+
+   The small board on the ISA8888 pulls the slot's INTA# when the card raises
+   its IRQ.  The PC's chipset takes that line to an IRQ of the PC, and on the
+   M93p that is IRQ 5, the one games use for the card themselves.  So it is
+   moved to another one, and the game's handler is still called from here only.
+
+   The line is level triggered: it stays active until the game's handler has
+   served the card.  So it is switched off at the interrupt controller when it
+   comes, and on again when the card is quiet.  Meanwhile, and for all that is
+   not an interrupt of the card (the end of an upload), the ticks go on. */
+
+#define WIRE_AGAIN_US 5000u           /* on for less than this: the same one again */
+#define WIRE_HOLD_US  1000u           /* it came and the card has nothing: off for this, */
+#define WIRE_HOLD_MAX 64000u          /* up to this if that goes on */
+#define WIRE_CHECK_US 50000u          /* the line is on: does the card ask in vain? */
+#define WIRE_MISSES   3u
+static struct {
+  int on, off;                        /* in use; switched off at the controller now */
+  int found, fresh;                   /* the card asked since it came; nobody looked yet */
+  u8 irq, bit;
+  u16 port;                           /* its controller's mask register */
+  u32 on_at, until, hold, check_at;
+  unsigned miss;
+} wire;
+
+static void wire_mask(int off)
+{
+  u8 m = in8(wire.port);
+  out8(wire.port, off ? (u8)(m | wire.bit) : (u8)(m & ~wire.bit));
+  wire.off = off;
+  if (!off) {
+    if (wire.irq >= 8u && (in8(0x21) & 4u))
+      out8(0x21, (u8)(in8(0x21) & ~4u));
+    wire.on_at = now32();
+  }
+}
+
+/* The line is off: serve the card, and on again if that is over. */
+static void wire_serve(void)
+{
+  int asked = 0, more = isa8888_dosfront_wire(front, &asked);
+  u32 now;
+  if (asked)
+    wire.found = 1;
+  if (more || !wire.on)
+    return;
+  now = now32();
+  if (!wire.found) {
+    if (wire.fresh) {
+      wire.fresh = 0;
+      lo->st.w_nobody++;
+      wire.hold = !wire.hold ? WIRE_HOLD_US : wire.hold < WIRE_HOLD_MAX ? wire.hold * 2u : WIRE_HOLD_MAX;
+      wire.until = now + wire.hold;
+    }
+    if ((int32_t)(wire.until - now) > 0)
+      return;
+  }
+  wire_mask(0);
+}
+
+/* At each tick. */
+static void wire_tick(void)
+{
+  gus_status *s = &lo->st;
+  unsigned i;
+  u32 now = now32();
+  if (!wire.on)
+    return;
+  if (wire.off) {
+    wire_serve();
+    return;
+  }
+  if ((in8(wire.port) & wire.bit) || (wire.irq >= 8u && (in8(0x21) & 4u)))
+    wire_mask(0);                     /* a game put an old mask back */
+  if (now - wire.check_at < WIRE_CHECK_US)
+    return;
+  wire.check_at = now;
+  if (isa8888_dosfront_look(front) != 1) {
+    return;                           /* the usual case */
+  }
+  /* It asks.  Then the interrupt waits at the controller by now. */
+  for (i = 0; i < 100u; ++i)
+    if (pic_rd(wire.irq < 8u ? 0x20u : 0xA0u, 0x0A) & wire.bit) {
+      wire.miss = 0;
+      return;
+    }
+  s->w_missed++;
+  if (++wire.miss < WIRE_MISSES)
+    return;
+  wire.on = 0;                        /* from now on each tick asks the card */
+  wire_mask(1);
+  s->w_given_up = 1;
+  isa8888_set_irq_line(isa8888_dosfront_bridge(front), 0);
+}
+
+/* How deep in the game's handlers is this?  1 = in none. */
+static int depth(const u32 *frame, u32 t)
+{
+  int at_base = level_now(frame, t) && level == 0;
+  if (level >= 2u && t - base_at < HOLD_MAX)
+    hold(HOLD_DEEP);
+  else
+    release(HOLD_DEEP);
+  if (held && t - held_at > HOLD_MAX)
+    release(held);                    /* a handler may be waiting for it */
+  return at_base;
+}
+
+void pm_wire(void *frame)
+{
+  u32 t = now32();
+  int again = wire.off;               /* a game switched it on, not we */
+  acct_in();
+  wire_mask(1);
+  if (wire.irq >= 8u) {
+    out8(0xA0, (u8)(0x60u | (wire.irq & 7u)));
+    out8(0x20, 0x62);
+  } else {
+    out8(0x20, (u8)(0x60u | wire.irq));
+  }
+  if (wire.on) {
+    lo->st.w_came++;
+    if (!again) {
+      wire.found = 0;
+      wire.fresh = 1;
+      if (t - wire.on_at >= WIRE_AGAIN_US)
+        wire.hold = 0;
+    }
+    (void)depth((const u32 *)frame, t);
+    wake_clock();
+    wire_serve();
+  }
+  acct_out();
+}
+
+/* ---- finding it, at load (from irqtest.c) ---- */
+
+static u32 pc_cfg(u8 d, u8 off) { return 0x80000000u | ((u32)d << 11) | (off & 0xFCu); }
+static u32 pc_rd32(u8 d, u8 off)
+{
+  u32 keep = in32(0xCF8), v;
+  out32(0xCF8, pc_cfg(d, off));
+  v = in32(0xCFC);
+  out32(0xCF8, keep);
+  return v;
+}
+static u8 pc_rd8(u8 d, u8 off) { return (u8)(pc_rd32(d, off) >> ((off & 3u) * 8u)); }
+static void pc_wr8(u8 d, u8 off, u8 v)
+{
+  u32 keep = in32(0xCF8);
+  out32(0xCF8, pc_cfg(d, off));
+  out8(0xCFCu + (off & 3u), v);
+  out32(0xCF8, keep);
+}
+
+static void wait_us(u32 us)
+{
+  u32 t = now32();
+  while (now32() - t < us) {
+  }
+}
+
+static u8 lpc, lpc_n;                 /* Intel's ISA bridge, and how many PIRQ lines it has */
+static u8 rt[8], elcr1;               /* its routing as it was */
+static u8 lpc_reg(unsigned i) { return (u8)(i < 4u ? 0x60u + i : 0x64u + i); }
+
+static void lpc_find(void)
+{
+  u8 d;
+  lpc_n = 0;
+  for (d = 0; d < 32u; ++d)
+    if ((pc_rd32(d, 0) & 0xFFFFu) == 0x8086u && (pc_rd32(d, 8) >> 16) == 0x0601u) {
+      lpc = d;
+      lpc_n = d == 0x1Fu ? 8u : 4u;
+      return;
+    }
+}
+
+static u32 irr_all(void) { return (pic_rd(0x20, 0x0A) | ((u32)pic_rd(0xA0, 0x0A) << 8)) & 0xFEF8u; } /* no timer, keyboard, cascade, clock */
+static u32 irr_or(u32 us)
+{
+  u32 t = now32(), v = 0;
+  do
+    v |= irr_all();
+  while (now32() - t < us);
+  return v;
+}
+static u32 irr_and(u32 us)
+{
+  u32 t = now32(), v = 0xFFFFu;
+  do
+    v &= irr_all();
+  while (now32() - t < us);
+  return v;
+}
+
+static void routes_back(void)
+{
+  unsigned i;
+  for (i = 0; i < lpc_n; ++i)
+    pc_wr8(lpc, lpc_reg(i), rt[i]);
+  out8(0x4D1, elcr1);
+}
+/* which PIRQ lines are active: each alone on IRQ n for a moment */
+static u8 pirq_active(unsigned n)
+{
+  unsigned i, k;
+  u8 v = 0;
+  for (i = 0; i < lpc_n; ++i) {
+    for (k = 0; k < lpc_n; ++k)
+      pc_wr8(lpc, lpc_reg(k), (u8)(k == i ? n : 0x80u));
+    out8(0x4D1, (u8)(elcr1 | (1u << (n - 8u))));
+    wait_us(20);
+    if (irr_and(50) & (1u << n))
+      v |= (u8)(1u << i);
+  }
+  routes_back();
+  return v;
+}
+
+/* The card's timer 1, for one interrupt.  A read before each write. */
+#ifndef WIRE_CARD
+static void g_w(u16 off, u8 v)
+{
+  u8 d;
+  (void)p_r8(NULL, (u16)(alias + 0x246u), &d);
+  (void)p_w8(NULL, (u16)(alias + 0x240u + off), v);
+}
+static u8 g_r(u16 off)
+{
+  u8 v = 0;
+  (void)p_r8(NULL, (u16)(alias + 0x240u + off), &v);
+  return v;
+}
+static void g_reg(u8 r, u8 v) { g_w(0x103, r); g_w(0x105, v); }
+static void card_quiet(void) { g_reg(0x45, 0); g_w(8, 4); g_w(9, 0x60); g_w(9, 0x80); (void)g_r(6); }
+static void card_start(void)
+{
+  g_reg(0x4C, 0);
+  wait_us(1000);
+  g_reg(0x4C, 1);
+  wait_us(1000);
+  g_w(0, 0x0B);                       /* interrupt and DMA outputs on */
+  g_reg(0x4C, 5);                     /* running, interrupts on, no sound */
+  card_quiet();
+}
+static int card_raise(void)
+{
+  u32 t;
+  g_reg(0x46, 0xF4);
+  g_reg(0x45, 0x04);
+  g_w(8, 4);
+  g_w(9, 0x01);
+  for (t = now32(); now32() - t < 100000u && !stopped;)
+    if (g_r(6) & 0x04u)
+      return 1;
+  return 0;
+}
+static void card_end(void) { card_quiet(); g_reg(0x4C, 0); (void)g_r(6); }
+#endif
+
+/* Finds the line and puts it on an IRQ that no game uses for the card.
+   use = 0: only takes it away from the game's IRQ. */
+static void wire_find(int use)
+{
+  gus_status *s = &lo->st;
+  u32 none, up = 0;
+  u8 q0 = 0, q1 = 0, old;
+  unsigned i, t = 0;
+  int pirq = -1, raised;
+  g_ax = 0x900;                       /* interrupts off; AL = as they were */
+  dpmi_();
+  old = (u8)g_ax;
+  lpc_find();
+  elcr1 = in8(0x4D1);
+  for (i = lpc_n; i-- > 0;) {
+    rt[i] = pc_rd8(lpc, lpc_reg(i));
+    /* an IRQ that is PCI's already */
+    if (!(rt[i] & 0x80u) && (rt[i] & 15u) >= 9u && (rt[i] & 15u) != 13u)
+      t = rt[i] & 15u;
+  }
+  if (!t)
+    for (i = 11; i >= 9u && !t; --i)  /* else one that nothing uses */
+      if (in8(0xA1) & (1u << (i - 8u)))
+        t = i;
+  card_start();
+  none = irr_or(2000);
+  if (lpc_n && t)
+    q0 = pirq_active(t);
+  raised = card_raise();
+  if (raised) {
+    wait_us(500);
+    up = irr_and(500) & ~none;
+    if (lpc_n && t)
+      q1 = pirq_active(t);
+  }
+  card_end();
+  for (i = lpc_n; i-- > 0;)
+    if ((q1 & ~q0) & (1u << i))
+      pirq = (int)i;
+  if (pirq >= 0) {
+    unsigned was = (rt[pirq] & 0x80u) ? 0 : rt[pirq] & 15u;
+    s->w_pirq = (u8)(pirq + 1);
+    s->w_was = (u8)was;
+    if (was >= 9u && was != 13u)
+      t = was;
+    if (use) {
+      out8(0x4D1, (u8)(elcr1 | (1u << (t - 8u))));
+      pc_wr8(lpc, lpc_reg((unsigned)pirq), (u8)t);
+      wire.irq = (u8)t;
+    } else if (was == irq_card) {
+      pc_wr8(lpc, lpc_reg((unsigned)pirq), 0x80);
+    }
+  } else if (up) {
+    for (i = 15; i > 2u; --i)
+      if (up & (1u << i))
+        t = i;
+    s->w_was = (u8)t;
+#ifdef GUS_SIM
+    out8(t < 8u ? 0x4D0 : 0x4D1, (u8)(in8(t < 8u ? 0x4D0 : 0x4D1) | (1u << (t & 7u)))); /* an emulator's ISA card */
+#endif
+    if (use && t != irq_card && t != 13u && (in8(t < 8u ? 0x4D0 : 0x4D1) & (1u << (t & 7u))))
+      wire.irq = (u8)t;
+  }
+  if (wire.irq) {
+    wire.bit = (u8)(1u << (wire.irq & 7u));
+    wire.port = wire.irq < 8u ? 0x21 : 0xA1;
+    wire_mask(1);
+  }
+  if (old & 1u) {
+    g_ax = 0x901;
+    dpmi_();
+  }
 }
 
 /* ---- caught accesses ---- */
@@ -1333,13 +1772,7 @@ void pm_timer(void *frame)
   int at_base;
   in_clock++;
   acct_in();
-  at_base = level_now((const u32 *)frame, t) && level == 0;
-  if (level >= 2u && t - base_at < HOLD_MAX)
-    hold(HOLD_DEEP);
-  else
-    release(HOLD_DEEP);
-  if (held && t - held_at > HOLD_MAX)
-    release(held);                    /* a handler may be waiting for it */
+  at_base = depth((const u32 *)frame, t);
   lost_note(t);
   if (*(u8 *)LIN(0x4A0) & 1u) {
     /* the BIOS waits with this interrupt too (INT 15h 83h): its turn first,
@@ -1350,10 +1783,12 @@ void pm_timer(void *frame)
     clock_ack();
   } else {
     clock_ack();
-    out8(0xA0, 0x20);
-    out8(0x20, 0x20);
+    out8(0xA0, 0x60);
+    out8(0x20, 0x62);
   }
+  timer_free(at_base, t);
   isa8888_dosfront_tick(front);
+  wire_tick();
   keys_tick();
   if (at_base)
     lost_repay();
@@ -1416,12 +1851,19 @@ static int show(void)
       s->f.dma_accesses);
   say("uploads             %u (%u KB), %u in the background, %u waited for, %u by the CPU, %u with no end\n", s->uploads,
       s->upload_bytes / 1024u, s->background, s->joins, s->pio, s->timeouts);
-  say("interrupts          %u, not possible at once %u times\n", s->f.irqs, s->f.irq_waits);
+  say("interrupts          %u, not possible at once %u times, not answered by the game %u times\n", s->f.irqs, s->f.irq_waits, s->f.irq_stays);
+  if (s->w_irq)
+    say("the card's own      %u on IRQ %u, %u with the card quiet again, %u did not come%s\n", s->w_came, s->w_irq, s->w_nobody,
+        s->w_missed, s->w_given_up ? ": not used any more, the clock asks the card" : "");
+  else
+    say("the card's own      not used, the clock asks the card\n");
   say("clock               %u ticks, %u while busy, the longest %u us, %u for the BIOS\n", s->f.ticks, s->f.busy_ticks,
       s->max_tick_us, s->bios_waits);
   if (s->woken)
     say("clock STOPPED       and started again %u times; found: %02X %02X %02X %02X %02X %02X %02X %02X\n", s->woken,
         s->woke[0], s->woke[1], s->woke[2], s->woke[3], s->woke[4], s->woke[5], s->woke[6], s->woke[7]);
+  if (s->freed)
+    say("timer stuck         and set free %u times\n", s->freed);
   say("timer interrupts    %u lost ones made up, one every %u us at last, changed %u times\n", s->made_up, s->pit_us, s->pit_sets);
   say("POPFDs replaced     %u\n", s->popfs);
   say("card accesses       %u, the slowest %u us\n", s->accesses, s->max_us);
@@ -1437,13 +1879,13 @@ static int show(void)
   return 0;
 }
 
-/* /k=seconds,code,code...  and  /c=name */
-static int keys_or_check(const u8 *tail, int check)
+/* /k=seconds,code,code...  /g=seconds,seconds,code,code...  and  /c=name */
+static int keys_or_check(const u8 *tail, int check, int play)
 {
   static char arg[128];
   gus_status *s = resident();
   char *p, *end;
-  u32 up, irq, t_o, i, sec, us, ticks, bios, busy, clock;
+  u32 up, irq, own, t_o, i, sec, us, ticks, bios, busy, clock, to = 0, n_first;
   if (!s) {
     if (check)
       say("FAIL  gus8888 is not loaded\n");
@@ -1459,6 +1901,7 @@ static int keys_or_check(const u8 *tail, int check)
   }
   up = s->uploads - s->m_uploads;
   irq = s->f.irqs - s->m_irqs;
+  own = s->w_came - s->m_wire;
   t_o = s->timeouts - s->m_timeouts;
   us = s->now_us - s->m_now;
   bios = bios_ticks();
@@ -1472,25 +1915,42 @@ static int keys_or_check(const u8 *tail, int check)
   s->m_uploads = s->uploads;
   s->m_irqs = s->f.irqs;
   s->m_timeouts = s->timeouts;
+  s->m_wire = s->w_came;
   s->m_ticks = s->f.ticks;
   if (check) {
     int bad = !up || !irq || t_o || s->stopped || s->f.reentered || s->bad_mem;
-    say("%s  %-24s %u uploads, %u with no end, %u interrupts in %u s, slowest access %u us, "
+    say("%s  %-24s %u uploads, %u with no end, %u interrupts (%u from the card's own line) in %u s, slowest access %u us, "
         "driver %u%% of the time, the PC's clock at %u%%%s\n", bad ? "FAIL" : "PASS", p, up,
-        t_o, irq, sec, s->max_us, busy, clock, s->stopped ? ", STOPPED: power off" : "");
+        t_o, irq, own, sec, s->max_us, busy, clock, s->stopped ? ", STOPPED: power off" : "");
     return bad ? 5 : 0;
   }
   sec = strtoul(p, &end, 10);
+  if (play && *end == ',')
+    to = strtoul(end + 1, &end, 10);
   for (i = 0; *end == ',' && i < sizeof s->key; ++i)
     s->key[i] = (u8)strtoul(end + 1, &end, 16);
-  if (!i || *end > ' ') {
-    say("For example: gus8888 /k=30,44,15\n");
+  n_first = i;
+  if (play && *end == '+') {
+    char *q = end;
+    do
+      s->key[i++] = (u8)strtoul(q + 1, &q, 16);
+    while (*q == ',' && i < sizeof s->key);
+    end = q;
+  }
+  s->each = 0;
+  if (play && *end == '-')
+    s->each = (u8)strtoul(end + 1, &end, 16);
+  if (!i || *end > ' ' || (play && to <= sec)) {
+    say(play ? "For example: gus8888 /g=5,60,44,15\n" : "For example: gus8888 /k=30,44,15\n");
     return 1;
   }
   s->key_pos = 0;
   s->keys_sent = 0;
   s->key_wait = sec * TICK_HZ;
-  s->n_keys = (u8)i;                  /* last: from here on it counts */
+  s->play = play ? (to - sec) * TICK_HZ : 0;
+  s->first_pos = 0;
+  s->n_first = (u8)(i - n_first);
+  s->n_keys = (u8)n_first;            /* last: from here on it counts */
   return 0;
 }
 
@@ -1706,6 +2166,7 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   const u8 *tail;
   const char *a;
   unsigned i;
+  int poll;
   u8 v = 0;
   rm_regs r;
 
@@ -1716,17 +2177,22 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   if (has_word((const char *)tail + 1, tail[0], "/s"))
     return show();
   if (has_word((const char *)tail + 1, tail[0], "/k="))
-    return keys_or_check(tail, 0);
+    return keys_or_check(tail, 0, 0);
+  if (has_word((const char *)tail + 1, tail[0], "/g="))
+    return keys_or_check(tail, 0, 1);
   if (has_word((const char *)tail + 1, tail[0], "/c="))
-    return keys_or_check(tail, 1);
-  if (tail[0] > 1u) {
+    return keys_or_check(tail, 1, 0);
+  poll = has_word((const char *)tail + 1, tail[0], "/p");
+  if (tail[0] > 1u && !poll) {
     say("gus8888: a GUS on the ISA8888 for games on real DOS\n"
         "  it8dos setup         first, once after the PC was switched on\n"
         "  hdpmi32i -r -x       the program it works through\n"
         "  gus8888              load it\n"
         "  gus8888 /s           what it did so far\n"
         "  gus8888 /k=30,44,15  in 30 seconds, type these scan codes into the game\n"
+        "  gus8888 /g=5,60,44,15  from 5 to 60 seconds run and fire, then type these\n"
         "  gus8888 /c=DOOM      PASS or FAIL for what it did since the last /k or /c\n"
+        "  gus8888 /p           load it without the card's real interrupt\n"
         "To take it out, restart the PC.\n");
     return has_word((const char *)tail + 1, tail[0], "/?") ? 0 : 1;
   }
@@ -1802,6 +2268,11 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
                 : "No GUS answers at 240h. A PicoGUS must be in GUS mode.\n");
     return 1;
   }
+  wire_find(!poll);
+  if (stopped) {
+    say("The card took too long to answer. Power off at the wall for 30 seconds.\n");
+    return 1;
+  }
   env.irq_open = f_irq_open;
   env.irq_call = f_irq_call;
   env.mem_read = f_mem_read;
@@ -1858,9 +2329,30 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   g_cx = selcode;
   g_dx = (u32)int_rtc;
   dpmi_();
+  if (wire.irq) {
+    g_ax = 0x205;
+    g_bx = vec_of(wire.irq);
+    g_cx = selcode;
+    g_dx = (u32)int_wire;
+    dpmi_();
+    isa8888_set_irq_line(isa8888_dosfront_bridge(front), 2);
+    wire.on = 1;
+    wire.check_at = now32();
+    lo->st.w_irq = wire.irq;
+    wire_mask(0);
+  }
   rtc_on();
   say("The GUS on the ISA8888 is at 240h for games now, IRQ %u, DMA %u.%s\n", irq_card, dma_card,
       lo->st.qpi ? "" : "\nReal-mode games will not find it: load JEMMEX and JLOAD QPIEMU.DLL first for those.");
+  if (wire.irq)
+    say("The card's real interrupt is used: IRQ %u%s", wire.irq, lo->st.w_pirq && lo->st.w_was != wire.irq ? "" : ".\n");
+  if (wire.irq && lo->st.w_pirq && lo->st.w_was != wire.irq)
+    say(lo->st.w_was ? ", PCI line PIRQ%c, moved there from IRQ %u.\n" : ", PCI line PIRQ%c.\n", 'A' + lo->st.w_pirq - 1, lo->st.w_was);
+  else if (!wire.irq && poll)
+    say("The card's real interrupt is not used (/p): the clock asks the card.\n");
+  else if (!wire.irq)
+    say(lo->st.w_was ? "The card's real interrupt arrives on IRQ %u, where it can't be used: the clock asks the card.\n"
+                     : "No real interrupt arrives from the card: the clock asks it instead.\n", lo->st.w_was);
   stay(low_lin);
   return 0;
 }

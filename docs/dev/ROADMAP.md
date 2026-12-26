@@ -117,7 +117,7 @@ Added 2026-12-22.
 **Still to do:**
 
 - Put the interrupt circuit on the new PCB.
-- `gus8888` on real DOS still asks the card about 1,000 times a second from a timer. It could use the real interrupt.
+- `gus8888` on real DOS uses the card's real interrupt since 2026-12-26. Passed on the M93p the same day with Doom, Duke Nukem 3D and Rise of the Triad in one `regress` run: 8,897 interrupts from the card's own line on IRQ 11, none missed.
 - DOSBox-X: a PicoGUS in Sound Blaster mode is still polled.
 - The other slot (IT8893) and a second ISA8888: not tried with interrupts.
 - Low priority: [the interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority).
@@ -294,12 +294,16 @@ Added 2026-12-20.
 
 - *Catching the accesses:* [Jemm](https://github.com/Baron-von-Riedesel/Jemm) with its QPIEMU module for real-mode programs, HDPMI32i from [HX](https://github.com/Baron-von-Riedesel/HX) for 32-bit protected-mode games such as Doom. [VSBHDA](https://github.com/Baron-von-Riedesel/VSBHDA) uses the same two. It is GPL: read its documentation, take no code from it.
 - *Our part:* a resident 32-bit program. Card ports go to the bridge core DOSBox-X uses (`isa8888_bridge.c`), 8237 ports to a shadow 8237, and the card's interrupt is a call of the game's handler. The last two are core `cards/isa8888_dosfront.c`.
-- *Interrupts:* the board has no IRQ line, so a timer asks the card about 1,000 times a second. It uses the real-time clock (IRQ 8), which few games need.
+- *Interrupts:* the real-time clock (IRQ 8), which few games need, runs about 1,000 times a second. With the interrupt board the card's own interrupt says when to ask the card, else each of these ticks does.
 - *Limits of the first version:* no games with a 16-bit DOS extender, and not together with `fd8888`, because both would drive the ISA8888.
 - *More games:* Duke Nukem 3D and Rise of the Triad play in simulation (2026-12-24), with `STACKS=18,512` in `CONFIG.SYS`, and `regress` runs them on the card ([how to](../../software/drivers/dos/it8dos/README_DOS.md#all-cards-and-three-games-in-one-go-regress)).
 - *Result (2026-12-25):* the whole `regress` run passed on the card. Doom ran well; Duke Nukem 3D and Rise of the Triad ran slowly. Two causes: a DMA upload takes 3 ms however small (Duke sends about 200 a second), and timer interrupts were lost while the games' sound handlers ran. Simulated with the card's measured access times, Duke's clock ran at 60% of real time. Now small uploads go without DMA and lost timer interrupts are made up: 101% and 100% in simulation, not run on the card yet. On the way a rare freeze of Doom was found and fixed (its sound library bears three interrupts inside each other): 51 stress runs in simulation without one.
 - *Second run (2026-12-25):* Doom passed. In Duke Nukem 3D the clock interrupt (IRQ 8) stopped after 31 seconds and stayed dead; cause unknown. `gus8888` now notices, writes down what the interrupt controllers and the clock chip say, and starts it again (simulated four ways of stopping it).
-- *Next:* that on the card; is it only Duke whose effects sound wrong? Then Sound Blaster mode for the DOS driver; the 50 us wait after each voice register write; real-mode games (only a test program in simulation so far); shorter waits with interrupts off (up to 80 ms in the simulation when the game waits for its own upload).
+- *Third run (2026-12-26):* with the card's real interrupt, everything passed: 14,890 uploads, every one finished, the PC's clock at 99% (Doom), 94% (Duke Nukem 3D) and 104% (Rise of the Triad). The clock interrupt stopped once and was started again: its interrupt enable bit had been switched off in the clock chip (register B read 02h) with nothing stuck in the interrupt controllers. What switches it off is not known yet, nor in which game it was.
+- *Doom's freeze (2026-12-26):* it came back in simulation under load, also with the version of the third run. Cause: a card interrupt that Doom leaves unanswered was given again at every tick. Fixed.
+- *Fourth run (2026-12-26):* with that fix, and with all three games played in a level, everything passed: 28,450 uploads, every one finished, 18,095 interrupts from the card's own line and none missed, the PC's clock at 95% to 102%, music and effects good in all three. The clock interrupt stopped once again, with the same eight numbers, and was started again.
+- *Black screen (2026-12-26):* on the M93p the picture stays black for about 28 seconds after a game starts, while its sound plays. It is not `gus8888`: `doom -nosound` right after the start of the PC, without it, stays black for about 90 seconds. So it is the PC's video output, the cable or the monitor.
+- *Next:* the black screen; what switches the clock interrupt off; is it only Duke whose effects sound wrong? Then Sound Blaster mode for the DOS driver; the 50 us wait after each voice register write; real-mode games (only a test program in simulation so far); shorter waits with interrupts off (up to 80 ms in the simulation when the game waits for its own upload).
 
 ## CPU throttler for real DOS (DOSBox-X style cycles)
 

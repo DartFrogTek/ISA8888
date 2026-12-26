@@ -7,9 +7,17 @@
  * lead to 260h and 360h, and the IT8888's DMA window of channel 1 to the
  * emulated 8237's channel 3.  What a game plays through gus8888 is then heard
  * (and can be recorded) from a complete GF1.
+ *
+ * GUS_QEMU: the same in QEMU (`-device gus,iobase=0x260,irq=11,dma=3`), which
+ * has the DOS extender's, the interrupt controller's and the clock chip's ways
+ * of a real PC.  Its GUS shows the end of an upload only together with an
+ * interrupt; the bridge asks for none, so the DMA chip is asked here instead.
  */
 static u32 uncaught(u16 port, u32 out, u32 val);
 
+#ifdef GUS_QEMU
+static u8 sim_reg;                     /* the GF1 register that is selected */
+#endif
 static u32 sim_port(u32 p)
 {
   p &= 0x3FFu;
@@ -29,10 +37,25 @@ static void sim_ddma(unsigned off, u8 v)
   case 0xF: uncaught(0x0A, 1, v ? 7 : 3); break;
   }
 }
-static u8 hw_in8(u32 p) { return ISA8888_IS_DDMA_REG(p) ? 0xFFu : in8(sim_port(p)); }
+static u8 hw_in8(u32 p)
+{
+  u8 v;
+  if (ISA8888_IS_DDMA_REG(p))
+    return 0xFFu;
+  v = in8(sim_port(p));
+#ifdef GUS_QEMU
+  if ((p & 0x3FFu) == 0x345u && sim_reg == 0x41u && (uncaught(0x08, 0, 0) & 8u))
+    v |= 0x40u;
+#endif
+  return v;
+}
 static u16 hw_in16(u32 p) { return (u16)(hw_in8(p) | (hw_in8(p + 1u) << 8)); } /* an 8-bit card: the bridge splits */
 static void hw_out8(u32 p, u8 v)
 {
+#ifdef GUS_QEMU
+  if ((p & 0x3FFu) == 0x343u)
+    sim_reg = v;
+#endif
   if (ISA8888_IS_DDMA_REG(p))
     sim_ddma(p & 15u, v);
   else

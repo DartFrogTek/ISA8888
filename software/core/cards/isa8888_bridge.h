@@ -541,7 +541,8 @@ void isa8888_poll_irq(isa8888_bridge *br);
    one status read, and raises or lowers the guest's IRQ to match.  0 = the
    card does not ask, 1 = it does, 2 = it cannot be read now (an upload runs, or
    the NE2000 is not on page 0): look again soon.  3 = it does, but its
-   interrupt is switched off on the card. */
+   interrupt is switched off on the card.  on = 2: the host never looks while
+   the guest's handler runs, so what is still pending afterwards is new. */
 void isa8888_set_irq_line(isa8888_bridge *br, int on);
 int isa8888_irq_look(isa8888_bridge *br);
 

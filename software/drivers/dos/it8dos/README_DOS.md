@@ -43,7 +43,9 @@ it8dos test sha=839D351F1C97
 
 ## All cards and three games in one go (regress)
 
-**Status, 2026-12-25:** passed on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: every step, 27,606 uploads in the three games with every one finished, slowest access 29 us. Doom ran well. Duke Nukem 3D and Rise of the Triad ran slowly, sound included; that is changed since, and the change has passed in simulation only. The second run that day, with the change: Doom passed (39 s, clock at 98%). 31 seconds into Duke Nukem 3D the driver's own clock interrupt stopped, for a reason not known yet. From then on Duke and Rise of the Triad had no proper sound effects, and the typed keys did not come. `gus8888` now starts it again and says so in the report; that has passed in simulation only.
+**Status, 2026-12-25:** passed on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: every step, 27,606 uploads in the three games with every one finished, slowest access 29 us. Doom ran well. Duke Nukem 3D and Rise of the Triad ran slowly, sound included; that is changed since, and the change has passed in simulation only. The second run that day, with the change: Doom passed (39 s, clock at 98%). 31 seconds into Duke Nukem 3D the driver's own clock interrupt stopped, for a reason not known yet. From then on Duke and Rise of the Triad had no proper sound effects, and the typed keys did not come. `gus8888` now starts it again and says so in the report. **2026-12-26:** the whole run passed with that and with the card's real interrupt: 14,890 uploads with every one finished, the PC's clock at 94% to 104%, 8,897 interrupts from the card's own line and none missed. The clock interrupt stopped once and was started again. The run after that, the same day, played all three games in a level and passed too: 28,450 uploads, 18,095 interrupts from the card's own line, music and effects good in all three.
+
+On the M93p the screen stays black for 30 to 90 seconds after a game starts, while its sound plays. That is not `gus8888`: Doom without it does the same.
 
 `regress` tests every card on real DOS alone, then all at the same time, then plays three games, and writes `REGRESS.TXT`. In Windows, set up the stick once (see [gus8888](#a-picogus-in-dos-games-gus8888) for the four files it needs), here from the `dos` folder:
 
@@ -64,7 +66,7 @@ or `regress sha=839D351F1C97` with the start of the disk's SHA-256, if you know 
 | cards | `it8dos test`: each card alone, then uploads and NE2000 checks while a whole floppy is read |
 | floppy as A: | `fd8888`, then every file in the disk's root folder is copied to `C:\FLOP` |
 | real-mode GUS test | `gustest`: 100 uploads with their interrupts, parts read back, one second of timer |
-| Doom, Duke Nukem 3D, Rise of the Triad | attract mode with sound for about 35 to 45 seconds each. `gus8888` then types the keys that quit the game |
+| Doom, Duke Nukem 3D, Rise of the Triad | the first level with music and effects for about 45 to 55 seconds each: `gus8888` types the keys, runs forward and fires, and then quits the game. Rise of the Triad waits at its menu for up to 26 seconds first |
 
 - If a game is still playing two minutes after it began, the keys did not reach it: quit it by hand, the run goes on.
 - `the PC's clock at 100%` is the DOS clock against real time while the game ran. Below that, timer interrupts got lost and the game and its music ran slowly by about as much.
@@ -131,17 +133,19 @@ gus8888 /s
 - `gusload` runs `it8dos setup`, loads the four programs in the right order and sets `ULTRASND=240,1,1,5,5`. It takes the instrument patches from `ULTRADIR`, or from `C:\DOOM\ULTRASND`, or from `C:\ULTRASND`.
 - The game's own setup must say Gravis UltraSound, port 240h, IRQ 5, DMA 1. The PicoGUS must be in GUS mode.
 - `gus8888 /s` shows uploads, interrupts and the slowest card access.
-- `gus8888 /k=35,44,15` before a game types keys into it after 35 seconds (scan codes, here F10 and Y), and again every 5 seconds until it ends. `gus8888 /c=Doom` afterwards prints one line, PASS or FAIL.
+- **The card's real interrupt** (2026-12-26, passed on the M93p with all three games): with the interrupt board on the ISA8888, `gus8888` asks the card when its interrupt comes, instead of 1024 times a second. When it loads it lets the card raise one interrupt, finds the PCI line it comes on, and on an Intel chipset moves that line to another IRQ if it is one that games use for the card (IRQ 5 on the M93p). The next start of the PC puts it back. Without the board, or if the interrupt stops coming, the clock asks the card as before. `the card's own` in `/s` counts them, and `gus8888 /p` or `gusload /p` loads it without.
+- `gus8888 /k=35,44,15` before a game types keys into it after 35 seconds (scan codes, here F10 and Y), and again every 5 seconds until it ends. `gus8888 /g=5,50,44,15` plays from 5 to 50 seconds (forward, run, fire, a turn and Space now and then) and then types them; `+1C,1C` behind that types keys before playing, `-02` one in every round. `gus8888 /c=Doom` afterwards prints one line, PASS or FAIL.
 - Only from plain DOS: no other memory manager (EMM386, HIMEM) and no other DPMI host first.
 - Not together with `fd8888`: take that out first (`fd8888 /u`).
 - To take `gus8888` out of memory, restart the PC.
 - Uploads of up to 256 bytes are written by the CPU, larger ones go by DMA: a DMA upload takes about 3 ms however small it is.
 - While a game's sound handler runs, no other interrupt gets through, and timer interrupts can get lost. `gus8888` counts them with the timer chip and calls the game's timer handler for them afterwards, so games and music keep their speed. `/s` shows how many.
-- Doom's sound library lets interrupts in while it handles one, and at the fourth inside each other the PC stops getting any: a freeze, rare but seen in simulation. `gus8888` holds the timer back when two of a game's handlers are at work.
-- `clock STOPPED and started again` in the report: the clock chip's interrupt, which everything here depends on, had stopped. Send the eight numbers behind it along: they say why.
+- Doom's sound library lets interrupts in while it handles one, and at the fourth inside each other the PC stops getting any: a freeze, rare but seen in simulation. `gus8888` holds the timer back when two of a game's handlers are at work, or one that it called itself. If it happens all the same, it sets the timer free within milliseconds (`timer stuck and set free` in `/s`).
+- Doom's sound library sometimes leaves an interrupt of the card unanswered for seconds. It is offered again after 1 ms, then after longer and longer times up to 16 ms (`not answered by the game` in `/s`). Before 2026-12-26 that was each millisecond, and Doom stood nearly still or froze (seen in simulation only).
+- `clock STOPPED and started again` in the report: the clock chip's interrupt, which everything here depends on, had stopped. Send the eight numbers behind it along: they say why. On the M93p (`00 00 00 C0 00 02 40 00`, 2026-12-26) its interrupt enable bit had been switched off in the clock chip (register B read 02h) with nothing stuck in the interrupt controllers. What switches it off is not known yet.
 - Duke Nukem 3D's own sound effects on a GUS can sound wrong, also on Windows and on DOSBox-X's own GUS (`docs/dev/DDMA_LOCK_INVESTIGATION.md`).
 - Games with a 16-bit DOS extender do not work.
-- It uses the clock chip's interrupt (IRQ 8) 1024 times a second. A program that needs that for itself will not run right.
+- It uses the clock chip's interrupt (IRQ 8) 1024 times a second, also with the card's real interrupt: the end of an upload needs it. A program that needs that for itself will not run right.
 - One card access of 20 ms or more stops all card access. Then power off at the wall for 30 seconds.
 
 `build.ps1` builds it too, or `..\gus8888\build_watcom.bat`. With `sim` it makes `gus8888s.exe` for DOSBox-X, whose own GUS at 260h is then the card.

@@ -24,7 +24,7 @@ ZEND    segment para public use32 'BSS'
 ZEND    ends
 DGROUP  group CONST, CONST2, _DATA, _BSS, ZEND
 
-        extrn   pm_main_:near, pm_port_:near, pm_cli_:near, pm_timer_:near, pm_rmport_:near
+        extrn   pm_main_:near, pm_port_:near, pm_cli_:near, pm_timer_:near, pm_wire_:near, pm_rmport_:near
 
 _TEXT   segment
         assume cs:_TEXT, ds:DGROUP
@@ -97,7 +97,7 @@ rest_   macro
         popad
         endm
 
-        public  trap_in_, trap_out_, cli_, int_rtc_, rm_port_
+        public  trap_in_, trap_out_, cli_, int_rtc_, int_wire_, rm_port_
 ; HDPMI calls these as exception handlers for a caught IN or OUT
 trap_in_:
         save_
@@ -162,6 +162,15 @@ int_rtc_:
         save_
         enter_ 15
         call pm_timer_                  ; (frame)
+        leave_ 15
+        rest_
+        iretd
+
+; the card's own interrupt
+int_wire_:
+        save_
+        enter_ 15
+        call pm_wire_                   ; (frame)
         leave_ 15
         rest_
         iretd

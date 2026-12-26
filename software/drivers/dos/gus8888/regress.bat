@@ -52,9 +52,9 @@ if errorlevel 1 set BAD=1
 
 if not exist doom\doom.exe goto nodoom
 echo .... Doom: started >> regress.txt
-gus8888 /k=35,44,15
+gus8888 /g=5,50,44,15
 cd \doom
-doom
+doom -skill 1 -warp 1 1
 cd \
 gus8888 /c=Doom >> regress.txt
 if errorlevel 1 set BAD=1
@@ -64,9 +64,9 @@ echo SKIP  Doom                     not on this stick >> regress.txt
 :duke
 if not exist duke3d\duke3d.exe goto noduke
 echo .... Duke Nukem 3D: started >> regress.txt
-gus8888 /k=45,15,01,48,1C,15
+gus8888 /g=5,60,44,15
 cd \duke3d
-duke3d
+duke3d /v1 /l1 /s1
 cd \
 gus8888 /c=Duke Nukem 3D >> regress.txt
 if errorlevel 1 set BAD=1
@@ -76,9 +76,9 @@ echo SKIP  Duke Nukem 3D            not on this stick >> regress.txt
 :rott
 if not exist rott\rott.exe goto norott
 echo .... Rise of the Triad: started >> regress.txt
-gus8888 /k=45,01,15
+gus8888 /g=26,80,44,15+31,1C,1C,1C-02
 cd \rott
-rott
+rott nowait
 cd \
 gus8888 /c=Rise of the Triad >> regress.txt
 if errorlevel 1 set BAD=1
