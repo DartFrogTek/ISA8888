@@ -13,6 +13,7 @@
 #   .\dev_gus_doom.ps1 -NoSkip -Verify   # write every byte; read small uploads back
 #   .\dev_gus_doom.ps1 -IrqTrace         # trace every GUS IRQ, 8Fh read, timer ack, voice register
 #   .\dev_gus_doom.ps1 -IrqPoll 250       # also read the card IRQ status every 250 us (emulated)
+#   .\dev_gus_doom.ps1 -HwIrq             # the cards' real interrupts instead of polling, with -Net and -FloppySlot too (irq_try.ps1 -On once)
 #   .\dev_gus_doom.ps1 -VoiceWatch 5      # read streaming voice positions every 5 ms, log run-aways
 #   .\dev_gus_doom.ps1 -App st3          # Scream Tracker 3.21 instead of Doom (see apps\st3)
 #   .\dev_gus_doom.ps1 -App secondreality # Future Crew's Second Reality demo
@@ -54,6 +55,7 @@ param(
     [switch]$IrqTrace,      # isa8888 gus irq trace=true
     [int]$RegGap = -1,      # gus reg write gap us (default 50)
     [int]$IrqPoll = 0,      # gus irq poll us (0 = off: only the 2 ms status poll)
+    [switch]$HwIrq,         # hardware irq=true: the interrupt board on the ISA8888; a card is read when its interrupt fires
     [int]$VoiceWatch = 0,   # gus voice watch ms (0 = off): log streaming voices that run past their end
     [switch]$UploadWait,    # gus upload background=false: all of DOSBox-X waits for each DDMA upload
     [switch]$NoPioDword,    # gus pio dword=off: 16-bit address + data write per byte (old path)
@@ -284,6 +286,12 @@ function Show-DriverState([string]$when, [switch]$StopOnBad) {
     if ($sc -eq 6) { Say "The driver measured a slow card access earlier and stopped all card access (above): power off at the wall for 30 s, boot, then run this again. Not started."; Finish }
 }
 Show-DriverState "before the run" -StopOnBad
+if ($HwIrq -and -not $Emulated -and -not $DryRun -and -not $SetupOnly -and -not $Silence) {
+    Say ""
+    Say "--- the cards' real interrupt (it8888ctl irq, no card access):"
+    $no = Enable-IsaIrq $ctl $isa { param($x) Say $x }
+    if ($no) { Say $no; Finish }
+}
 Say ""
 if ($Emulated) {
     Say "EMULATED GUS (A/B reference): the bridge is off, the card is not touched, no setup."
@@ -424,6 +432,7 @@ if ($Verify -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus pio verify=
 if ($ReadAfterWrite -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus read after write=true"); Say "Rule 6 read of base+6 after a card write, before each DDMA arm and at exit, ON (-ReadAfterWrite; needs the DOSBox-X build with 'gus read after write')" }
 if ($VoiceWatch -gt 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus voice watch ms=$VoiceWatch"); Say "Streaming voice positions read every $VoiceWatch ms (-VoiceWatch)" }
 if ($IrqPoll -gt 0 -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq poll us=$IrqPoll"); Say "GUS IRQ status also read every $IrqPoll us (-IrqPoll)" }
+if ($HwIrq -and -not $Emulated) { $dbArgs += @("-set", "isa8888 hardware irq=true"); Say "-HwIrq: the cards' real interrupts, no polling" }
 if ($IrqTrace -and -not $Emulated) { $dbArgs += @("-set", "isa8888 gus irq trace=true"); Say "GUS IRQ trace on" }
 if ($Emulated) {} elseif ($NoPioWord) { $dbArgs += @("-set", "isa8888 gus pio word=false"); Say "16-bit address writes OFF (-NoPioWord)" }
 else { $dbArgs += @("-set", "isa8888 gus pio word=true"); Say "16-bit address writes on (default)" }
@@ -558,8 +567,14 @@ if ($App -eq "gusflop") {
         Say "$(if ($Video) { 'Network and video' } else { 'Network' }) card accesses while the floppy's DMA ran: $nf"
         if ($nf -eq 0 -or $rt -notmatch ', pings [1-9]') { if ($rt -like "GUSFLOP: PASS*") { $rt = "no network traffic: $rt" } }
     }
-    $ok = $rt -like "GUSFLOP: PASS*" -and $lt -notmatch 'CARD ACCESS STOPPED|bridge disabled' -and (-not $share -or $w -gt 0)
+    $ok = $rt -like "GUSFLOP: PASS*" -and $lt -notmatch 'CARD ACCESS STOPPED|bridge disabled' -and (-not $HwIrq -or $lt -match "hardware irq: the cards' real interrupt") -and (-not $share -or $w -gt 0)
     Say "RESULT: $(if ($ok) { 'PASS' } else { 'FAIL' })"
+}
+if ($HwIrq -and -not $Emulated) {
+    Say ""
+    if ((Test-Path $log) -and (Select-String -Path $log -Pattern "hardware irq: the cards' real interrupt" -SimpleMatch -Quiet)) {
+        Select-String -Path $log -Pattern "interrupts on the wire|is polled from now on|are polled from now on" | ForEach-Object { Say "INTERRUPTS: $(($_.Line -replace '^.*ISA8888: ', ''))" }
+    } else { Say "INTERRUPTS: NOT used in this run (see the 'hardware irq' line below, or rebuild with build.ps1)." }
 }
 # Automatic ASPM (2026-12-23): the bridge's last access is a card write (GF1
 # reset), and the driver puts ASPM back only after a card read (rule 6).  One

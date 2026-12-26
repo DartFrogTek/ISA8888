@@ -207,7 +207,9 @@ struct isa8888_bridge {
   uint64_t t_last_finish;  /* host us when the last DDMA finish returned (0 = none) */
   uint32_t gus_uploads;    /* GUS uploads armed so far */
   uint16_t gus_r42, gus_r43, gus_r44; /* guest's DMA start / DRAM address regs */
-  uint8_t gus_serviced;     /* guest touched the IRQ sources since the last raise */
+  uint8_t gus_serviced;     /* guest touched the IRQ sources since the last raise (irq_line: 1 + the looks since) */
+  uint8_t gus_4c;           /* the guest's last 4Ch: bit 2 = the card's interrupt on */
+  int irq_line;             /* the card's real interrupt is used: no status polls by the ticks */
   uint8_t gus_voice;        /* guest's voice select (2x2), for the IRQ trace */
   uint64_t gus_vtrace_t;     /* real time of the last traced voice control write */
   uint8_t gus_wlo, gus_rlo;  /* irq trace: last data-low byte written / read (16-bit regs) */
@@ -886,7 +888,14 @@ static void gus_update_irq(isa8888_bridge *br, uint8_t status) {
      (2x6, 8Fh, 41h read or 45h write) and something is still or again
      pending.  The bridge only sees the status every poll, so it cannot see
      the status drop to 0 between two events: a guest service is the cue. */
-  if ((level & (uint8_t)~br->gus_irq_level) || (level && br->gus_serviced)) {
+  int again = br->gus_serviced;
+  if (br->irq_line && again) {
+    /* the looks come every 0.2 ms: the handler may still be at it */
+    again = br->gus_serviced > 4;
+    if (!again)
+      br->gus_serviced++;
+  }
+  if ((level & (uint8_t)~br->gus_irq_level) || (level && again)) {
     br->gus_serviced = 0;
     irq_raise(br);
     if (br->cfg.gus_irq_trace)
@@ -1671,6 +1680,8 @@ static void gus_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
       gus_dma_control(br, val);
       return;
     }
+    if (br->gus_reg == GUS_REG_RESET)
+      br->gus_4c = val;
     if (br->gus_reg == GUS_REG_RESET && !(val & 0x01)) {
       if (br->dram_valid) /* the card's DRAM state is the guest's again */
         memset(br->dram_valid, 0, 0x100000u / 8u);
@@ -1866,6 +1877,10 @@ static void gus_tick(isa8888_bridge *br) {
     return;
   if (br->gus_poll_phase++ % br->cfg.status_poll_ticks != 0)
     return;
+  if (br->irq_line && !br->gus_irq_level) {
+    gus_voice_watch(br);
+    return;
+  }
   gus_poll_status(br); /* status poll, then the voice watch if it is on */
 }
 
@@ -2146,7 +2161,7 @@ static void ne_tick(isa8888_bridge *br) {
     return;
   if (br->ne_poll_phase++ % (br->cfg.status_poll_ticks ? br->cfg.status_poll_ticks : 1u) != 0)
     return;
-  if (br->be.busy && br->be.busy(br->be.ctx))
+  if ((br->irq_line && !br->ne_irq_level) || (br->be.busy && br->be.busy(br->be.ctx)))
     return;
   ne_poll(br);
 }
@@ -4459,6 +4474,34 @@ void isa8888_poll_irq(isa8888_bridge *br) {
     return;
   br->stats.irq_polls++;
   gus_poll_status(br);
+}
+
+void isa8888_set_irq_line(isa8888_bridge *br, int on) { br->irq_line = on; }
+
+int isa8888_irq_look(isa8888_bridge *br) {
+  uint8_t s;
+  if (!br)
+    return 0;
+  if (gus_async_busy(br, 0))
+    return 2;
+  if (br->dead || br->cfg.irq < 0)
+    return 0;
+  if (br->cfg.card == ISA8888_CARD_NE2K) {
+    if ((br->be.busy && br->be.busy(br->be.ctx)) || br->ne_page != 0)
+      return 2;
+    br->stats.irq_polls++;
+    ne_poll(br);
+    return !br->dead && br->ne_irq_level;
+  }
+  if (br->cfg.card != ISA8888_CARD_GUS)
+    return 0;
+  br->stats.irq_polls++;
+  s = raw_read(br, (uint16_t)(br->cfg.base + GUS_IRQSTAT));
+  if (br->dead)
+    return 0;
+  gus_update_irq(br, (uint8_t)(br->gus_irq_latch ? s | 0x80 : s));
+  /* the card's own: the bridge's latch does not hold the wire */
+  return !(s & 0xEFu) ? 0 : (br->gus_4c & 0x04) && (br->gus_mixctl & 0x08) ? 1 : 3;
 }
 
 void isa8888_tick(isa8888_bridge *br) {

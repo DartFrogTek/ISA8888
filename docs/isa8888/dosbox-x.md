@@ -101,15 +101,19 @@ Passed on the M93p on 2026-12-23, behind the ASM1083, with an Edimax EN-2000PXA 
 
 ### A real interrupt
 
-For an ISA8888 with the small board that pulls the slot's INTA# from the ISA IRQs. It needs driver 0.7.3. Passed on the M93p on 2026-12-25 with an NE2000 (`dev_ne2k.ps1 -HwIrq -Internet`: 252 interrupts, all served, 0.43 ms on average until DOS's IRQ). `card = generic` is tested in simulation only.
+For an ISA8888 with the small board that pulls the slot's INTA# from the ISA IRQs. It needs driver 0.7.3. Passed on the M93p on 2026-12-25 with an NE2000 (`dev_ne2k.ps1 -HwIrq -Internet`: 252 interrupts, all served, 0.43 ms on average until DOS's IRQ), and with a PicoGUS in Doom and a PicoGUS, NE2000 and floppy controller together (`gusflop`: no wrong byte, no lost ping). `card = generic` is tested in simulation only.
 
-1. Once: `irq_try.ps1 -On` in `it8888vdma\tests`, from an administrator PowerShell. Again after a driver reinstall.
-2. `dev_ne2k.ps1 -HwIrq`, or `hardware irq = true` in a conf file with `card = ne2k` or `card = generic`. `irq` is the guest's IRQ.
+1. Once: `irq_try.ps1 -On` in `it8888vdma\tests`, from an administrator PowerShell. Again after a driver reinstall. After a restart of the PC the interrupt has to be asked for again: the scripts with `-HwIrq` do that by themselves, from an administrator PowerShell. With a conf file only, run `irq_try.ps1 -On` again. Otherwise the cards are polled.
+2. A PicoGUS, also with `-Net` and `-FloppySlot`: `dev_gus_doom.ps1 -HwIrq`, or `hardware irq = true` with `card = gus`. After a driver reinstall, restart the PC first.
+3. An NE2000 alone: `dev_ne2k.ps1 -HwIrq`, or `hardware irq = true` in a conf file with `card = ne2k` or `card = generic`. `irq` is the guest's IRQ.
 
 - The card raises the IRQ in DOS itself. DOSBox-X does not poll it.
-- Nothing in this knows the card. The driver switches the interrupt line off when a card asks, and on again when DOS has finished its interrupt routine. If the card still asks, DOS gets another IRQ.
-- One card per ISA8888 for now: all ISA IRQs share one wire, so DOSBox-X could not tell which card asked. Other cards may stay fitted if they do not hold their IRQ.
-- If the driver has no interrupt, the log says why. The NE2000 is then polled as before, and a `generic` card has no IRQ.
+- With `card = ne2k` or `generic` nothing in this knows the card. The driver switches the interrupt line off when a card asks, and on again when DOS has finished its interrupt routine. If the card still asks, DOS gets another IRQ.
+- All ISA IRQs share one wire. With `card = gus`, DOSBox-X reads the status of the PicoGUS and the network card once when the wire fires, and raises the IRQ of the card that asked. While the wire is quiet it reads neither, except for one check every 50 ms.
+- That check finds a card that asks and gets no interrupt, for example with its jumper off. After three times it is polled as before, and the log says so.
+- A floppy controller pulls the wire too, for a moment after each command. That is counted in the log as "from neither".
+- `card = ne2k` and `generic` are for one card. Other cards may stay fitted if they do not hold their IRQ.
+- If the driver has no interrupt, the log says why. The PicoGUS and the NE2000 are then polled as before, and a `generic` card has no IRQ.
 - When DOSBox-X closes, the log counts the interrupts and how long they took to reach DOS.
 
 ### A 16-bit NE2000 in an 8-bit slot

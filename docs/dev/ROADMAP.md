@@ -12,7 +12,7 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 
 1. [Hardware regression runs](#hardware-regression-runs): catches breakage from every item below.
 2. [TLA714 captures from the dev PC](#tla714-captures-from-the-dev-pc): shows the real bus cycles around a failure, so every item below is easier to debug.
-3. [Hardware interrupts after the circuit change](#hardware-interrupts-after-the-circuit-change): the result decides what goes on the new PCBs, so it comes before ordering them.
+3. [Hardware interrupts after the circuit change](#hardware-interrupts-after-the-circuit-change): works since 2026-12-25 on DOS, in Windows and in DOSBox-X. Left: the circuit on the new PCBs, and a few smaller points.
 4. [Several ISA8888 cards](#several-isa8888-cards): moved up on 2026-12-23, while the interrupt parts are late. First run with two cards passed the same day. Both cards in one DOSBox-X passed the same day.
 5. [Runtime DMA channel allow mask](#runtime-dma-channel-allow-mask): ends the power-off after each mask change. Written with the item above. The two-card run used a separate mask for each card (04 and 0A); changing it at runtime still needs its own check.
 6. [Sleep, hibernate and Fast Startup](#sleep-hibernate-and-fast-startup): start with the resume check that refuses card access; setting up again can wait.
@@ -40,6 +40,7 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 19. [Motherboards with an IT8888 on board](#motherboards-with-an-it8888-on-board): needs a board to test on.
 20. [ISA over LPC](#isa-over-lpc): a different bus backend, with open questions about DMA on new boards.
 21. [Direct DMA and IRQs on ICH5 boards](#direct-dma-and-irqs-on-ich5-boards-low-priority-to-investigate): helps only a few old boards.
+22. [Windows interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority): a convenience, the scripts already ask for it again after a restart.
 
 ## The goal: a plug and play ISA bus
 
@@ -105,13 +106,21 @@ Added 2026-12-22.
 
 ## Hardware interrupts after the circuit change
 
-**Why:** the NE2000 runs polled today, with no IRQ line. Before new PCBs are ordered, the current card gets a bodge: open-drain inverting logic on the interrupt lines.
+**Status (2026-12-25):** works on the M93p behind the ASM1083, with a small transistor board on the rev 0 card that pulls the slot's INTA# from the ISA IRQs. The IT8888 itself has no PCI interrupt pin.
 
-**To test, after the bodge:**
+- DOS: `irqtest` passed with an NE2000 and a PicoGUS, 1000 of 1000 each.
+- Windows: it8888vdma 0.7.3, the same cards, 1000 of 1000 each.
+- DOSBox-X: an NE2000 alone, a PicoGUS in Doom, and a PicoGUS, NE2000 and floppy controller together, with DMA running and no polling ([how to](../isa8888/dosbox-x.md#a-real-interrupt)).
 
-- Hardware interrupts end to end, from ISA IRQ to IT8888 to PCI INTx to the driver (`irq-status`, `wait-irq`). Watch the interrupt count on the ASM1083, whose early revisions are known to lose INTx deassert messages (see `bridge-path`'s note).
-- Software interrupts (the bridge's IRQ synthesis for the guest) next to the hardware ones: which cards need which, and how the two mix.
-- Then drive the NE2000 and the sound cards by interrupt instead of polling.
+**Why:** the result decides what goes on the new PCBs.
+
+**Still to do:**
+
+- Put the interrupt circuit on the new PCB.
+- `gus8888` on real DOS still asks the card about 1,000 times a second from a timer. It could use the real interrupt.
+- DOSBox-X: a PicoGUS in Sound Blaster mode is still polled.
+- The other slot (IT8893) and a second ISA8888: not tried with interrupts.
+- Low priority: [the interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority).
 
 ## Several ISA8888 cards
 
@@ -427,3 +436,18 @@ Added 2026-12-22.
 - Whether the BIOS sets up PC/PCI DMA and serial interrupts, or it8dos has to.
 - Whether SERIRQ timing works from a PCI slot, since it follows the PCI clock.
 - Whether game ports such as 220h reach the PCI slot under DOS.
+
+## Windows interrupt straight from boot (low priority)
+
+Added 2026-12-25.
+
+**Why:** after a restart of the PC, the driver has no interrupt until something asks for it again. The scripts with `-HwIrq` do that by themselves, from an administrator PowerShell. With only a conf file, `irq_try.ps1 -On` has to run once after each restart, or the cards are polled.
+
+**What is known** (two restarts on the M93p, driver 0.7.3): the driver adds the interrupt to what `ROOT\IT8888IRQ` needs, and that device then does not finish starting. Windows reports no problem code for it. A restart of only that device (`it8888ctl irq on`) works every time.
+
+**To find out first:**
+
+- Why Windows leaves the device waiting. A guess: early in the boot it puts off devices that need an interrupt, and does not come back to this one.
+- Whether the driver can get it started later by itself, for example by not asking during boot and asking once the PC is up.
+
+Each try needs a driver reinstall and a restart of the PC.

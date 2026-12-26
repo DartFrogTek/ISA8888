@@ -52,6 +52,8 @@ ${CC:-cc} $cflags \
 ${CC:-cc} $cflags \
   "$here/test_irqline.c" -o "$out/test_irqline"
 ${CC:-cc} $cflags \
+  "$here/test_irqwire.c" -o "$out/test_irqwire"
+${CC:-cc} $cflags \
   "$here/test_recover.c" "$core/hw/recover.c" -o "$out/test_recover"
 ${CC:-cc} $cflags \
   "$here/test_dosfront.c" "$core/cards/isa8888_dosfront.c" "$core/cards/isa8888_bridge.c" "$core/hw/vdma8237.c" \
@@ -77,4 +79,5 @@ ${CC:-cc} $cflags \
 "$out/test_recover"
 "$out/test_irq_route"
 "$out/test_irqline"
+"$out/test_irqwire"
 "$out/test_dosfront"

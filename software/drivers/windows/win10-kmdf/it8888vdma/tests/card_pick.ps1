@@ -284,3 +284,33 @@ function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(),
     $r.Ok = $true
     return $r
 }
+
+# -HwIrq: has Windows given the driver the slot's interrupt?  After a restart of
+# the PC it has not (both restarts tried, 2026-12-25): the driver asks, but Windows
+# leaves the small second device ROOT\IT8888IRQ unstarted, with no problem code.
+# `irq on` restarts that device, and then it works.  No card access.  "" = given, else why not.
+function Enable-IsaIrq([string]$Ctl, $Card, [scriptblock]$Say = { param($s) Write-Host $s }) {
+    $ErrorActionPreference = "Continue"
+    $which = $(if ($Card.Slot) { $Card.Slot } else { "$($Card.Number)" })
+    $t = @(& $Ctl "card=$which" irq 2>&1 | ForEach-Object { "$_" })
+    $t | ForEach-Object { & $Say "  $_" }
+    if ($t -match '^IRQ: GIVEN') { return "" }
+    # why not: Windows's own word on the second device, before `irq on` restarts it
+    foreach ($d in @(Get-PnpDevice -Class System -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'ROOT\IT8888IRQ' })) {
+        $p = @(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_ProblemStatus, DEVPKEY_Device_LastArrivalDate -ErrorAction SilentlyContinue)
+        $ps = ($p | Where-Object { $_.KeyName -like '*ProblemStatus' }).Data
+        $la = ($p | Where-Object { $_.KeyName -like '*LastArrivalDate' }).Data
+        $k = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Enum\$($d.InstanceId)\Device Parameters" -ErrorAction SilentlyContinue
+        & $Say ("  Windows on {0}: {1}, problem {2}, problem status {3}, arrived {4}, InterruptState {5}, number {6}" -f $d.InstanceId, $d.Status, $d.Problem,
+            $(if ($null -ne $ps) { '{0:X8}' -f $ps } else { 'none' }), $la, $k.InterruptState, $k.InterruptNumber)
+    }
+    $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        return "Windows has not given the driver its interrupt. Run this from an administrator PowerShell, which asks for it again, or leave out -HwIrq. Not started."
+    }
+    & $Say "No interrupt yet: asking Windows for it"
+    $t = @(& $Ctl "card=$which" irq on 2>&1 | ForEach-Object { "$_" })
+    $t | ForEach-Object { & $Say "  $_" }
+    if ($t -match '^IRQ: GIVEN') { return "" }
+    return "Windows did not give the driver its interrupt (above). Not started. Without -HwIrq the cards are polled and work as before."
+}

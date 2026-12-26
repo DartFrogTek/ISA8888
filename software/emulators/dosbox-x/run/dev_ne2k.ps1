@@ -60,6 +60,12 @@ if ($isa.Text) { Say $isa.Text }
 $no = Protect-IsaCard $ctl $isa
 if ($no) { Say $no; exit 1 }
 
+if ($HwIrq -and -not $DryRun) {
+    Say "the card's real interrupt (it8888ctl irq, no card access):"
+    $no = Enable-IsaIrq $ctl $isa { param($s) Say $s }
+    if ($no) { Say $no; exit 1 }
+}
+
 # the card setup, once per boot
 $bootEv = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction SilentlyContinue
 if ($bootEv) { $boot = $bootEv.TimeCreated.ToString("o") } else { $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("o") }

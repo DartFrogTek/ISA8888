@@ -1636,6 +1636,46 @@ static void test_gus_irq_poll(void) {
   free(s);
 }
 
+/* the card's real interrupt: the ticks leave the card alone, a look follows it */
+static void test_gus_irq_look(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  unsigned i, r;
+  printf("GUS with a real interrupt\n");
+  br = make(s, ISA8888_CARD_GUS, "240-24f,340-347");
+  isa8888_set_irq_line(br, 1);
+  isa8888_io_write(br, 0x240, 0x08);
+  s->g_irqstat = 0x20;
+  CHECK(isa8888_irq_look(br) == 3, "asks, but 4Ch has its interrupt off");
+  isa8888_io_write(br, 0x343, 0x4C);
+  isa8888_io_write(br, 0x345, 0x07);
+  s->g_irqstat = 0;
+  CHECK(isa8888_irq_look(br) == 0 && !s->irq_line, "quiet");
+  r = s->irq_raised;
+  s->g_irqstat = 0x20;
+  s->last_port = 0;
+  for (i = 0; i < 20; ++i)
+    isa8888_tick(br);
+  CHECK(s->last_port == 0 && s->irq_raised == r, "no status read by the ticks (%04X)", s->last_port);
+  CHECK(isa8888_irq_look(br) == 1 && s->irq_raised == r + 1 && s->irq_line, "the look raises the IRQ");
+  CHECK(isa8888_irq_look(br) == 1 && s->irq_raised == r + 1, "once");
+  (void)isa8888_io_read(br, 0x246);
+  for (i = 0; i < 3; ++i)
+    (void)isa8888_irq_look(br);
+  CHECK(s->irq_raised == r + 1, "not again while the handler is at it");
+  for (i = 0; i < 3; ++i)
+    (void)isa8888_irq_look(br);
+  CHECK(s->irq_raised == r + 2, "still pending a while after the handler: again (%u)", s->irq_raised - r);
+  s->g_irqstat = 0;
+  CHECK(isa8888_irq_look(br) == 0 && !s->irq_line, "served: the IRQ goes down");
+  isa8888_set_irq_line(br, 0);
+  s->g_irqstat = 0x04;
+  isa8888_tick(br); isa8888_tick(br);
+  CHECK(s->irq_raised == r + 3, "polled again");
+  isa8888_destroy(br);
+  free(s);
+}
+
 /* gus voice write: 16-bit value to voice v, register reg */
 static void gw16(isa8888_bridge *br, unsigned v, uint8_t reg, uint16_t val) {
   isa8888_io_write(br, 0x342, (uint8_t)v);
@@ -4093,6 +4133,30 @@ static void ne_remote(isa8888_bridge *br, uint16_t addr, uint16_t count, uint8_t
   isa8888_io_write(br, 0x300, cmd);
 }
 
+static void test_ne2k_irq_look(void) {
+  ne_sim *n = (ne_sim *)malloc(sizeof(ne_sim));
+  isa8888_bridge *br = ne_make(n, 1);
+  unsigned r0, i;
+  printf("ne2000 with a real interrupt\n");
+  isa8888_set_irq_line(br, 1);
+  isa8888_io_write(br, 0x307, 0xFF);
+  isa8888_io_write(br, 0x30F, 0x01);
+  n->isr |= 0x01;
+  r0 = n->reads;
+  for (i = 0; i < 10; ++i)
+    isa8888_tick(br);
+  CHECK(n->reads == r0 && n->raised == 0, "no ISR read by the ticks");
+  CHECK(isa8888_irq_look(br) == 1 && n->raised == 1 && n->line, "the look raises the IRQ");
+  isa8888_io_write(br, 0x300, 0x62);
+  r0 = n->reads;
+  CHECK(isa8888_irq_look(br) == 2 && n->reads == r0, "page 1: later");
+  isa8888_io_write(br, 0x300, 0x22);
+  isa8888_io_write(br, 0x307, 0x01);
+  CHECK(!n->line && isa8888_irq_look(br) == 0, "served");
+  isa8888_destroy(br);
+  free(n);
+}
+
 static void test_ne2k(void) {
   ne_sim *n = (ne_sim *)malloc(sizeof(ne_sim));
   isa8888_bridge *br = ne_make(n, 1);
@@ -4444,6 +4508,7 @@ int main(int argc, char **argv) {
   test_gus_reg_gap();
   test_gus_dram_check();
   test_gus_irq_poll();
+  test_gus_irq_look();
   test_gus_voice_watch();
   test_gus_batch();
   test_gus_rule6();
@@ -4470,6 +4535,7 @@ int main(int argc, char **argv) {
   test_sb_sc_loop();
   test_refuse_channel();
   test_ne2k();
+  test_ne2k_irq_look();
   test_ne2k_8bit(1);
   test_ne2k_8bit(0);
   printf("\nSB card writes during DMA over all tests: %u by the bridge on its own, %u by the guest\n", g_bw_dma, g_gw_dma);

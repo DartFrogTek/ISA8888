@@ -11265,7 +11265,7 @@ static int irq_on(HANDLE h, uint32_t gsi) {
     }
     printf("  problem code %d, state %u, asked %u (status %08X), vector %X level %u\n", problem, f.State,
            (f.Flags & IT8888_IRQ_F_ASKED) ? 1u : 0u, f.AskStatus, f.Vector, f.Level);
-    if ((f.Flags & IT8888_IRQ_F_GIVEN) && f.GivenGsi == gsi) { printf("IRQ: GIVEN %u, now and at every start\n", gsi); return 0; }
+    if ((f.Flags & IT8888_IRQ_F_GIVEN) && f.GivenGsi == gsi) { printf("IRQ: GIVEN %u, until the PC restarts\n", gsi); return 0; }
   }
   puts("IRQ: REFUSED by Windows, both ways");
   return 1;
@@ -11284,7 +11284,7 @@ static int cmd_irq(HANDLE h, int ac, char **av) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (*sub && strcmp(sub, "on") && strcmp(sub, "off") && strcmp(sub, "test")) {
     puts("irq        what the driver has, and the interrupt number of this slot (no card access)\n"
-         "irq on     find the number and get it from Windows, now and at every start (administrator); irq off gives it back\n"
+         "irq on     find the number and get it from Windows (administrator), once after every restart of the PC; irq off gives it back\n"
          "irq test [ne2k] [gus] [n=1000] [generic]   real interrupts from the cards, after `setup`\n"
          "  generic: the driver only switches the line off and on and never touches the card, as for DOSBox-X\n"
          "  Needs the board that connects the ISA IRQs to the slot's INTA#. A PicoGUS must be in GUS mode.");

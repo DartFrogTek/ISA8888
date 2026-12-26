@@ -535,6 +535,15 @@ void isa8888_tick(isa8888_bridge *br);
 /* GUS: one extra card IRQ status poll (call it between ticks for a faster
    wave IRQ; the host decides how often). */
 void isa8888_poll_irq(isa8888_bridge *br);
+/* GUS and NE2000 with the card's real interrupt (isa8888_irqwire.h).  on: the
+   ticks do not read the card's status any more, except while the guest's IRQ
+   is up; the host calls isa8888_irq_look when the interrupt fires.  A look is
+   one status read, and raises or lowers the guest's IRQ to match.  0 = the
+   card does not ask, 1 = it does, 2 = it cannot be read now (an upload runs, or
+   the NE2000 is not on page 0): look again soon.  3 = it does, but its
+   interrupt is switched off on the card. */
+void isa8888_set_irq_line(isa8888_bridge *br, int on);
+int isa8888_irq_look(isa8888_bridge *br);
 
 /* Stop everything now (emulator reset, pause or exit). */
 void isa8888_quiesce(isa8888_bridge *br);

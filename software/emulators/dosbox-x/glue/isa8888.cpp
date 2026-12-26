@@ -55,6 +55,7 @@
 #include "isa8888core/backends/sim/isa8888_fdc_sim.h"
 #include "isa8888core/cards/isa8888_share.h" /* the floppy on this card's ISA8888 */
 #include "isa8888core/cards/isa8888_irqline.h" /* hardware irq = true: when the line may come on again */
+#include "isa8888core/cards/isa8888_irqwire.h" /* the same for card = gus and what is next to it: which card asked */
 
 void Null_Init(Section *sec);
 
@@ -1146,6 +1147,9 @@ static void isa8888_net_poll_event(Bitu /*val*/) {
     isa8888_poll_irq(isanet.br);
     PIC_AddEvent(isa8888_net_poll_event, (double)isanet.irq_poll_us / 1000.0);
 }
+static void isa8888_net_poll_start(void) {
+    if (isanet.irq_poll_us > 0) PIC_AddEvent(isa8888_net_poll_event, (double)isanet.irq_poll_us / 1000.0);
+}
 
 static void isa8888_dma_callback(DmaChannel *chan, DMAEvent event) {
     if (!isa.br) return;
@@ -1169,6 +1173,9 @@ static void isa8888_poll_event(Bitu /*val*/) {
     if (!isa.br || isa.irq_poll_us <= 0) return;
     isa8888_poll_irq(isa.br);
     PIC_AddEvent(isa8888_poll_event, (double)isa.irq_poll_us / 1000.0);
+}
+static void isa8888_poll_start(void) {
+    if (isa.irq_poll_us > 0) PIC_AddEvent(isa8888_poll_event, (double)isa.irq_poll_us / 1000.0);
 }
 
 /* ---- hardware irq = true (2026-12-26): the card's real interrupt ----
@@ -1194,12 +1201,16 @@ static struct {
     bool told = false;
     IO_WriteHandler *pic_wr[2] = {NULL, NULL}; /* the 8259s' own, ports 20h and A0h */
     bool pic_isr[2] = {false, false};          /* the guest selected the in-service register for reading */
+    /* card = gus: the bridges raise the guest's IRQs, this only tells them when to look */
+    bool wired = false;
+    isa8888_irqwire wire;
+    unsigned told_polled = 0;
 } isairq;
 
 static double isa8888_guest_us(void) { return (double)PIC_FullIndex() * 1000.0; }
 
 static void isa8888_irq_used(void) {
-    if (isairq.on) isa8888_irqline_used(&isairq.line, isa8888_guest_us());
+    if (isairq.on && !isairq.wired) isa8888_irqline_used(&isairq.line, isa8888_guest_us());
 }
 
 static void isa8888_irq_main(void) {
@@ -1258,15 +1269,64 @@ static void isa8888_irq_pic_write(Bitu port, Bitu val, Bitu /*iolen*/) {
     if (eoi && !isa8888_irq_pic_bit(true)) isa8888_irqline_served(&isairq.line, isa8888_guest_us());
 }
 
+static void isa8888_irq_lag(void) {
+    const double lag = wall_ms() - isairq.seen_ms;
+    isairq.lag_sum += lag;
+    if (lag > isairq.lag_max) isairq.lag_max = lag;
+}
+static void isa8888_irq_go(void) {
+    {
+        std::lock_guard<std::mutex> l(*isairq.mx);
+        isairq.go = true;
+    }
+    isairq.cv->notify_all();
+}
+
+/* ---- card = gus, alone or with the network card and the floppy: one wire ----
+   The PicoGUS's IRQ is partly the bridge's own (the end of an upload), so its
+   bridge keeps raising it, and so does the NE2000's.  They read their card
+   when the wire fires (core isa8888_irqwire.h), not every few ms.  The driver
+   never touches a card, so this works while DMA runs too. */
+static isa8888_bridge *isa8888_irq_card(unsigned i) { return i ? isanet.br : isa.br; }
+static int isa8888_irq_wire_look(void * /*ctx*/, unsigned i) { return isa8888_irq_look(isa8888_irq_card(i)); }
+
+/* Card i is polled again, as without `hardware irq`. */
+static void isa8888_irq_unwire(unsigned i) {
+    if (isairq.told_polled & (1u << i)) return;
+    isairq.told_polled |= 1u << i;
+    isa8888_set_irq_line(isa8888_irq_card(i), 0);
+    if (i) isa8888_net_poll_start(); else isa8888_poll_start();
+}
+
+static void isa8888_irq_wire_event(Bitu /*val*/) {
+    if (!isairq.on) return;
+    const double now = isa8888_guest_us();
+    if (isairq.fired.exchange(false)) {
+        isa8888_irq_lag();
+        isa8888_irqwire_fired(&isairq.wire, now);
+    }
+    if (isa8888_irqwire_step(&isairq.wire, now, wall_ms(), isa8888_irq_wire_look, NULL)) isa8888_irq_go();
+    for (unsigned i = 0; i < isairq.wire.cards; ++i)
+        if (isairq.wire.polled[i] && !(isairq.told_polled & (1u << i))) {
+            LOG_MSG("ISA8888: hardware irq: the %s asks for an interrupt and none arrives (is its jumper on the interrupt board on?): it is polled from now on",
+                    i ? "network card" : "PicoGUS");
+            isa8888_irq_unwire(i);
+        }
+    if (isairq.failed) {
+        LOG_MSG("ISA8888: the driver no longer passes the cards' interrupt on (the PC slept, or `irq off`): they are polled from now on");
+        for (unsigned i = 0; i < isairq.wire.cards; ++i) isa8888_irq_unwire(i);
+        return;
+    }
+    PIC_AddEvent(isa8888_irq_wire_event, ISAIRQ_STEP_MS);
+}
+
 static void isa8888_irq_event(Bitu /*val*/) {
     if (!isairq.on) return;
     const double now = isa8888_guest_us();
     isa8888_irq_pic_hook(0);
     if (isairq.irq > 7) isa8888_irq_pic_hook(1);
     if (isairq.fired.exchange(false) && isa8888_irqline_fired(&isairq.line)) {
-        const double lag = wall_ms() - isairq.seen_ms;
-        isairq.lag_sum += lag;
-        if (lag > isairq.lag_max) isairq.lag_max = lag;
+        isa8888_irq_lag();
         isairq.looked_us = now;
         host_raise_irq(NULL, isairq.irq);
     }
@@ -1277,11 +1337,7 @@ static void isa8888_irq_event(Bitu /*val*/) {
     }
     if (isa8888_irqline_done(&isairq.line, now)) {
         host_lower_irq(NULL, isairq.irq);
-        {
-            std::lock_guard<std::mutex> l(*isairq.mx);
-            isairq.go = true;
-        }
-        isairq.cv->notify_all();
+        isa8888_irq_go();
     }
     if (isairq.failed && !isairq.told) {
         isairq.told = true;
@@ -1290,20 +1346,21 @@ static void isa8888_irq_event(Bitu /*val*/) {
     PIC_AddEvent(isa8888_irq_event, ISAIRQ_STEP_MS);
 }
 
-/* Before the bridge is made: true = connected, and the bridge must not poll. */
-static bool isa8888_irq_open(int irq) {
+/* Before the bridge is made: true = connected, and the bridge must not poll.
+   wired: one line for all cards, the bridges look at them (above). */
+static bool isa8888_irq_open(int irq, bool wired) {
     char err[200];
     unsigned number = 0;
     if (IS_PC98_ARCH) {
         LOG_MSG("ISA8888: hardware irq: not with a PC-98 guest");
         return false;
     }
-    if (irq < 2 || irq > 15) {
+    if (!wired && (irq < 2 || irq > 15)) {
         LOG_MSG("ISA8888: hardware irq: set irq to the guest's IRQ (3 to 15). The card has no IRQ now.");
         return false;
     }
     if (isa8888_win32_irq_open(&isa.be, &isairq.hw, &number, err, sizeof(err)) != 0) {
-        LOG_MSG("ISA8888: hardware irq: not used, %s.%s", err, isa.cfg.card == ISA8888_CARD_NE2K ? " The card is polled instead." : "");
+        LOG_MSG("ISA8888: hardware irq: not used, %s.%s", err, wired || isa.cfg.card == ISA8888_CARD_NE2K ? " The card is polled instead." : "");
         return false;
     }
     isairq.irq = irq == 2 ? 9u : (unsigned)irq; /* as the PIC code does */
@@ -1312,7 +1369,11 @@ static bool isa8888_irq_open(int irq) {
     isairq.fired = isairq.failed = false;
     isairq.lag_sum = isairq.lag_max = 0;
     isairq.pic_isr[0] = isairq.pic_isr[1] = false;
-    LOG_MSG("ISA8888: hardware irq: the card's real interrupt (%u in Windows) is IRQ %d in the guest, the card is not polled", number, irq);
+    isairq.wired = wired;
+    isairq.told_polled = 0;
+    memset(&isairq.wire, 0, sizeof(isairq.wire));
+    if (wired) LOG_MSG("ISA8888: hardware irq: the cards' real interrupt (%u in Windows): a card is only asked when it fires", number);
+    else LOG_MSG("ISA8888: hardware irq: the card's real interrupt (%u in Windows) is IRQ %d in the guest, the card is not polled", number, irq);
     return true;
 }
 
@@ -1322,10 +1383,16 @@ static bool isa8888_irq_run(void) {
     try {
         isairq.t = new std::thread(isa8888_irq_main);
     } catch (...) {
-        LOG_MSG("ISA8888: hardware irq: no thread for it: the card has no IRQ in this session");
+        LOG_MSG("ISA8888: hardware irq: no thread for it: %s", isairq.wired ? "the card is polled" : "the card has no IRQ in this session");
         return false;
     }
     isairq.on = true;
+    if (isairq.wired) {
+        isa8888_irqwire_init(&isairq.wire, isanet.br ? 2 : 1, isa8888_guest_us());
+        for (unsigned i = 0; i < isairq.wire.cards; ++i) isa8888_set_irq_line(isa8888_irq_card(i), 1);
+        PIC_AddEvent(isa8888_irq_wire_event, ISAIRQ_STEP_MS);
+        return true;
+    }
     isa8888_irq_pic_hook(0);
     if (isairq.irq > 7) isa8888_irq_pic_hook(1);
     PIC_AddEvent(isa8888_irq_event, ISAIRQ_STEP_MS);
@@ -1335,11 +1402,12 @@ static bool isa8888_irq_run(void) {
 /* The DOSBox-X side; then isa8888_irq_close, which also runs at exit. */
 static void isa8888_irq_unhook(void) {
     PIC_RemoveEvents(isa8888_irq_event);
+    PIC_RemoveEvents(isa8888_irq_wire_event);
     for (unsigned n = 0; n < 2; ++n) {
         const Bitu port = n ? 0xA0 : 0x20;
         if (io_writehandlers[0][port] == isa8888_irq_pic_write) io_writehandlers[0][port] = isairq.pic_wr[n];
     }
-    if (isairq.on && isairq.line.state != ISA8888_IRQLINE_ON) host_lower_irq(NULL, isairq.irq);
+    if (isairq.on && !isairq.wired && isairq.line.state != ISA8888_IRQLINE_ON) host_lower_irq(NULL, isairq.irq);
 }
 
 static void isa8888_irq_close(void) {
@@ -1361,7 +1429,13 @@ static void isa8888_irq_close(void) {
     if (isairq.hw) {
         uint32_t n = 0, late = 0;
         (void)isa8888_win32_irq_count(isairq.hw, &n, &late);
-        LOG_MSG("ISA8888: hardware irq: %u interrupts from the card, %u raised to the guest, %u served, %u of them with no card access; "
+        if (isairq.wired) {
+            const isa8888_irqwire &w = isairq.wire;
+            LOG_MSG("ISA8888: hardware irq: %u interrupts on the wire: %u from the PicoGUS%s, %u from the network card%s, %u from neither (served before the look, or a floppy controller's own); "
+                    "%u times a card asked and none came; %.2f ms on average and %.2f ms at most from Windows to the look at the cards; the line waited over 2 s %u times",
+                    (unsigned)n, (unsigned)w.count[0], w.polled[0] ? " (then polled)" : "", (unsigned)w.count[1], w.polled[1] ? " (then polled)" : "",
+                    (unsigned)w.nobody, (unsigned)w.missed, w.fired ? isairq.lag_sum / w.fired : 0.0, isairq.lag_max, (unsigned)late);
+        } else LOG_MSG("ISA8888: hardware irq: %u interrupts from the card, %u raised to the guest, %u served, %u of them with no card access; "
                 "%.2f ms on average and %.2f ms at most from Windows to the guest's IRQ; the line waited over 2 s for the guest %u times",
                 (unsigned)n, (unsigned)isairq.line.raised, (unsigned)isairq.line.resumed, (unsigned)isairq.line.untouched,
                 isairq.line.raised ? isairq.lag_sum / isairq.line.raised : 0.0, isairq.lag_max, (unsigned)late);
@@ -1954,10 +2028,7 @@ static void isa8888_net_start(Section_prop *section, uint16_t alias, const isa88
     isanet.rd.Install(isanet.cfg.base, isa8888_net_read, IO_MB | IO_MW, 0x20);
     isanet.wr.Install(isanet.cfg.base, isa8888_net_write, IO_MB | IO_MW, 0x20);
     isanet.irq_poll_us = section->Get_int("ne2k irq poll us");
-    if (isanet.irq_poll_us > 0) {
-        if (isanet.irq_poll_us < 50) isanet.irq_poll_us = 50;
-        PIC_AddEvent(isa8888_net_poll_event, (double)isanet.irq_poll_us / 1000.0);
-    }
+    if (isanet.irq_poll_us > 0 && isanet.irq_poll_us < 50) isanet.irq_poll_us = 50;
     LOG_MSG("ISA8888: ne2k card at %03Xh, IRQ %d, on the same ISA8888: guest ports %03X-%03X -> real %04X-%04X",
             (unsigned)isanet.cfg.base, isanet.cfg.irq, (unsigned)isanet.cfg.base, (unsigned)isanet.cfg.base + 0x1Fu,
             (unsigned)(alias + isanet.cfg.base), (unsigned)(alias + isanet.cfg.base) + 0x1Fu);
@@ -2352,12 +2423,13 @@ static void isa8888_start(Section *sec) {
     const bool shared = (share || video) && isa8888_share_start(section, &be, alias, share);
     const int guest_irq = isa.cfg.irq;
     bool hw_irq = section->Get_bool("hardware irq");
-    if (hw_irq && (isa.sim || isapm.on || shared || (kind != ISA8888_CARD_NE2K && kind != ISA8888_CARD_GENERIC))) {
-        LOG_MSG("ISA8888: hardware irq is for card = ne2k or generic, alone on its ISA8888: not used");
+    const bool wired = kind == ISA8888_CARD_GUS;
+    if (hw_irq && (isa.sim || isapm.on || (!wired && kind != ISA8888_CARD_NE2K && kind != ISA8888_CARD_GENERIC))) {
+        LOG_MSG("ISA8888: hardware irq is for card = gus (also with net and floppy), ne2k or generic: not used");
         hw_irq = false;
     }
-    if (hw_irq) hw_irq = isa8888_irq_open(guest_irq);
-    if (hw_irq) isa.cfg.irq = -1; /* the bridge keeps out of it */
+    if (hw_irq) hw_irq = isa8888_irq_open(guest_irq, wired);
+    if (hw_irq && !wired) isa.cfg.irq = -1; /* the bridge keeps out of it */
     trace_line("creating the bridge (allocates the DMA buffer if DMA is on)");
     isa.br = isa8888_create(&isa.cfg, &be, &host);
     if (isa.br == NULL) {
@@ -2393,19 +2465,25 @@ static void isa8888_start(Section *sec) {
     isa.tick_added = true;
     isa.irq_poll_us = kind == ISA8888_CARD_GUS ? section->Get_int("gus irq poll us") :
                       kind == ISA8888_CARD_NE2K ? section->Get_int("ne2k irq poll us") : 0;
-    if (hw_irq) {
+    if (isa.irq_poll_us > 0 && isa.irq_poll_us < 50) isa.irq_poll_us = 50;
+    if (hw_irq && !wired) {
         isa.irq_poll_us = 0;
         (void)isa8888_irq_run();
     }
-    if (isa.irq_poll_us > 0) {
-        if (isa.irq_poll_us < 50) isa.irq_poll_us = 50;
-        PIC_AddEvent(isa8888_poll_event, (double)isa.irq_poll_us / 1000.0);
+    if (isa.irq_poll_us > 0 && !hw_irq) {
+        isa8888_poll_start();
         LOG_MSG("ISA8888: %s IRQ status also polled every %d us", kind == ISA8888_CARD_NE2K ? "NE2000" : "GUS", isa.irq_poll_us);
     }
     if (section->Get_bool("net")) {
         if (shared) isa8888_net_start(section, alias, host);
         else LOG_MSG("ISA8888: net = true needs card=gus with floppy = true or video = true, and all of them on one ISA8888. No network card.");
     }
+    if (hw_irq && wired) { /* all the bridges are there now */
+        if (!isa8888_irq_run()) {
+            isa8888_poll_start();
+            isa8888_net_poll_start();
+        }
+    } else isa8888_net_poll_start();
     if (video && shared) isa8888_video_start(section, alias, host);
     if (kind != ISA8888_CARD_VGA && !video) isa8888_mem_start(section, kind, shared);
     else if (*section->Get_string("memory")) LOG_MSG("ISA8888: memory = is not used with a video card: its memory and BIOS are always A0000-C7FFF");
@@ -2740,9 +2818,9 @@ void ISA8888_AddConfigSection(void) {
     Pint->Set_help("GUS: read the card's IRQ status port every this many ms of emulated time.\n"
                    "Each read is a round trip through the driver; 1 can starve the emulator.");
     Pbool = secprop->Add_bool("hardware irq", Property::Changeable::OnlyAtStart, false);
-    Pbool->Set_help("card=ne2k or generic, one card on the ISA8888: the card's real interrupt becomes 'irq' in\n"
-                    "the guest, and the card's status is not polled. Needs the interrupt board on the ISA8888\n"
-                    "and 'irq_try.ps1 -On' once. Without them card=ne2k is polled as before.");
+    Pbool->Set_help("card=gus (also with net and floppy), ne2k or generic: the card's real interrupt becomes 'irq'\n"
+                    "in the guest, and the card's status is not polled. Needs the interrupt board on the ISA8888\n"
+                    "and 'irq_try.ps1 -On' once. Without them card=gus and ne2k are polled as before.");
     Pint = secprop->Add_int("ne2k irq poll us", Property::Changeable::OnlyAtStart, 0);
     Pint->Set_help("card=ne2k: also read the 8390 ISR every this many us of emulated time, between\n"
                    "the 1 ms status polls, so a received frame reaches the packet driver sooner (0 = off).");
