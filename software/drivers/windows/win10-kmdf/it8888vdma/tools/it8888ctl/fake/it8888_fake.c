@@ -9,6 +9,7 @@
 #include "isa8888_backend_sim.h"
 #include "it8888_fake.h"
 #include "../../../../../../../core/tests/pnp_card.h"
+#include "../../../../../../../core/tests/scsi_card.h"
 #undef DeviceIoControl
 
 static isa8888_backend g_be;
@@ -345,6 +346,31 @@ static int fk_pnp_port(uint16_t port, uint8_t *v, int write) {
   if (!write) *v = 0xFF;
   return 1;
 }
+/* IT8888_FAKE_SCSI=<ISA port in hex>: a UDS-IS11 (core tests/scsi_card.h).  IT8888_FAKE_SCSI_SLEEPS=1:
+   it wants its key at 779h first.  IT8888_FAKE_SCSI_DRIVES=<bits>:
+   the IDs with a drive, in hex; IT8888_FAKE_SCSI_SPIKES=<n>: BSY on at one look in n; IT8888_FAKE_SCSI_HELD, _JOINED and _CUT: lines, in hex. */
+static int fk_scsi(uint16_t port, uint8_t *v, int write) {
+  static scsi_card c;
+  static int on;
+  const char *e = getenv("IT8888_FAKE_SCSI"), *x;
+  unsigned base = e && *e ? (unsigned)strtoul(e, NULL, 16) : 0u, k = (port & 0x3FFu) - base;
+  if (!base || !fk_open(port)) return 0;
+  if (!on) {
+    on = 1;
+    c.asleep = getenv("IT8888_FAKE_SCSI_SLEEPS") != NULL;
+    c.blocks = 204800;
+    if ((x = getenv("IT8888_FAKE_SCSI_DRIVES")) != NULL) c.drives = (uint8_t)strtoul(x, NULL, 16);
+    if ((x = getenv("IT8888_FAKE_SCSI_HELD")) != NULL) c.held = (uint32_t)strtoul(x, NULL, 16);
+    if ((x = getenv("IT8888_FAKE_SCSI_SPIKES")) != NULL) c.spikes = atoi(x);
+    if ((x = getenv("IT8888_FAKE_SCSI_CUT")) != NULL) c.cut = (uint32_t)strtoul(x, NULL, 16);
+    if ((x = getenv("IT8888_FAKE_SCSI_JOINED")) != NULL) c.joined = (uint32_t)strtoul(x, NULL, 16);
+  }
+  if (write) sc_key(&c, port & 0x7FFu, *v);
+  if (k > 31 || c.asleep) return 0;
+  if (write) { if (k < 16) sc_write(&c, (int)k, *v); }
+  else *v = k < 16 ? sc_read(&c, (int)k) : 0xFF;
+  return 1;
+}
 /* IT8888_FAKE_MODEM=<ISA port in hex>: a serial port with a modem that answers AT commands.
    In voice mode it plays (AT+VTX, a 512-byte buffer that empties at 8000 bytes a second in every format) and
    records (AT+VRX, a 500 Hz tone; in 8 bits only 127 and -128, as the
@@ -611,7 +637,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       uint8_t v = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); if (!fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); if (!fk_scsi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);
@@ -625,7 +651,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       IT8888_PORT_ACCESS a = *(IT8888_PORT_ACCESS *)in;
       double t0 = fk_ms();
       uint8_t v;
-      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
+      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_scsi(a.Port, &v, 1) && !fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
       fk_acc(t0, IT8888_ACC_PORT_WRITE, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 1);

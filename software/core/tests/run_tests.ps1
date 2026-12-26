@@ -28,6 +28,7 @@ $tests = @(
     @{ Name = "test_setup"; Src = @("tests/test_setup.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
     @{ Name = "test_find"; Src = @("tests/test_find.c", "cards/isa8888_find.c", "cards/isa8888_mem.c", "cards/isa8888_gf1.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
     @{ Name = "test_pnp"; Src = @("tests/test_pnp.c", "cards/isa8888_pnp.c", "cards/isa8888_find.c", "cards/isa8888_mem.c", "cards/isa8888_gf1.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
+    @{ Name = "test_scsi"; Src = @("tests/test_scsi.c", "cards/isa8888_scsi.c"); Inc = @() },
     @{ Name = "test_irq_route"; Src = @("tests/test_irq_route.c", "hw/irq_route.c"); Inc = @() },
     @{ Name = "test_irqline"; Src = @("tests/test_irqline.c"); Inc = @() },
     @{ Name = "test_irqwire"; Src = @("tests/test_irqwire.c"); Inc = @() },

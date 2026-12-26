@@ -28,6 +28,7 @@
 #include "../../../../../../core/hw/recover.c"
 #include "../../../../../../core/cards/isa8888_find.c"
 #include "../../../../../../core/cards/isa8888_pnp.c"
+#include "../../../../../../core/cards/isa8888_scsi.c"
 /* 8xxx = the selected card's port block (several cards) */
 #include "card_ports.h"
 
@@ -9017,26 +9018,28 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   IT8888_MEM_MAP m;
   su_ctx x;
   uint32_t alias = 0x8000;
-  int i, rc, plan = 0, usage = 0, vga = 0;
+  int i, rc, plan = 0, usage = 0, vga = 0, scsi = 0;
   for (i = 2; i < ac; ++i) {
     if (!strcmp(av[i], "plan")) plan = 1;
     else if (!strcmp(av[i], "pgus")) continue;   /* needed until 2026-12-26: its control port is always open now */
     else if (!strcmp(av[i], "vga")) vga = 1;
+    else if (!strcmp(av[i], "scsi")) scsi = 1;
     else usage = 1;
   }
   if (usage) {
-    puts("setup [plan] [pgus] [vga]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
+    puts("setup [plan] [pgus] [vga] [scsi]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
          "  Once per boot, before any card access.  Run again in the same boot it writes nothing and lists the cards again.\n"
          "  plan: print the windows, touch nothing.\n"
          "  pgus: accepted, no effect: the PicoGUS control port (1D0h, at 85D0h) is always opened.\n"
          "  vga: opens port 102h, which some VGA cards need to switch on, in place of the one for Plug and Play cards (A79h).\n"
+         "  scsi: opens port 779h, which wakes a UMAX UDS-IS11 SCSI card (`scsi-test`), in place of the PicoGUS control port.\n"
          "  Exit 0 = ready, 2 = refused (nothing written), 3 = failed (power off at the wall for 30 s)");
     return 2;
   }
   setvbuf(stdout, NULL, _IONBF, 0);
   (void)alias_get(h, &alias);
   if (plan) {
-    isa8888_setup_windows((uint16_t)alias, vga, w);
+    isa8888_setup_windows((uint16_t)alias, (vga ? ISA8888_SETUP_ALT_VGA : 0) | (scsi ? ISA8888_SETUP_ALT_SCSI : 0), w);
     for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i)
       printf("window %02X: %04X-%04X\n", w[i].reg, w[i].base, w[i].base + (1u << w[i].size_log2) - 1u);
     puts("SETUP: PLAN");
@@ -9072,7 +9075,7 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
 #ifndef IT8888CTL_FAKE
   if (mo_map(h, 0, 0, &m) == 0) o.memory = su_memory;   /* a driver before 0.5 has none */
 #endif
-  o.aspm = su_aspm; o.dma = su_dma; o.stopped = su_stopped; o.say = su_say; o.vga = vga;
+  o.aspm = su_aspm; o.dma = su_dma; o.stopped = su_stopped; o.say = su_say; o.vga = vga; o.scsi = scsi;
   rc = isa8888_setup_run(&o, (uint16_t)alias, &rep);
   if (rc == ISA8888_SETUP_REFUSED) {
     if (rep.state == ISA8888_SETUP_PARTIAL) {
@@ -9082,6 +9085,11 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
     }
     puts("SETUP: REFUSED silent (the IT8888 does not answer). Power off at the wall for 30 s");
     return 3;
+  }
+  if (rc == ISA8888_SETUP_ALREADY && scsi && !(rep.open & ISA8888_OPEN_SCSI)) {
+    puts("SETUP: REFUSED ports (this boot is set up already, without port 779h, and no window may change now). Nothing was written.\n"
+         "  Power off at the wall for 30 s, then `it8888ctl setup scsi` first");
+    return 2;
   }
   if (rc == ISA8888_SETUP_FAILED) {
     if (rep.bad_reg)
@@ -9101,6 +9109,7 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
     return 3;
   }
   if (rep.open & ISA8888_OPEN_PGUS) printf("PICOGUS PORT: %04X\n", isa8888_setup_port((uint16_t)alias, 0x1D0));
+  else if (rep.open & ISA8888_OPEN_SCSI) printf("PICOGUS PORT: closed, in favour of the SCSI card's wake-up port 779h (%04X)\n", isa8888_setup_scsi_port((uint16_t)alias));
   else puts("PICOGUS PORT: closed (this boot was set up by an older it8888ctl)");
   if (rep.open & ISA8888_OPEN_PNP) su_print_pnp(&pnp);
   else printf("PNP: not looked for (this boot was set up %s)\n", rep.open & ISA8888_OPEN_VGA ? "for a VGA card, or by an older it8888ctl" : "by an older it8888ctl");
@@ -9230,6 +9239,204 @@ static int cmd_modem_test(HANDLE h, int ac, char **av) {
   if (m.bad) return md_stopped();
   puts(ok ? "RESULT: PASS: the modem answers" : loop ? "RESULT: FAIL: the serial port works, but no modem answers behind it" : "RESULT: FAIL: no answer");
   return ok ? 0 : 1;
+}
+
+/* ---- scsi-test (2026-12-26): a SCSI card with an NCR 5380 inside, and what is on its cable ----
+   core isa8888_scsi.c: port I/O by hand, no interrupt, no DMA.  It only reads from drives. */
+static int sc_stop(void) {
+  puts("RESULT: STOPPED: a card access was refused or slow. Power off at the wall for 30 s before anything else");
+  return 3;
+}
+static void sc_names(uint32_t mask) {
+  int i;
+  for (i = 0; i < ISA8888_SCSI_LINES; ++i)
+    if (mask & (1ul << i)) printf(" %s (pin %d)", isa8888_scsi_line_name(i), isa8888_scsi_line_pin(i));
+}
+static void sc_text(const uint8_t *p, int n) {
+  int i;
+  while (n > 0 && (p[n - 1] == ' ' || !p[n - 1])) --n;
+  for (i = 0; i < n; ++i) putchar(p[i] >= 32 && p[i] < 127 ? p[i] : '.');
+}
+static void sc_far(const isa8888_scsi *s) {
+  if (s->bsy_for_us) printf("  BSY came %lu us after its ID and went off again %lu us later\n", (unsigned long)s->bsy_after_us, (unsigned long)s->bsy_for_us);
+  printf("  it came to: %u message byte%s out, %u command bytes, %lu data bytes, %u status, %u message bytes in\n", s->n_message_out,
+         s->n_message_out == 1 ? "" : "s", s->n_command, (unsigned long)s->n_data, s->n_status, s->n_message_in);
+}
+static uint32_t sc_be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+/* one drive: 0 = read well, 1 = not, -1 = stopped */
+static int sc_drive_test(isa8888_scsi *s, int id, const uint8_t *inq) {
+  static uint8_t a[65536], b[65536];
+  static const char *const kind[8] = {"disk", "tape", "printer", "processor", "WORM", "CD-ROM", "scanner", "optical disk"};
+  static const uint8_t tur[6] = {0}, sense[6] = {3, 0, 0, 0, 18, 0}, cap[10] = {0x25};
+  uint8_t rd[10] = {0x28}, st = 0xFF;
+  uint32_t got, last, size, n, i, diff = 0;
+  uint64_t t;
+  int k, rc = 0;
+  printf("ID %d: ", id);
+  sc_text(inq + 8, 8); putchar(' '); sc_text(inq + 16, 16); putchar(' '); sc_text(inq + 32, 4);
+  printf(" (%s%s)\n", (inq[0] & 0x1F) < 8 ? kind[inq[0] & 7] : "other", inq[1] & 0x80 ? ", removable" : "");
+  if ((inq[0] & 0x1F) != 0 && (inq[0] & 0x1F) != 5 && (inq[0] & 0x1F) != 7) { puts("  not a disk: nothing read from it"); return 0; }
+  /* the first command after a bus reset is answered with "I was reset" */
+  for (k = 0; k < 10; ++k) {
+    if ((rc = isa8888_scsi_cmd(s, id, tur, 6, a, 0, &got, &st)) != 0 || st == 0) break;
+    if ((rc = isa8888_scsi_cmd(s, id, sense, 6, a, 18, &got, &st)) != 0) break;
+    if (k) printf("  not ready: sense %X/%02X/%02X\n", a[2] & 15, a[12], a[13]);
+    if (k && (a[2] & 15) != 6 && a[12] != 4) return 1;      /* only "reset" and "getting ready" pass */
+    Sleep(k ? 500 : 0);
+    st = 0xFF;
+  }
+  if (rc < 0) return -1;
+  if (rc || st) { printf("  not ready: %s\n", rc ? (s->why ? s->why : "it left") : "it stays busy"); return 1; }
+  rc = isa8888_scsi_cmd(s, id, cap, 10, a, 8, &got, &st);
+  if (rc < 0) return -1;
+  if (rc || st || got < 8) { printf("  its size: %s\n", rc && s->why ? s->why : "no answer"); return 1; }
+  last = sc_be32(a);
+  size = sc_be32(a + 4);
+  printf("  %lu blocks of %lu bytes = %lu MB\n", (unsigned long)last + 1ul, (unsigned long)size, (unsigned long)(((uint64_t)last + 1u) * size / 1000000u));
+  if (size < 256 || size > 4096) { puts("  a block size this test does not know"); return 1; }
+  n = (s->no_identify ? 32768u : 65536u) / size;    /* 128 blocks need DB7, which may be the fault */
+  if (n > last + 1u && last != 0xFFFFFFFFu) n = last + 1u;
+  rd[7] = (uint8_t)(n >> 8); rd[8] = (uint8_t)n;
+  for (k = 0; k < 2; ++k) {
+    t = su_now_us(NULL);
+    rc = isa8888_scsi_cmd(s, id, rd, 10, k ? b : a, n * size, &got, &st);
+    t = su_now_us(NULL) - t;
+    if (rc < 0) return -1;
+    if (rc || st || got != n * size) {
+      printf("  reading: %s after %lu bytes, status %02X\n", rc && s->why ? s->why : "stopped", (unsigned long)got, st);
+      return 1;
+    }
+    printf("  read %lu bytes in %lu ms, %lu KB/s\n", (unsigned long)got, (unsigned long)(t / 1000u), (unsigned long)(t ? (uint64_t)got * 1000u / t : 0));
+  }
+  for (i = 0; i < n * size; ++i) diff += a[i] != b[i];
+  for (i = 0; i < n * size && !a[i]; ++i) { }
+  printf("  both readings %s; ", diff ? "DIFFER" : "are the same");
+  if (diff) printf("%lu bytes differ\n", (unsigned long)diff);
+  else puts(i == n * size ? "all zero (an empty disk)" : a[510] == 0x55 && a[511] == 0xAA ? "it starts with a PC boot sector" :
+            a[0] == 'E' && a[1] == 'R' ? "it starts with a Macintosh partition map" : "no known start");
+  return diff != 0;
+}
+static int cmd_scsi_test(HANDLE h, int ac, char **av) {
+  static const uint16_t at[2] = {0x340, 0x320};
+  static const uint8_t inq[6] = {0x12, 0, 0, 0, 36, 0};
+  isa8888_setup_ops o;
+  su_ctx x;
+  isa8888_backend be;
+  isa8888_scsi s;
+  isa8888_scsi_lines_report r;
+  uint32_t port = 0, alias = 0x8000, got, wrong, on[ISA8888_SCSI_LINES], ln;
+  long looks, bad;
+  int noisy = 0;
+  uint8_t d[36], st, v;
+  int i, k, rc = 1, open = 0, found = 0, poor = 0, turn, mute = 0;
+  if (ac > 3 || (ac == 3 && ((port = u32(av[2])) < 0x200 || port > 0x3E0 || (port & 15)))) {
+    puts("scsi-test [port]   a SCSI card with an NCR 5380 inside (UMAX UDS-IS11, chip DTCT-436): the chip, each line of its\n"
+         "  SCSI bus, then every drive on the cable: its name, its size, and 64 KB read twice.  Works without a drive too.\n"
+         "  A UDS-IS11 sleeps after power-on and is woken through port 779h: needs `setup scsi` in this boot.\n"
+         "  port: where it goes, 0x340 (without it) or 0x320.  No interrupt, no DMA, and nothing is written to a drive.\n"
+         "  Exit 0 = the card works, and so does each drive found, 1 = a fault, 2 = not started, 3 = a card access failed\n"
+         "  (power off at the wall for 30 s)");
+    return 2;
+  }
+  setvbuf(stdout, NULL, _IONBF, 0);
+  (void)alias_get(h, &alias);
+  memset(&x, 0, sizeof(x)); x.h = h;
+  memset(&o, 0, sizeof(o)); o.ctx = &x; o.cfg_read = su_rd;
+  if (isa8888_setup_state(&o, (uint16_t)alias, &open) != ISA8888_SETUP_READY) { puts("RESULT: NOT STARTED: run `it8888ctl setup` first"); return 2; }
+  memset(&be, 0, sizeof(be));
+  be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us;
+  for (turn = 0; turn < 2 && rc == 1; ++turn) {
+   if (turn) {
+    uint16_t p = port ? (uint16_t)port : at[0];
+    if (!(open & ISA8888_OPEN_SCSI)) break;
+    k = isa8888_scsi_wake(&be, isa8888_setup_scsi_port((uint16_t)alias), isa8888_setup_port((uint16_t)alias, 0x379), p, isa8888_setup_port((uint16_t)alias, p));
+    if (k < 0) return sc_stop();
+    if (k) { printf("RESULT: NOT STARTED: the chip cannot be put at %Xh; use 0x340 or 0x320\n", p); return 2; }
+    printf("wake-up sent through 779h (%04X), for port %Xh\n", isa8888_setup_scsi_port((uint16_t)alias), p);
+   }
+   for (i = 0; i < (port || turn ? 1 : 2) && rc == 1; ++i) {
+    uint16_t p = port ? (uint16_t)port : at[i], hp = isa8888_setup_port((uint16_t)alias, p);
+    printf("card at %Xh (%04X):", p, hp);
+    for (k = 0; k < 16; ++k) {
+      if (gb_rd(h, (uint16_t)(hp + k), &v) != 0) { puts(""); return sc_stop(); }
+      printf(" %02X", v);
+    }
+    rc = isa8888_scsi_open(&s, &be, hp);
+    if (rc < 0) { puts(""); return sc_stop(); }
+    printf(": %s\n", rc ? "no 5380" : s.plain400 ? "a 5380 at +8 (53C400)" : "a 5380 at +0 (53C400A, DTCT-436)");
+   }
+  }
+  if (rc && !(open & ISA8888_OPEN_SCSI)) {
+    puts("RESULT: FAIL: no SCSI chip answers. It may be asleep, and port 779h, which wakes it, is closed in this boot.\n"
+         "  Power off at the wall for 30 s, then `it8888ctl setup scsi` in place of `setup`, and this test again");
+    return 1;
+  }
+  if (rc) {
+    puts("RESULT: FAIL: no SCSI chip answers, not after its wake-up either. A PicoGUS in GUS mode would be in its way at 340h; without one, send this output");
+    return 1;
+  }
+  rc = isa8888_scsi_lines(&s, &r);
+  if (rc < 0) return sc_stop();
+  if (!rc) puts("bus lines: all 17 go on and off, none is joined to another");
+  else {
+    if (r.idle) { printf("bus lines held on by something:"); sc_names(r.idle); puts(""); }
+    if (r.dead) { printf("bus lines that do not go on:"); sc_names(r.dead); puts(""); }
+    for (i = 0; i < ISA8888_SCSI_LINES; ++i)
+      if (r.with[i]) { printf("bus line %s (pin %d) takes along:", isa8888_scsi_line_name(i), isa8888_scsi_line_pin(i)); sc_names(r.with[i]); puts(""); }
+    puts("RESULT: FAIL: the chip answers, but its SCSI bus is not in order. Take the ribbon off and run this again: if it fails the same way,\n"
+         "  look at those pins of the header (a solder bridge to the next pin or to ground); if it passes, it is the cable or the drive");
+    return 1;
+  }
+  if (isa8888_scsi_reset(&s) != 0) return sc_stop();
+  if ((looks = isa8888_scsi_quiet(&s, 1000, on)) < 0) return sc_stop();
+  printf("a quiet second: %ld looks", looks);
+  for (i = 0; i < ISA8888_SCSI_LINES; ++i)
+    if (on[i]) { printf("%s %s (pin %d) on %lu times", noisy ? "," : ";", isa8888_scsi_line_name(i), isa8888_scsi_line_pin(i), (unsigned long)on[i]); noisy = 1; }
+  puts(noisy ? "" : ", every line stayed off");
+  if ((bad = isa8888_scsi_patterns(&s, 4000, &ln)) < 0) return sc_stop();
+  if (bad) { noisy = 1; printf("4000 bytes on the data lines: %ld came back wrong, on", bad); sc_names(ln); puts(""); }
+  else puts("4000 bytes on the data lines: all came back right");
+  for (i = 0; i < 7; ++i) {
+    rc = isa8888_scsi_cmd(&s, i, inq, 6, d, 36, &got, &st);
+    if (rc < 0) return sc_stop();
+    if (rc == 1) continue;
+    ++found;
+    if (rc || st || got < 36) {
+      printf("ID %d: something is there, but %s\n", i, rc && s.why ? s.why : "it does not say what it is");
+      sc_far(&s);
+      if (!rc || s.no_identify) { ++poor; continue; }
+      puts("  again, without the identify message:");
+      s.no_identify = 1;
+      rc = isa8888_scsi_cmd(&s, i, inq, 6, d, 36, &got, &st);
+      if (rc < 0) return sc_stop();
+      if (rc || st || got < 36) {
+        printf("  %s\n", rc == 1 ? "it does not answer at all then" : rc && s.why ? s.why : "it does not say what it is");
+        sc_far(&s);
+        s.no_identify = 0;
+        ++poor;
+        continue;
+      }
+      puts("  that works");
+      mute = 1;
+    }
+    if ((d[0] & 0xE0) == 0x60) { printf("ID %d: a controller with no disk\n", i); continue; }
+    if ((rc = sc_drive_test(&s, i, d)) < 0) return sc_stop();
+    poor += rc;
+  }
+  if (s.blips) printf("BSY came on for a moment %lu times while nobody answered: spikes, not a drive\n", s.blips);
+  wrong = (uint32_t)s.parity_bad;
+  if (wrong) printf("%lu bytes had the wrong parity%s\n", (unsigned long)wrong, poor ? "" : " (some drives send none)");
+  if (mute) puts("That message is the byte 80h: DB7 (pin 16) alone, with the parity line (pin 18) off. A drive that sees 00h there lets go of the bus.\n"
+                 "  So look at pin 16 first: its joint on the header, and the ribbon");
+  if (mute && !poor) { puts("RESULT: FAIL: the drive can be read, but it does not get the identify message"); return 1; }
+  if (!found && (noisy || s.blips)) {
+    puts("RESULT: FAIL: no drive answers, and the bus is not quiet. That is the cable, its ground wires, or a drive without power or termination");
+    return 1;
+  }
+  if (!found) puts("RESULT: PASS: the card works. No drive answers (IDs 0 to 6). If one is connected: its power, its jumpers, the disk image on its card, the ribbon's direction");
+  else if (poor) printf("RESULT: FAIL: %d of %d drives had a problem\n", poor, found);
+  else printf("RESULT: PASS: the card works, and %d drive%s\n", found, found == 1 ? " too" : "s too");
+  return poor ? 1 : 0;
 }
 
 /* ---- modem-sound (2026-12-26): the speaker and microphone jacks of a voice modem ----
@@ -11337,6 +11544,7 @@ static void usage(void) {
        " alias (print, auto or set the alias block)  bridge-reset (ASM1083: bus reset, gets config access back)\n"
        " mem-open (memory on the ISA bus, for VGA cards and the PicoMEM; once per boot)  mem-scan  mem-read  mem-test\n"
        " modem-test (a serial port or modem on the ISA bus: asks it who it is, never dials)\n"
+       " scsi-test (a SCSI card with an NCR 5380 inside, and the drives on its cable: only reads)\n"
        " modem-sound (a voice modem's speaker and microphone jacks: a beep, notes, a recording; never dials)\n"
        "other:\n"
        " info alive aspm (show, off, restore, auto) ddma-precheck ddma-step-test sb-step-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
@@ -11800,7 +12008,7 @@ static int cmd_irq(HANDLE h, int ac, char **av) {
 #endif
 /* commands that show the driver's answers as they are; every other one compares with 8xxx values */
 static int is_raw_cmd(const char *c) {
-  static const char *const raw[] = {"info", "setup", "modem-test", "modem-sound", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
+  static const char *const raw[] = {"info", "setup", "modem-test", "modem-sound", "scsi-test", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
     "bridge-path", "bridge-open", "bridge-iowin", "bridge-reset", "recover", "ddma-precheck", "pci-dumpcfg", "pci-cfgread", "pci-cfgwrite",
     "ddma-arm", "ddma-start", "ddma-poll", "ddma-status", "ddma-finish", "ddma-r8", "ddma-w8", "ddma-clear", "trace", "trace-clear",
     "channels", "irq", "irq-status", "irq-ack", "wait-irq", "panic-reset", "clear-errors", "version", "state", "safety"};
@@ -11871,6 +12079,8 @@ int main(int ac, char **av) {
     rc = cmd_channels(h, ac, av);
   else if (IS("setup"))
     rc = cmd_setup(h, ac, av);
+  else if (IS("scsi-test"))
+    rc = cmd_scsi_test(h, ac, av);
   else if (IS("modem-test"))
     rc = cmd_modem_test(h, ac, av);
   else if (IS("modem-sound"))

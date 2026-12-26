@@ -15,7 +15,8 @@
  *   280h-2FFh, 46E8h   8680h-86FFh (10-bit alias)   PicoMEM 2A0h, VGA enable
  *   A78h-A7Fh          8A78h-8A7Fh                  Plug and Play cards (A79h), or in its place
  *   100h-107h          8500h-8507h (10-bit alias)   VGA 102h, when the caller asks for it (`vga`)
- *   1D0h-1D3h          85D0h-85D3h (10-bit alias)   PicoGUS control
+ *   1D0h-1D3h          85D0h-85D3h (10-bit alias)   PicoGUS control, or in its place
+ *   778h-77Bh          8778h-877Bh                  wake-up of a DTCT-436 SCSI card (779h), when asked for (`scsi`)
  *
  * A window has at most 128 ports (data sheet, cfg 58h-6Ch bits 26:24), so this
  * takes all six.  Until 2026-12-26 only 5Ch-6Ch were used, and the PicoGUS's
@@ -47,17 +48,24 @@ typedef struct isa8888_setup_window {
 } isa8888_setup_window;
 #define ISA8888_SETUP_WINDOWS 6
 /* The windows for port block `alias` (0 = 8000h).  Returns ISA8888_SETUP_WINDOWS.
-   One of the six has two uses: vga = 0: A79h, which ISA Plug and Play cards are
-   set up through (isa8888_pnp.h); vga = 1: 102h, which some VGA cards want
-   before they switch on. */
-int isa8888_setup_windows(uint16_t alias, int vga, isa8888_setup_window *out);
+   Two of the six have two uses, chosen with the bits of `alt`:
+   1 = 102h, which some VGA cards want before they switch on, in place of A79h,
+       which ISA Plug and Play cards are set up through (isa8888_pnp.h);
+   2 = 779h, which a DTCT-436 SCSI card is woken through (isa8888_scsi.h), in place
+       of the PicoGUS's control port. */
+#define ISA8888_SETUP_ALT_VGA  1
+#define ISA8888_SETUP_ALT_SCSI 2
+int isa8888_setup_windows(uint16_t alias, int alt, isa8888_setup_window *out);
 /* Host port of A79h; it has 12 address bits, so isa8888_setup_port cannot give it. */
 uint16_t isa8888_setup_pnp_port(uint16_t alias);
+/* and of 779h, which a card with 11 address bits tells from 379h */
+uint16_t isa8888_setup_scsi_port(uint16_t alias);
 
 /* What a boot's setup opened besides the windows every one has (bits). */
 #define ISA8888_OPEN_PGUS 1   /* 1D0h, the PicoGUS's control port */
 #define ISA8888_OPEN_PNP  2   /* A79h */
 #define ISA8888_OPEN_VGA  4   /* 102h */
+#define ISA8888_OPEN_SCSI 8   /* 779h, and not the PicoGUS's port */
 
 /* Host port of an ISA port (0-3FFh) with these windows, alias 0 = 8000h. */
 uint16_t isa8888_setup_port(uint16_t alias, uint16_t isa_port);
@@ -95,6 +103,7 @@ typedef struct isa8888_setup_ops {
   /* before a step (result -1) and after it (0 done, 1 failed, 2 skipped).  May be NULL. */
   void (*say)(void *ctx, int step, int result);
   int vga;               /* 1 = open 102h and not A79h */
+  int scsi;              /* 1 = open 779h and not the PicoGUS's control port */
 } isa8888_setup_ops;
 
 #define ISA8888_SETUP_OK       0
@@ -111,7 +120,7 @@ typedef struct isa8888_setup_report {
 } isa8888_setup_report;
 
 /* *open: ISA8888_OPEN_.. bits.  A boot set up by an older tool is READY without
-   PGUS or PNP, one set up for a VGA without PNP: every other card works, and
+   PGUS or PNP, one set up for a VGA without PNP, for a SCSI card without PGUS: every other card works, and
    nothing is opened later. */
 int isa8888_setup_state(const isa8888_setup_ops *ops, uint16_t alias, int *open);
 /* The whole setup.  Memory, ASPM and the DMA buffer may fail without ending

@@ -198,6 +198,23 @@ The Jaton Communicator V.90 takes COM1 with jumpers on pins 5, 7 and 11, COM2 wi
 
 It also saves the recording as `modem-mic.wav` in the current folder. `modem-sound 10` records 10 seconds. The modem gets its samples through the serial port (8000 Hz; unsigned 8-bit samples to the speaker, signed 16-bit ones from the microphone), so it needs no DMA channel. It has no Sound Blaster registers, so DOS games cannot use it as a sound card.
 
+## A SCSI card
+
+**Passed on the M93p on 2026-12-26, with a BlueSCSI v2 and a blank 100 MB disk (38 KB/s).** `it8888ctl scsi-test` is for the UMAX UDS-IS11 (chip DTCT-436) and other cards with an NCR 5380 inside. With no jumper fitted the UDS-IS11 uses ports 340h to 35Fh, so take a PicoGUS in GUS mode out first (it has 340h to 347h). It needs no interrupt and no DMA channel.
+
+```powershell
+.\it8888ctl.exe setup scsi        # in place of `setup`; "FITTED" does not list the SCSI card
+.\it8888ctl.exe scsi-test         # must end with RESULT: PASS, with a drive or without
+```
+
+The UDS-IS11 answers at no port after power-on. It is woken through port 779h, which `setup scsi` opens in place of the PicoGUS control port; the other cards work as usual. In a boot that had the normal `setup`, power off first, or run `it8888ctl recover yes` with DOSBox-X closed and then `setup scsi`.
+
+It switches each of 17 bus lines on and off (all but reset) and looks at all of them, which finds a solder bridge on a new header. It cannot see a pin with no contact: the drive part does that. Then it looks for drives at IDs 0 to 6, prints their name and size and reads the first 64 KB twice. Nothing is written to a drive.
+
+The UDS-IS11 has holes for a 50-pin header (CON1, pin 1 is the square one). With a header there, a BlueSCSI v2 desktop board goes on a 50-wire ribbon, set to Target and TRM_ON, with a disk image on its SD card. In PowerShell, `fsutil file createnew E:\HD10_512.img 104857600` makes a blank 100 MB disk at ID 1 (`E:` is the SD card). The BlueSCSI also needs its own 5 V supply.
+
+If `scsi-test` finds drives that "left the bus early", at IDs that change from run to run, look at `bluescsi.ini` and `log.txt` on the SD card. A line `InitiatorMode=1`, left from imaging a drive, overrides the jumpers: the BlueSCSI then looks for drives itself. In the quiet second DB0, DB7, DBP and SEL are on. Remove the line, then switch the power off and on.
+
 ## Recovery without a power-off
 
 `recover.ps1` resets the slot, the IT8888 and the ISA bus, runs the card setup again and lists the cards. It is meant for after sleep or hibernation, and for when a program ended with DMA still running (that second case has not been tried on the card). It needs driver 0.6. On 2026-12-24 it passed on the M93p behind the ASM1083 with three healthy cards, three times in a row (about 2.2 s each), and once after sleep.

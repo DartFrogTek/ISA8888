@@ -31,7 +31,7 @@ static const char fw[] = "picogus-multi v4";
 static int open_port(const bus *b, uint16_t hp)
 {
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
-  int i, n = isa8888_setup_windows(b->alias, open_what & ISA8888_OPEN_VGA, w);
+  int i, n = isa8888_setup_windows(b->alias, open_what & ISA8888_OPEN_VGA ? ISA8888_SETUP_ALT_VGA : 0, w);
   for (i = 0; i < n; ++i)
     if (hp >= w[i].base && hp < w[i].base + (1u << w[i].size_log2)) return 1;
   return 0;

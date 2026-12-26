@@ -131,6 +131,22 @@ int main(void)
   /* one of the others missing is a partial setup, whatever 58h has */
   h.cfg[0x58 >> 2] = 0xE20085D0ul; h.cfg[0x6C >> 2] = 0;
   CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_REFUSED && r.state == ISA8888_SETUP_PARTIAL && h.writes == 0);
+  /* for a SCSI card that is woken through 779h: not the PicoGUS's port; known again later */
+  for (k = 0; k < 2; ++k) {
+    al = k ? 0x9000 : 0x8000;
+    o = power_on(&h, al);
+    o.scsi = 1;
+    CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_OK && r.open == (ISA8888_OPEN_SCSI | ISA8888_OPEN_PNP));
+    CHECK(h.cfg[0x58 >> 2] == (k ? 0xE2009778ul : 0xE2008778ul) && isa8888_setup_scsi_port(al) == al + 0x779);
+    o.scsi = 0; h.writes = 0;
+    CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_ALREADY && r.open == (ISA8888_OPEN_SCSI | ISA8888_OPEN_PNP) && h.writes == 0);
+  }
+  isa8888_setup_windows(0, ISA8888_SETUP_ALT_SCSI | ISA8888_SETUP_ALT_VGA, w);
+  for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i)
+    for (k = 0; k < i; ++k)
+      CHECK(w[k].base + (1u << w[k].size_log2) <= w[i].base || w[i].base + (1u << w[i].size_log2) <= w[k].base);
+  o = power_on(&h, 0x8000);
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK);
 
   /* a script's older setup: refused, nothing written */
   o = power_on(&h, 0x8000);
