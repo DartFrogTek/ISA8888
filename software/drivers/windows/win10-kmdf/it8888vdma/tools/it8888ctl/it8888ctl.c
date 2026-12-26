@@ -9111,6 +9111,353 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   printf("SETUP: %s memory=%s dma=%s\n", rc == ISA8888_SETUP_ALREADY ? "ALREADY" : "DONE", be.mem_read ? "open" : "no", rep.dma ? "ok" : "no");
   return 0;
 }
+/* ---- modem-test (2026-12-26): a serial port or modem on the ISA bus ----
+   Polled, no interrupt (OUT2 stays off, so the card does not drive its IRQ line).  Every card
+   write is followed by a read of the card.  It never dials. */
+typedef struct md_ctx { HANDLE h; uint16_t base; int bad; } md_ctx;
+static uint8_t md_r(md_ctx *m, int reg) {
+  uint8_t v = 0xFF;
+  if (!m->bad && port_in8(m->h, (uint16_t)(m->base + reg), &v) != 0) m->bad = 1;
+  return m->bad ? 0xFF : v;
+}
+static void md_w(md_ctx *m, int reg, uint8_t v) {
+  if (!m->bad && port_out8(m->h, (uint16_t)(m->base + reg), v) != 0) m->bad = 1;
+  (void)md_r(m, 7);   /* the scratch register: a read there changes nothing */
+}
+static int md_wait(md_ctx *m, uint8_t mask, unsigned ms) {
+  uint64_t end = su_now_us(NULL) + ms * 1000ull;
+  do {
+    uint8_t v = md_r(m, 5);
+    if (m->bad || v == 0xFF) return 0;
+    if (v & mask) return 1;
+  } while (su_now_us(NULL) < end);
+  return 0;
+}
+static int md_there(md_ctx *m) {
+  uint8_t a, b;
+  if (md_r(m, 5) == 0xFF && md_r(m, 2) == 0xFF) return 0;
+  md_w(m, 7, 0x5A); a = md_r(m, 7);
+  md_w(m, 7, 0xA5); b = md_r(m, 7);
+  return !m->bad && a == 0x5A && b == 0xA5;
+}
+static int md_stopped(void) {
+  puts("RESULT: STOPPED: a card access was refused or slow. Power off at the wall for 30 s before anything else");
+  return 3;
+}
+/* send a command, print what comes back; 1 = the answer has OK in it */
+static int md_ask(md_ctx *m, const char *cmd, unsigned ms) {
+  char s[2000];
+  size_t n = 0, i, k;
+  const char *p, *up;
+  while ((md_r(m, 5) & 1u) && !m->bad && n++ < 256) (void)md_r(m, 0);
+  n = 0;
+  for (p = cmd; ; ++p) {
+    if (!md_wait(m, 0x20, 200)) { printf("  %s: the card does not take a byte\n", cmd); return 0; }
+    md_w(m, 0, (uint8_t)(*p ? *p : '\r'));
+    if (!*p) break;
+  }
+  while (n < sizeof(s) - 1 && md_wait(m, 0x01, ms)) {
+    char c = (char)(md_r(m, 0) & 0x7F);
+    if (c == 0x10) { if (md_wait(m, 0x01, 200)) (void)md_r(m, 0); continue; }   /* an event in voice mode */
+    s[n++] = c;
+    s[n] = 0;
+    if (strstr(s, "\nOK\r\n") || strstr(s, "\nERROR\r\n") || strstr(s, "\nVCON\r\n")) break;
+    if ((up = strstr(s, "\nCONNECT")) != NULL && strstr(up, "\r\n")) break;   /* maybe with a speed; samples come next */
+  }
+  s[n] = 0;
+  printf("  %s ->", cmd);
+  for (i = k = 0; i < n; ++i) {
+    if (s[i] >= 32 && s[i] < 127) { if (k) putchar(' '); k = 0; if (!i) putchar(' '); putchar(s[i]); }
+    else k = 1;
+  }
+  puts(n ? "" : " no answer");
+  return strstr(s, "\nOK\r\n") || strstr(s, "\nVCON\r\n") || strstr(s, "\nCONNECT");
+}
+/* The serial port at `port`, or the first that answers (0): 0 = found, else the exit code. */
+static int md_find(HANDLE h, uint32_t port, md_ctx *m) {
+  static const uint16_t com[3] = {0x3F8, 0x2F8, 0x3E8};
+  isa8888_setup_ops o;
+  su_ctx x;
+  uint32_t alias = 0x8000;
+  int i, open = 0, ok;
+  (void)alias_get(h, &alias);
+  memset(&x, 0, sizeof(x)); x.h = h;
+  memset(&o, 0, sizeof(o)); o.ctx = &x; o.cfg_read = su_rd;
+  if (isa8888_setup_state(&o, (uint16_t)alias, &open) != ISA8888_SETUP_READY) { puts("RESULT: NOT STARTED: run `it8888ctl setup` first"); return 2; }
+  memset(m, 0, sizeof(*m));
+  m->h = h;
+  for (i = 0; i < (port ? 1 : 3); ++i) {
+    uint16_t p = port ? (uint16_t)port : com[i];
+    m->base = isa8888_setup_port((uint16_t)alias, p);
+    ok = md_there(m);
+    printf("serial port at %Xh (%04X): %s\n", p, m->base, ok ? "answers" : "nothing");
+    if (m->bad) return md_stopped();
+    if (ok) return 0;
+  }
+  puts("RESULT: FAIL: no serial port answers");
+  return 1;
+}
+static int cmd_modem_test(HANDLE h, int ac, char **av) {
+  md_ctx m;
+  uint32_t port = 0;
+  int i, loop = 1, ok;
+  if (ac > 3 || (ac == 3 && ((port = u32(av[2])) < 0x200 || port > 0x3F8 || (port & 7)))) {
+    puts("modem-test [port]   a serial port or modem on the ISA bus: its registers, its loopback, then AT, ATI and ATI3 to the modem.\n"
+         "  port: 0x3F8 (COM1), 0x2F8 (COM2) or 0x3E8 (COM3); without it the first that answers.  Needs `setup` in this boot.  Never dials.\n"
+         "  Exit 0 = the modem answered, 1 = it did not, 2 = not started, 3 = a card access failed (power off at the wall for 30 s)");
+    return 2;
+  }
+  if ((i = md_find(h, port, &m)) != 0) return i;
+  /* 9600 bit/s, 8 bits, no interrupts, no FIFO */
+  md_w(&m, 3, 0x83); md_w(&m, 0, 12); md_w(&m, 1, 0); md_w(&m, 3, 0x03); md_w(&m, 1, 0); md_w(&m, 2, 0);
+  printf("registers: IER %02X IIR %02X LCR %02X MCR %02X LSR %02X MSR %02X\n", md_r(&m, 1), md_r(&m, 2), md_r(&m, 3), md_r(&m, 4), md_r(&m, 5), md_r(&m, 6));
+  md_w(&m, 4, 0x10);
+  (void)md_r(&m, 0);
+  for (i = 0; i < 4 && loop; ++i) {
+    static const uint8_t t[4] = {0x55, 0xAA, 0x00, 0xFF};
+    if (!md_wait(&m, 0x20, 50)) { loop = 0; break; }
+    md_w(&m, 0, t[i]);
+    loop = md_wait(&m, 0x01, 50) && md_r(&m, 0) == t[i];
+  }
+  printf("loopback inside the chip: %s\n", loop ? "OK" : "no (some modems have none)");
+  md_w(&m, 4, 0x03);   /* DTR and RTS */
+  Sleep(300);
+  puts("modem:");
+  ok = md_ask(&m, "AT", 1500);
+  if (!ok && !m.bad) ok = md_ask(&m, "AT", 1500);   /* the first one may find it starting up */
+  if (ok) { (void)md_ask(&m, "ATI", 1500); (void)md_ask(&m, "ATI3", 1500); }
+  md_w(&m, 4, 0);
+  if (m.bad) return md_stopped();
+  puts(ok ? "RESULT: PASS: the modem answers" : loop ? "RESULT: FAIL: the serial port works, but no modem answers behind it" : "RESULT: FAIL: no answer");
+  return ok ? 0 : 1;
+}
+
+/* ---- modem-sound (2026-12-26): the speaker and microphone jacks of a voice modem ----
+   Voice mode (IS-101) as in the CL-MD56XX Programmer's Guide v0.7, chapter 6: the samples go
+   through the serial port, between CONNECT and <DLE><ETX>; no DMA.  It uses +VLS=0, 4 (speaker)
+   and 6 (microphone) only: the modem stays off the phone line.  LIN1 is 8-bit signed PCM, LIN2
+   16-bit signed, low byte first (the guide says unsigned). */
+#define MD_RATE 8000
+#define MD_DLE  0x10
+#define MD_ETX  0x03
+#define MD_START 200       /* samples that a recording starts with before it means anything */
+typedef struct md_events { unsigned under, over; } md_events;
+/* read the modem's result after a stream; 1 = it is back in command mode */
+static int md_back(md_ctx *m, unsigned ms) {
+  char s[200];
+  size_t n = 0;
+  while (n < sizeof(s) - 1 && md_wait(m, 0x01, ms)) {
+    s[n++] = (char)(md_r(m, 0) & 0x7F);
+    s[n] = 0;
+    if (s[n - 1] == '\n' && (strstr(s, "OK\r\n") || strstr(s, "VCON\r\n"))) return 1;
+  }
+  return 0;
+}
+/* play n samples.  Up to 16 bytes at a time while the modem has CTS on and its transmit FIFO is empty. */
+static int md_play(md_ctx *m, const int8_t *pcm, uint32_t n, md_events *ev) {
+  const int burst = (md_r(m, 2) & 0xC0) == 0xC0 ? 16 : 1;
+  uint64_t end;
+  uint32_t i = 0;
+  int k, dle = 0;
+  if (!md_ask(m, "AT+VTX", 2000)) return 0;
+  end = su_now_us(NULL) + (uint64_t)n * 1000000u / MD_RATE + 5000000u;
+  while (i < n && !m->bad) {
+    uint8_t v = md_r(m, 5);
+    if (su_now_us(NULL) > end) { puts("  the modem stopped taking sound"); break; }
+    if (v & 0x01) {
+      uint8_t c = md_r(m, 0);
+      if (dle) { if (c == 'u') ++ev->under; dle = 0; }
+      else dle = c == MD_DLE;
+    }
+    if (!(v & 0x20) || !(md_r(m, 6) & 0x10)) continue;
+    for (k = 0; k < burst && i < n; ++k) {
+      uint8_t b = (uint8_t)pcm[i];
+      if (b == MD_DLE) {                    /* sent twice; needs room for two */
+        if (burst > 1 && k + 2 > burst) break;
+        md_w(m, 0, MD_DLE);
+        if (burst == 1 && !md_wait(m, 0x20, 200)) return 0;
+        ++k;
+      }
+      md_w(m, 0, b);
+      ++i;
+    }
+  }
+  if (!md_wait(m, 0x20, 500)) return 0;
+  md_w(m, 0, MD_DLE);
+  if (!md_wait(m, 0x20, 500)) return 0;
+  md_w(m, 0, MD_ETX);
+  return md_back(m, 3000) && i == n;
+}
+/* record up to n bytes; the number that came, or -1 */
+static long md_record(md_ctx *m, int8_t *pcm, uint32_t n, md_events *ev) {
+  uint64_t end;
+  uint32_t i = 0;
+  int dle = 0, stop = 0;
+  if (!md_ask(m, "AT+VRX", 2000)) return -1;
+  end = su_now_us(NULL) + (uint64_t)n * 1000000u / MD_RATE + 3000000u;   /* 8-bit time; twice what 16 bits need */
+  for (;;) {
+    uint8_t v = md_r(m, 5), c;
+    if (m->bad || su_now_us(NULL) > end) { if (!m->bad) puts("  the modem sent too little sound"); return -1; }
+    if (i >= n && !stop && (v & 0x20)) {
+      md_w(m, 0, MD_DLE);
+      if (!md_wait(m, 0x20, 200)) return -1;
+      md_w(m, 0, 0x1B);                     /* <DLE><ESC>: end */
+      stop = 1;
+      end = su_now_us(NULL) + 3000000u;
+    }
+    if (!(v & 0x01)) continue;
+    c = md_r(m, 0);
+    if (!dle) {
+      if (c == MD_DLE) { dle = 1; continue; }
+      if (i < n) pcm[i++] = (int8_t)c;
+      continue;
+    }
+    dle = 0;
+    if (c == MD_ETX) break;
+    if (c == 'o') ++ev->over;
+    if (c == MD_DLE && i < n) pcm[i++] = MD_DLE;
+    if (c == 0x1A) { if (i < n) pcm[i++] = MD_DLE; if (i < n) pcm[i++] = MD_DLE; }
+  }
+  return md_back(m, 2000) ? (long)i : -1;
+}
+static int md_s16(const int8_t *p, uint32_t i) { return (int16_t)((uint8_t)p[2 * i] | (unsigned)(uint8_t)p[2 * i + 1] << 8); }
+/* No loop over the four bytes: Visual Studio 2022 17.13 made SSE code of it that shifts one of
+   the values with psrld in place of vpsrlvd, and the length came out as 0 (2026-12-26). */
+static void md_put32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+/* n 16-bit samples */
+static int md_wav(const char *name, const int8_t *pcm, uint32_t n) {
+  uint8_t w[44] = {'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,2,0,16,0,'d','a','t','a'};
+  FILE *f = fopen(name, "wb");
+  const uint32_t len = n * 2;
+  int ok;
+  if (!f) return 0;
+  md_put32(w + 4, len + 36);
+  md_put32(w + 24, MD_RATE);
+  md_put32(w + 28, MD_RATE * 2);
+  md_put32(w + 40, len);
+  ok = fwrite(w, 1, 44, f) == 44 && fwrite(pcm, 1, len, f) == len;
+  return fclose(f) == 0 && ok;
+}
+static int cmd_modem_sound(HANDLE h, int ac, char **av) {
+  static const char *const lin1[2] = {"AT+VSM=128,8000,0,0", "AT+VSM=0,8000,0,0"};
+  static const char *const lin2[2] = {"AT+VSM=129,8000,0,0", "AT+VSM=1,8000,0,0"};
+  static const int note[4] = {262, 330, 392, 523};
+  static const uint8_t halt[6] = {MD_DLE, 0x1B, MD_DLE, 0x18, MD_DLE, MD_ETX};
+  md_ctx m;
+  md_events ev;
+  uint32_t port = 0, sec = 5, n, i;
+  long got = 0;
+  int k, ok, beep = 0, played = 0, pcm_ok = 0, bad = ac > 4, prio;
+  int8_t *pcm;
+  uint64_t t;
+  for (k = 2; k < ac && !bad; ++k) {
+    uint32_t v = u32(av[k]);
+    if (v >= 1 && v <= 30) sec = v;
+    else if (v >= 0x200 && v <= 0x3F8 && !(v & 7)) port = v;
+    else bad = 1;
+  }
+  if (bad) {
+    puts("modem-sound [port] [seconds]   a voice modem's speaker and microphone jacks: a beep, four notes, then a recording\n"
+         "  from the microphone (5 seconds, at most 30), saved as modem-mic.wav and played back.  Needs `setup` in this boot.\n"
+         "  It never goes on the phone line.  Start with the speaker's volume low.\n"
+         "  Exit 0 = all steps ran, 1 = one did not, 2 = not started, 3 = a card access failed (power off at the wall for 30 s)");
+    return 2;
+  }
+  if ((k = md_find(h, port, &m)) != 0) return k;
+  n = MD_RATE * 2 * sec;                    /* 16-bit samples; the notes need 2 seconds of 8-bit ones */
+  if (n < MD_RATE * 2u) n = MD_RATE * 2u;
+  if ((pcm = (int8_t *)calloc(n, 1)) == NULL) { puts("RESULT: NOT STARTED: no memory"); return 2; }
+  memset(&ev, 0, sizeof(ev));
+  /* 115200 bit/s, 8 bits, no interrupts, FIFOs on if it has them, DTR and RTS */
+  md_w(&m, 3, 0x83); md_w(&m, 0, 1); md_w(&m, 1, 0); md_w(&m, 3, 0x03); md_w(&m, 1, 0); md_w(&m, 2, 0x07); md_w(&m, 4, 0x03);
+  Sleep(300);
+  puts("modem:");
+  ok = md_ask(&m, "AT", 1500) || md_ask(&m, "AT", 1500);
+  if (!ok && !m.bad) {                      /* a run that was broken off may have left it in a stream */
+    for (i = 0; i < 6 && md_wait(&m, 0x20, 200); ++i) md_w(&m, 0, halt[i]);
+    Sleep(1000);
+    ok = md_ask(&m, "AT", 1500) || md_ask(&m, "AT", 1500);
+  }
+  if (ok) {
+    (void)md_ask(&m, "AT+FCLASS=?", 1500);
+    ok = md_ask(&m, "AT+FCLASS=8", 1500);
+    if (!ok) puts("no voice mode: this modem has no sound that a program can use");
+  }
+  if (ok) {
+    (void)md_ask(&m, "AT+VLS=?", 1500);
+    (void)md_ask(&m, "AT+VSM=?", 1500);
+    (void)md_ask(&m, "AT+VIP", 1500);
+    (void)md_ask(&m, "AT+FLO=2", 1500);     /* RTS/CTS: XON and XOFF could be samples */
+    puts("speaker: a beep of one second, made by the modem");
+    ok = md_ask(&m, "AT+VLS=4", 1500);
+    if (ok) beep = md_ask(&m, "AT+VTS=[1000,0,100]", 4000);
+    pcm_ok = md_ask(&m, lin1[0], 1500) ? 1 : md_ask(&m, lin1[1], 1500) ? 2 : 0;
+    prio = GetThreadPriority(GetCurrentThread());
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    if (ok && pcm_ok) {
+      puts("speaker: four notes in two seconds, sent as 8-bit samples at 8000 Hz");
+      for (i = 0; i < MD_RATE * 2; ++i) {   /* triangle waves, each note fading out */
+        const uint32_t q = i % (MD_RATE / 2), ph = q * (uint32_t)note[i / (MD_RATE / 2)] % MD_RATE;
+        const int tri = ph < MD_RATE / 2 ? (int)ph * 4 - MD_RATE : MD_RATE * 3 - (int)ph * 4;
+        pcm[i] = (int8_t)(tri * 80 / MD_RATE * (int)(MD_RATE / 2 - q) / (MD_RATE / 2));
+      }
+      t = su_now_us(NULL);
+      played = md_play(&m, pcm, MD_RATE * 2, &ev);
+      printf("  %s after %u ms (2000 expected), ran dry %u times\n", played ? "done" : "FAILED", (unsigned)((su_now_us(NULL) - t) / 1000), ev.under);
+    }
+    if (pcm_ok && !m.bad && md_ask(&m, "AT+VLS=6", 1500)) {
+      /* 16 bits: the CL-MD56xx cuts its 16-bit samples off at 127 and -128 for the 8-bit format
+         instead of scaling them, so that is only noise (2026-12-26) */
+      if (md_ask(&m, lin2[pcm_ok - 1], 1500)) {
+        printf("microphone: speak now, %u seconds\n", sec);
+        fflush(stdout);
+        t = su_now_us(NULL);
+        got = md_record(&m, pcm, MD_RATE * 2 * sec, &ev) / 2;
+      }
+      if (got > MD_START) {
+        long sum = 0, clip = 0;
+        int peak = 0, mean;
+        for (i = MD_START; i < (uint32_t)got; ++i) sum += md_s16(pcm, i);
+        mean = (int)(sum / (got - MD_START));
+        for (i = MD_START; i < (uint32_t)got; ++i) {
+          const int v = md_s16(pcm, i), d = v < mean ? mean - v : v - mean;
+          if (d > peak) peak = d;
+          clip += v > 32700 || v < -32700;
+        }
+        printf("  %ld samples in %u ms, lost data %u times, loudest %d of 32767%s\n", got, (unsigned)((su_now_us(NULL) - t) / 1000), ev.over, peak,
+               clip > got / 100 ? ": too loud, turn the microphone down" : peak < 1000 ? ": very quiet. Is the microphone on, and in the right jack?" : "");
+        puts(md_wav("modem-mic.wav", pcm, (uint32_t)got) ? "  saved as modem-mic.wav (16 bits)" : "  could not write modem-mic.wav");
+        /* back to 8 bits for the speaker, louder if it is quiet, but no more than about 13 times.
+           Peaks at 100 sounded distorted from the Jaton's jack, the recording itself did not */
+        if (peak < 1000) peak = 1000;
+        for (i = 0; i < (uint32_t)got; ++i) {
+          int v = i < MD_START ? 0 : (md_s16(pcm, i) - mean) * 50 / peak;
+          pcm[i] = (int8_t)(v > 127 ? 127 : v < -127 ? -127 : v);
+        }
+        if (md_ask(&m, lin1[pcm_ok - 1], 1500) && md_ask(&m, "AT+VLS=4", 1500)) {
+          puts("speaker: the recording");
+          ev.under = 0;
+          k = md_play(&m, pcm, (uint32_t)got, &ev);
+          printf("  %s, ran dry %u times\n", k ? "done" : "FAILED", ev.under);
+          if (!k) played = 0;
+        }
+      } else puts("  FAILED");
+    }
+    (void)SetThreadPriority(GetCurrentThread(), prio);
+    (void)md_ask(&m, "AT+VLS=0", 1500);
+    (void)md_ask(&m, "AT+FCLASS=0", 1500);
+  }
+  free(pcm);
+  md_w(&m, 2, 0);
+  md_w(&m, 4, 0);
+  if (m.bad) return md_stopped();
+  printf("beep: %s; samples to the speaker: %s; microphone: %s\n", beep ? "ok" : "no", played ? "ok" : "no", got > MD_START ? "ok" : "no");
+  ok = beep && played && got > MD_START;
+  puts(ok ? "RESULT: PASS: all steps ran. Did you hear the beep, the notes and your recording?" : "RESULT: FAIL: a step did not work (lines above)");
+  return ok ? 0 : 1;
+}
 /* the core on the driver, with memory; 0 = open */
 static int mem_core(isa8888_backend *be) {
   char err[400];
@@ -10986,6 +11333,8 @@ static void usage(void) {
        " bridge-path (read-only: the bridges above the IT8888)  bridge-open (open the alias block on them, once per boot)\n"
        " alias (print, auto or set the alias block)  bridge-reset (ASM1083: bus reset, gets config access back)\n"
        " mem-open (memory on the ISA bus, for VGA cards and the PicoMEM; once per boot)  mem-scan  mem-read  mem-test\n"
+       " modem-test (a serial port or modem on the ISA bus: asks it who it is, never dials)\n"
+       " modem-sound (a voice modem's speaker and microphone jacks: a beep, notes, a recording; never dials)\n"
        "other:\n"
        " info alive aspm (show, off, restore, auto) ddma-precheck ddma-step-test sb-step-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
        "Gravis / PicoGUS:\n"
@@ -11448,7 +11797,7 @@ static int cmd_irq(HANDLE h, int ac, char **av) {
 #endif
 /* commands that show the driver's answers as they are; every other one compares with 8xxx values */
 static int is_raw_cmd(const char *c) {
-  static const char *const raw[] = {"info", "setup", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
+  static const char *const raw[] = {"info", "setup", "modem-test", "modem-sound", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
     "bridge-path", "bridge-open", "bridge-iowin", "bridge-reset", "recover", "ddma-precheck", "pci-dumpcfg", "pci-cfgread", "pci-cfgwrite",
     "ddma-arm", "ddma-start", "ddma-poll", "ddma-status", "ddma-finish", "ddma-r8", "ddma-w8", "ddma-clear", "trace", "trace-clear",
     "channels", "irq", "irq-status", "irq-ack", "wait-irq", "panic-reset", "clear-errors", "version", "state", "safety"};
@@ -11519,6 +11868,10 @@ int main(int ac, char **av) {
     rc = cmd_channels(h, ac, av);
   else if (IS("setup"))
     rc = cmd_setup(h, ac, av);
+  else if (IS("modem-test"))
+    rc = cmd_modem_test(h, ac, av);
+  else if (IS("modem-sound"))
+    rc = cmd_modem_sound(h, ac, av);
   else if (IS("mem-open"))
     rc = cmd_mem_open(h, ac, av);
   else if (IS("mem-scan"))

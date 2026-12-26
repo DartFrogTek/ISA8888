@@ -177,6 +177,27 @@ Stop at the first step that fails or reports a slow access. The `PNP:` lines als
 
 The music in Doom is quiet next to its effects on this card too, with the FM level at its maximum. `-SfxVol 4` lowers the effects for one run.
 
+## A modem or serial port
+
+**Passed on the M93p behind the ASM1083 on 2026-12-26** with a Jaton Communicator V.90 set to Plug and Play, next to a CT2940, a PicoGUS, an NE2000 and a floppy controller. `it8888ctl modem-test` looks for a serial port at COM1 (3F8h), COM2 (2F8h) and COM3 (3E8h), checks the chip and asks the modem who it is with `AT`, `ATI` and `ATI3`. It uses no interrupt, never dials and needs no phone line. `modem-test 0x2F8` looks at one port only.
+
+The Jaton Communicator V.90 takes COM1 with jumpers on pins 5, 7 and 11, COM2 with 1, 7 and 9, or Plug and Play with all of 9 to 27 and none on 1 to 7 ([manual](https://www.manualsdir.com/manuals/131713/jaton-communicator-v90.html?page=15)). COM2 uses IRQ 3, which the NE2000 has.
+
+```powershell
+.\it8888ctl.exe setup             # with Plug and Play jumpers: the modem is in the PNP: lines
+.\it8888ctl.exe modem-test        # must end with RESULT: PASS
+```
+
+### Its speaker and microphone jacks
+
+`it8888ctl modem-sound` tries the sound of a voice modem. **The speaker half passed on the M93p on 2026-12-26** with the Jaton: the beep, and four notes that took 2.05 s without running dry. The microphone works in 16 bits only: in its 8-bit format the chip cuts the samples off and gives noise. So the test records in 16 bits, which passed with a wireless microphone. Plug speakers or headphones into the speaker jack, with the volume low, and a microphone into the other one. No phone line is needed: the modem stays on hook.
+
+```powershell
+.\it8888ctl.exe modem-sound       # a beep, four notes, then 5 seconds of recording, played back
+```
+
+It also saves the recording as `modem-mic.wav` in the current folder. `modem-sound 10` records 10 seconds. The modem gets its samples through the serial port (8000 Hz, 8 bits to the speaker and 16 from the microphone), so it needs no DMA channel. It has no Sound Blaster registers, so DOS games cannot use it as a sound card.
+
 ## Recovery without a power-off
 
 `recover.ps1` resets the slot, the IT8888 and the ISA bus, runs the card setup again and lists the cards. It is meant for after sleep or hibernation, and for when a program ended with DMA still running (that second case has not been tried on the card). It needs driver 0.6. On 2026-12-24 it passed on the M93p behind the ASM1083 with three healthy cards, three times in a row (about 2.2 s each), and once after sleep.

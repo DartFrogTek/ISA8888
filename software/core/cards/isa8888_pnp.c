@@ -376,6 +376,8 @@ static int describe(const pnp_ctx *c, int card, isa8888_pnp *p, pnp_used *u, pnp
     } else if (tag == 0x81 || tag == 0x85 || tag == 0x86) {
       r->mem = 1;
     } else {
+      if (!u && tag == 0x04) t->irq = 1;    /* for part_read */
+      if (!u && tag == 0x05) t->dma = 1;
       add_res(r, tag, b, (int)len);
     }
   }
@@ -385,10 +387,14 @@ static int describe(const pnp_ctx *c, int card, isa8888_pnp *p, pnp_used *u, pnp
 
 /* ---- the parts' registers; the card is selected ---- */
 
+/* describe() left 1 in irq and dma if the description has them.  Without one the
+   register means nothing (2026-12-26: a modem with no DMA reads back channel 1). */
 static int part_read(const pnp_ctx *c, isa8888_pnp_part *t)
 {
+  const int irq = t->irq, dma = t->dma;
   uint8_t v;
   int i;
+  t->irq = t->dma = 0;
   T(put(c, R_PART, t->number));
   T(get(c, R_ACTIVE, &v));
   if (v == 0xFF || !(v & 1u)) return 0;
@@ -400,10 +406,14 @@ static int part_read(const pnp_ctx *c, isa8888_pnp_part *t)
     if (t->base[i] == 0 || t->base[i] == 0xFFFFu) { t->io[i] = t->base[i] = 0; break; }
     ++t->n_io;
   }
-  T(get(c, R_IRQ, &v));
-  t->irq = (uint8_t)(v & 15u);
-  T(get(c, R_DMA, &v));
-  t->dma = (uint8_t)((v & 7u) == DMA_NONE ? 0 : v & 7u);
+  if (irq) {
+    T(get(c, R_IRQ, &v));
+    t->irq = (uint8_t)(v & 15u);
+  }
+  if (dma) {
+    T(get(c, R_DMA, &v));
+    t->dma = (uint8_t)((v & 7u) == DMA_NONE ? 0 : v & 7u);
+  }
   return 0;
 }
 
@@ -504,6 +514,7 @@ int isa8888_pnp_setup(const isa8888_backend *be, uint16_t alias, isa8888_found *
     wait_us(&c, 250);
     if ((e = describe(&c, i, p, NULL, ch)) < 0) return -1;
     for (j = first; j < p->n_parts; ++j) {
+      if (e == 1) p->part[j].irq = p->part[j].dma = 1;   /* not readable to the end */
       T(part_read(&c, &p->part[j]));
       if (p->part[j].state == ISA8888_PNP_ON) part_reserve(&u, &p->part[j]);
       else if (p->part[j].compat == ID_NE2000 || p->part[j].id == ID_NE2000) u.net = 1;

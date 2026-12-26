@@ -345,6 +345,78 @@ static int fk_pnp_port(uint16_t port, uint8_t *v, int write) {
   if (!write) *v = 0xFF;
   return 1;
 }
+/* IT8888_FAKE_MODEM=<ISA port in hex>: a serial port with a modem that answers AT commands.
+   In voice mode it plays (AT+VTX, a 512-byte buffer that empties at 8000 bytes a second) and
+   records (AT+VRX, a 500 Hz tone; in 8 bits only 127 and -128, as the
+   Jaton's CL-MD56xx does).  IT8888_FAKE_MODEM_NOVOICE=1: data modem only. */
+static struct { int mode, voice, dle, over; double t0, level; unsigned long got, sent; } fk_v;   /* mode 1 = plays, 2 = records */
+static int fk_wide;
+static double fk_sec(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart / (double)f.QuadPart; }
+static void fk_play_run(void) {
+  double now = fk_sec();
+  fk_v.level -= (now - fk_v.t0) * 8000.0;
+  if (fk_v.level < 0) fk_v.level = 0;
+  fk_v.t0 = now;
+}
+static int fk_modem(uint16_t port, uint8_t *v, int write) {
+  static uint8_t r[8], dll[2];
+  static char out[200], cmd[32];
+  static size_t at, n;
+  const char *e = getenv("IT8888_FAKE_MODEM");
+  unsigned base = e && *e ? (unsigned)strtoul(e, NULL, 16) : 0u, k = (port & 0x3FFu) - base;
+  if (!base || k > 7 || !fk_open(port)) return 0;
+  if (write) {
+    if (k < 2 && (r[3] & 0x80)) dll[k] = *v;
+    else if (k == 0 && (r[4] & 0x10)) { out[0] = (char)*v; at = 0; n = 1; }
+    else if (k == 0 && fk_v.mode == 1) {
+      fk_play_run();
+      if (fk_v.dle) {
+        fk_v.dle = 0;
+        if (*v == 3) { fprintf(stderr, "fake modem: played %lu samples\n", fk_v.got); fk_v.mode = 0; at = 0; n = (size_t)snprintf(out, sizeof(out), "\r\nVCON\r\n"); return 1; }
+        if (*v != 0x10) return 1;
+      } else if (*v == 0x10) { fk_v.dle = 1; return 1; }
+      ++fk_v.got; fk_v.level += 1;
+      if (fk_v.level > 512) fprintf(stderr, "fake modem: BUFFER OVERFLOW\n");
+    } else if (k == 0 && fk_v.mode == 2) {
+      if (fk_v.dle && *v == 0x1B) { fk_v.mode = 0; at = 0; n = (size_t)snprintf(out, sizeof(out), "\x10\x03\r\nVCON\r\n"); }
+      fk_v.dle = *v == 0x10;
+    } else if (k == 0) {
+      size_t l = strlen(cmd);
+      if (*v == '\r') {
+        const char *end = "OK";
+        const char *no = getenv("IT8888_FAKE_MODEM_NOVOICE");
+        if (!strcmp(cmd, "AT+FCLASS=8")) { if (no) end = "ERROR"; else fk_v.voice = 1; }
+        else if (!strcmp(cmd, "AT+FCLASS=0")) fk_v.voice = 0;
+        else if (!strncmp(cmd, "AT+V", 4) && !fk_v.voice) end = "ERROR";
+        else if (!strncmp(cmd, "AT+VSM=12", 9)) end = "ERROR";      /* only the numbers 0 and 1 for LIN1 and LIN2 */
+        else if (!strncmp(cmd, "AT+VSM=", 7)) fk_wide = cmd[7] == '1';
+        else if (!strncmp(cmd, "AT+VLS=", 7)) end = "VCON";
+        else if (!strcmp(cmd, "AT+VTX") || !strcmp(cmd, "AT+VRX")) {
+          double t = fk_sec();
+          memset(&fk_v, 0, sizeof(fk_v));
+          fk_v.voice = 1; fk_v.mode = cmd[4] == 'T' ? 1 : 2; fk_v.t0 = t;
+          end = "CONNECT";
+        }
+        n = (size_t)snprintf(out, sizeof(out), "%s\r\r\n%s\r\n%s\r\n", cmd, !strcmp(cmd, "ATI3") ? "Simulated V.90" : "", end);
+        at = 0; cmd[0] = 0;
+      } else if (l + 1 < sizeof(cmd)) { cmd[l] = (char)*v; cmd[l + 1] = 0; }
+    } else r[k] = *v;
+    return 1;
+  }
+  if (k < 2 && (r[3] & 0x80)) *v = dll[k];
+  else if (k == 0 && at < n) *v = (uint8_t)out[at++];
+  else if (k == 0 && fk_v.mode == 2) {      /* 500 Hz, 16 samples a wave; 10h goes out twice */
+    static const signed char wave[16] = {0, 16, 28, 37, 40, 37, 28, 16, 0, -15, -28, -37, -40, -37, -28, -15};
+    if (fk_v.over) { *v = 0x10; fk_v.over = 0; }
+    else { *v = !fk_wide ? (fk_v.sent & 8 ? 0x7F : 0x80) : fk_v.sent & 1 ? (uint8_t)wave[fk_v.sent / 2 % 16] : 0x55; if (*v == 0x10) fk_v.over = 1; ++fk_v.sent; }
+  }
+  else if (k == 0) *v = 0;
+  else if (k == 2) *v = (uint8_t)(r[2] & 1 ? 0xC1 : 1);
+  else if (k == 6) { *v = 0xB0; if (fk_v.mode == 1) { fk_play_run(); if (fk_v.level > 320) *v = 0xA0; } }
+  else if (k == 5) *v = (uint8_t)(0x60 | (at < n || (fk_v.mode == 2 && (fk_v.over || (fk_sec() - fk_v.t0) * (fk_wide ? 16000.0 : 8000.0) > (double)fk_v.sent))));
+  else *v = r[k];
+  return 1;
+}
 static uint32_t fk_cfg(uint16_t off) {
   uint32_t *r = fk_regs();
   if (r) return r[(off >> 2) & 63];
@@ -539,7 +611,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       uint8_t v = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); if (!fk_pnp_port(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); if (!fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);
@@ -553,7 +625,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       IT8888_PORT_ACCESS a = *(IT8888_PORT_ACCESS *)in;
       double t0 = fk_ms();
       uint8_t v;
-      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_pnp_port(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
+      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
       fk_acc(t0, IT8888_ACC_PORT_WRITE, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 1);

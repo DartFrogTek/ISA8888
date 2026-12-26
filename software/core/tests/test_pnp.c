@@ -197,6 +197,15 @@ int main(void)
     CHECK(sb == 2 && com == 1);
     CHECK(b.p.c[0].csn && b.p.c[1].csn && b.p.c[2].csn && b.p.c[0].csn != b.p.c[2].csn);
   }
+  /* once more, with all on.  The modem's description has no DMA, but its register
+     reads 1 (a CIR3000 on 2026-12-26): that is not a channel */
+  b.p.c[1].reg[0][0x74] = 1;
+  CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == 0 && p.n_parts == 5);
+  for (i = 0; i < p.n_parts; ++i) {
+    isa8888_pnp_id(p.part[i].id, id);
+    if (!strcmp(id, "JTN0001")) CHECK(p.part[i].state == ISA8888_PNP_ON && p.part[i].irq == 4 && !p.part[i].dma);
+    if (!strcmp(id, "CTL0001")) CHECK(p.part[i].state == ISA8888_PNP_ON && p.part[i].irq && p.part[i].dma);
+  }
 
   /* something else on the first read port: the next one is used */
   be = on(&b, 0x8000);

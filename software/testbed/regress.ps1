@@ -185,6 +185,14 @@ if ($known.ContainsKey('bridge-path')) {
     $known.Remove('bridge-path')
 }
 
+# Windows has the bridges' windows closed; `it8888ctl setup` run by hand before this
+# script opens them, and then the known-good lines about them cannot match.  Then
+# those lines are left out on both sides, and -Accept keeps the saved ones.
+function Test-PathOpen([string[]]$lines) { [bool]($lines -match '^PIO to .*every bridge passes it') }
+function Get-PathFixed([string[]]$lines) {
+    @($lines | Where-Object { $_ -notmatch '^PIO to |^(FLAG: )?\[\d+\] (command |I/O window |memory window |I/O enable is off|positive decode and its I/O window)' })
+}
+
 # ---- before anything runs ----
 $need = @{ fdc = 2; gus = 1 }
 $fresh = $true
@@ -235,7 +243,17 @@ if (-not $script:stopped) {
             if (-not $DryRun) {
                 $pl = @(Get-PathLines $r.Lines)
                 if ($r.Exit -ne 0 -or $pl.Count -lt 5) { Fail-Card 'bridge path' $r 'bridge-path failed' }
-                else { $pk = Get-PathKey $pl; Compare-Known 'bridge path' "$pk$many" $pl "adapter $($pk -replace '^bridge-path\.', ''), $($pl.Count) lines" }
+                else {
+                    $pk = Get-PathKey $pl
+                    $text = "adapter $($pk -replace '^bridge-path\.', '')"
+                    $saved = @($known["$pk$many"])
+                    if ((Test-PathOpen $pl) -and $known.ContainsKey("$pk$many") -and -not (Test-PathOpen $saved)) {
+                        $d = @(Compare-Object @(Get-PathFixed $saved) @(Get-PathFixed $pl))
+                        foreach ($x in $d) { Log ("    {0} {1}" -f $(if ($x.SideIndicator -eq '<=') { 'known-good:' } else { 'now:       ' }), $x.InputObject) }
+                        if ($d.Count) { Result 'bridge path' 'FAIL' "$text, differs from known-good (lines above)" }
+                        else { Result 'bridge path' 'PASS' "$text, same as known-good; its windows were open already (setup was run before this), so they were not compared" }
+                    } else { Compare-Known 'bridge path' "$pk$many" $pl "$text, $($pl.Count) lines" }
+                }
             }
         }
     }
