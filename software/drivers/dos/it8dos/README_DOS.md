@@ -38,6 +38,7 @@ it8dos test sha=839D351F1C97
 - Exit code: 0 pass, 1 bad options, 2 not run, 5 a test failed, 6 card access stopped or no setup possible: power off.
 - Options: `disk=1200k` (or `360k-250`, `320k`, `320k-250`), `out=<file>` for an image of the disk, `skip=fdc,gus,ne2k`.
 - `it8dos setup` does only the card setup, `it8dos cards` the setup and the list. The list ends with the DMA channels of the cards that answer; `it8dos test` allows only those. A second run in the same boot writes nothing to the setup. After `gussetup` or `init` it refuses: restart the PC first.
+- `it8dos cards` and `it8dos test` also switch on ISA Plug and Play cards (since 2026-12-26, simulation only) and list what each got. `setup vga` opens port 102h for a VGA card in place of the Plug and Play port.
 - The setup also opens the PicoGUS's control port (since 2026-12-26, passed on the M93p the same day), so the list shows its firmware and mode. The mode is changed in Windows ([how to](../../../../docs/isa8888/testbed.md#picogus-gus-or-sound-blaster)).
 - DOS has no card memory (A0000h-FFFFFh) through the card yet.
 

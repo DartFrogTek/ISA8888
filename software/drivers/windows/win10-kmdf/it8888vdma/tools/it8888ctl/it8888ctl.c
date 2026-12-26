@@ -27,6 +27,7 @@
 #include "../../../../../../core/hw/setup.c"
 #include "../../../../../../core/hw/recover.c"
 #include "../../../../../../core/cards/isa8888_find.c"
+#include "../../../../../../core/cards/isa8888_pnp.c"
 /* 8xxx = the selected card's port block (several cards) */
 #include "card_ports.h"
 
@@ -8911,6 +8912,36 @@ static uint64_t su_now_us(void *c) {
   QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f);
   return (uint64_t)((double)t.QuadPart * 1e6 / (double)f.QuadPart);
 }
+/* Plug and Play cards: "PNP: ..." lines.  The registers are what the card holds: a part that
+   looks at all 16 address bits has the host port (8220h for 220h). */
+static void su_print_pnp(const isa8888_pnp *p) {
+  static const char *const why[] = {"off", "set now", "on", "LEFT OFF: no free port, IRQ or DMA channel that it can use",
+                                    "not switched on here: it wants card memory", "LEFT OFF: it did not take the values"};
+  char id[8], c2[8];
+  int i, k;
+  if (!p->n_cards) { puts("PNP: no Plug and Play card"); return; }
+  for (i = 0; i < p->n_cards; ++i) {
+    isa8888_pnp_id(p->card[i].id, id);
+    printf("PNP: card %s \"%s\"%s\n", id, p->card[i].name, p->card[i].sum_ok ? "" : " (its description has an error)");
+    for (k = 0; k < p->n_parts; ++k) {
+      const isa8888_pnp_part *t = &p->part[k];
+      int j;
+      if (t->card != i) continue;
+      isa8888_pnp_id(t->id, id);
+      isa8888_pnp_id(t->compat, c2);
+      printf("PNP:   %s%s%s: %s", id, t->compat ? " = " : "", t->compat ? c2 : "", why[t->state % 6u]);
+      for (j = 0; j < t->n_io; ++j) printf("%s %Xh", j ? "," : ", ports", t->io[j]);
+      if (t->irq) printf(", IRQ %u", t->irq);
+      if (t->dma) printf(", DMA %u", t->dma);
+      for (j = 0; j < t->n_io; ++j) printf("%s%04X", j ? " " : " [registers ", t->base[j]);
+      puts(t->n_io ? "]" : "");
+    }
+  }
+  if (p->more) puts("PNP: more cards or parts than this tool has room for: those are off");
+  for (k = 0; k < p->n_parts; ++k)
+    if (p->part[k].state == ISA8888_PNP_REFUSED)
+      puts("PNP: a card did not keep what was written: please keep these lines, they are what is needed to look into it");
+}
 static void su_print_cards(const isa8888_found *f) {
   static const char *const vk[] = {"", "VGA", "CGA, Tandy or EGA type", "MDA or Hercules type"};
   char list[80] = "";
@@ -8926,7 +8957,7 @@ static void su_print_cards(const isa8888_found *f) {
     printf("Sound Blaster: answers at 220h, DSP %u.%02u", f->sb_major, f->sb_minor);
     if (f->sb_irq) printf(", IRQ %u", f->sb_irq);
     if (f->sb_dma) printf(", DMA %u", f->sb_dma);
-    puts(f->sb_cfg == ISA8888_SB_CFG_SET ? " (set now, it has no jumpers for them)" : "");
+    puts(f->sb_cfg == ISA8888_SB_CFG_SET ? " (set now, it has no jumpers for them)" : f->sb_pnp ? " (Plug and Play)" : "");
     if (f->sb_cfg == ISA8888_SB_CFG_FIXED)
       puts("Sound Blaster: its IRQ or DMA channel is not right for the bridge, and it did not take new ones (a Plug and Play card?)");
     if (f->gus && f->sb_dma == 3 && f->sb_irq != 5)
@@ -8977,6 +9008,7 @@ static void su_channels(HANDLE h, const isa8888_found *f, int fresh) {
 }
 static int cmd_setup(HANDLE h, int ac, char **av) {
   static isa8888_found f;
+  static isa8888_pnp pnp;
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
   isa8888_setup_ops o;
   isa8888_setup_report rep;
@@ -8985,24 +9017,26 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   IT8888_MEM_MAP m;
   su_ctx x;
   uint32_t alias = 0x8000;
-  int i, rc, plan = 0, usage = 0;
+  int i, rc, plan = 0, usage = 0, vga = 0;
   for (i = 2; i < ac; ++i) {
     if (!strcmp(av[i], "plan")) plan = 1;
     else if (!strcmp(av[i], "pgus")) continue;   /* needed until 2026-12-26: its control port is always open now */
+    else if (!strcmp(av[i], "vga")) vga = 1;
     else usage = 1;
   }
   if (usage) {
-    puts("setup [plan] [pgus]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
+    puts("setup [plan] [pgus] [vga]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
          "  Once per boot, before any card access.  Run again in the same boot it writes nothing and lists the cards again.\n"
          "  plan: print the windows, touch nothing.\n"
          "  pgus: accepted, no effect: the PicoGUS control port (1D0h, at 85D0h) is always opened.\n"
+         "  vga: opens port 102h, which some VGA cards need to switch on, in place of the one for Plug and Play cards (A79h).\n"
          "  Exit 0 = ready, 2 = refused (nothing written), 3 = failed (power off at the wall for 30 s)");
     return 2;
   }
   setvbuf(stdout, NULL, _IONBF, 0);
   (void)alias_get(h, &alias);
   if (plan) {
-    isa8888_setup_windows((uint16_t)alias, w);
+    isa8888_setup_windows((uint16_t)alias, vga, w);
     for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i)
       printf("window %02X: %04X-%04X\n", w[i].reg, w[i].base, w[i].base + (1u << w[i].size_log2) - 1u);
     puts("SETUP: PLAN");
@@ -9038,7 +9072,7 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
 #ifndef IT8888CTL_FAKE
   if (mo_map(h, 0, 0, &m) == 0) o.memory = su_memory;   /* a driver before 0.5 has none */
 #endif
-  o.aspm = su_aspm; o.dma = su_dma; o.stopped = su_stopped; o.say = su_say;
+  o.aspm = su_aspm; o.dma = su_dma; o.stopped = su_stopped; o.say = su_say; o.vga = vga;
   rc = isa8888_setup_run(&o, (uint16_t)alias, &rep);
   if (rc == ISA8888_SETUP_REFUSED) {
     if (rep.state == ISA8888_SETUP_PARTIAL) {
@@ -9059,14 +9093,20 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us;
   if (mo_map(h, 0, 0, &m) == 0 && m.HostBase) be.mem_read = su_mem_read;
   puts("-- cards");
-  if (isa8888_find_cards(&be, (uint16_t)alias, rep.pgus, &f) != 0 || isa8888_sb16_config(&be, (uint16_t)alias, &f) != 0 ||
+  if (isa8888_find_cards(&be, (uint16_t)alias, rep.open, &f) != 0 ||
+      ((rep.open & ISA8888_OPEN_PNP) && isa8888_pnp_setup(&be, (uint16_t)alias, &f, &pnp) != 0) ||
+      isa8888_sb16_config(&be, (uint16_t)alias, &f) != 0 ||
       su_stopped(&x)) {
     puts("SETUP: FAILED at cards (an access was refused or slow). Nothing more was sent. Power off at the wall for 30 s");
     return 3;
   }
-  if (rep.pgus) printf("PICOGUS PORT: %04X\n", isa8888_setup_port((uint16_t)alias, 0x1D0));
+  if (rep.open & ISA8888_OPEN_PGUS) printf("PICOGUS PORT: %04X\n", isa8888_setup_port((uint16_t)alias, 0x1D0));
   else puts("PICOGUS PORT: closed (this boot was set up by an older it8888ctl)");
+  if (rep.open & ISA8888_OPEN_PNP) su_print_pnp(&pnp);
+  else printf("PNP: not looked for (this boot was set up %s)\n", rep.open & ISA8888_OPEN_VGA ? "for a VGA card, or by an older it8888ctl" : "by an older it8888ctl");
   su_print_cards(&f);
+  if (f.video_bios && !f.video && !(rep.open & ISA8888_OPEN_VGA))
+    puts("NOTE: a video BIOS answers, but no video card: it may need port 102h. Power off at the wall for 30 s, then `it8888ctl setup vga` first");
   su_channels(h, &f, rc != ISA8888_SETUP_ALREADY);
   printf("SETUP: %s memory=%s dma=%s\n", rc == ISA8888_SETUP_ALREADY ? "ALREADY" : "DONE", be.mem_read ? "open" : "no", rep.dma ? "ok" : "no");
   return 0;

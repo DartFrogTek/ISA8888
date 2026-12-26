@@ -70,12 +70,15 @@ Since 2026-12-24 every card script uses the same setup, `it8888ctl setup`. The f
 | 300h-37Fh | 8300h-837Fh | NE2000, GUS |
 | 380h-3FFh | 8780h-87FFh | AdLib, video, floppy controller |
 | 280h-2FFh, 46E8h | 8680h-86FFh | PicoMEM, VGA switch-on port |
-| 100h-107h | 8500h-8507h | VGA 102h |
+| A78h-A7Fh | 8A78h-8A7Fh | Plug and Play cards (A79h) |
+| 100h-107h | 8500h-8507h | VGA 102h, only with `setup vga`, in place of the row above |
 | 1D0h-1D3h | 85D0h-85D3h | PicoGUS control port |
 
-These are all six port windows of the IT8888 (config 58h-6Ch, at most 128 ports each). The last one, 58h, is used since 2026-12-26 and passed on the M93p that day with a whole `regress.ps1` run. Before, the PicoGUS control port took the place of the VGA's 102h and needed a power-on of its own.
+These are all the port windows the IT8888 has: six of the IT8888 (config 58h-6Ch, at most 128 ports each). The last one, 58h, is used since 2026-12-26 and passed on the M93p that day with a whole `regress.ps1` run. Before, the PicoGUS control port took the place of the VGA's 102h and needed a power-on of its own.
 
 `it8888ctl setup plan` prints the windows and touches nothing. Run a second time in one boot, `setup` writes nothing and lists the cards again. A boot set up by hand or by a script from before 2026-12-24 is refused.
+
+Plug and Play cards need port A79h, and since 2026-12-26 it has the place of the VGA's port 102h (simulation only). A VGA card that stays silent without 102h needs `it8888ctl setup vga` (`it8dos setup vga` on DOS) as the first setup after a power-on. The setup says so when it sees a video BIOS and no video card. In such a boot, Plug and Play cards are not looked for.
 
 Passed on the M93p on 2026-12-24 behind the ASM1083: one setup, then `regress.ps1` twice with a floppy controller, a PicoGUS and an NE2000. Not tried yet: a video card, a PicoMEM.
 
@@ -115,7 +118,7 @@ Without the bus reset, `pgus_set_sb_mode_safe.ps1` (and `-BackToGus`) in `softwa
 
 **Passed on the M93p behind the ASM1083 on 2026-12-26**, next to a floppy controller and an NE2000: DSP 4.11, 10 s of 8-bit and 10 s of 16-bit tones over DMA 1 (107 and 215 interrupts, none late), and Doom for 55 s with effects by DMA and music on the card's own OPL3. `it8dos setup` on DOS: simulation only.
 
-This card has jumpers for its ports, but none for IRQ and DMA. It keeps those in its mixer and loses them with the power. `it8888ctl setup` (and `it8dos setup` on DOS) looks at them and, when they are missing, sets IRQ 5 and DMA 1. It also takes out a 16-bit DMA channel, because the ISA8888 has 8-bit DMA; the card then sends 16-bit sound over DMA 1. One valid IRQ and one valid 8-bit channel stay as they are. A Plug and Play card does not take the write, and the setup says so.
+This card has jumpers for its ports, but none for IRQ and DMA. It keeps those in its mixer and loses them with the power. `it8888ctl setup` (and `it8dos cards` on DOS) looks at them and, when they are missing, sets IRQ 5 and DMA 1. It also takes out a 16-bit DMA channel, because the ISA8888 has 8-bit DMA; the card then sends 16-bit sound over DMA 1. One valid IRQ and one valid 8-bit channel stay as they are. A Plug and Play card does not take the write, and the setup says so.
 
 1. Jumpers as from the factory, all closed: `IOS0` and `IOS1` (port 220h), `MSEL` and `MPUEN` (MIDI at 330h), `JYEN` (joystick) ([settings](https://th99.classic-computing.de/i/C-D/53587.htm)).
 2. Power off at the wall. Take the PicoGUS out, or leave it in [in GUS mode](#a-ct2230-next-to-a-picogus).
@@ -150,6 +153,29 @@ Stop at the first step that fails or reports a slow access.
 The CT2230's FM music is quiet next to its effects at the level the card starts with. Its profile sets the FM level to the maximum, which sounded better in Doom. `-MixerFm 192` gives the old level.
 
 5. Both in one game, effects on the CT2230 and music on the PicoGUS (passed 2026-12-26): `.\dev_sb.ps1 -Card sb16-ct2230 -GusMusic` ([docs](dosbox-x.md#two-sound-cards-in-one-game)).
+
+## A Plug and Play Sound Blaster 16 (CT4170)
+
+**Passed on the M93p behind the ASM1083 on 2026-12-26 with a CT4170 next to a PicoGUS in GUS mode:** DSP 4.16 at 220h, IRQ 7 and DMA 3, 10 s of an 8-bit tone (107 interrupts, none late), and Doom for 38 s with effects and the card's own FM music. **A CT2940 passed the same day in the same place:** DSP 4.13, a tone, and Doom for 74 s. Not run yet: 16-bit sound, and the setup on DOS.
+
+A Plug and Play card has no jumpers and answers nowhere until software has found it and given it its ports, IRQ and DMA channel. `it8888ctl setup` does that after each power-on (`it8dos cards` on DOS). It takes the first of the card's own choices that is free: a Sound Blaster 16 gets 220h, 330h, 388h, IRQ 5 and DMA 1, or IRQ 7 and DMA 3 next to a GUS. 16-bit sound goes over the same 8-bit channel. A card that is on already stays as it is, and one that wants card memory is not switched on. A Plug and Play NE2000 that is off gets 300h and IRQ 3; its boot ROM stays off.
+
+1. Take every other Sound Blaster out. A PicoGUS must be in GUS mode or out.
+2. Power off at the wall, put the card in, boot.
+3. In an administrator PowerShell, from `software\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64`, with an `it8888ctl.exe` built after this change ([rebuild only the tool](#recovery-without-a-power-off)):
+
+```powershell
+.\it8888ctl.exe setup             # must list the card in its PNP: lines, then: Sound Blaster: answers at 220h ... (Plug and Play)
+.\it8888ctl.exe sb-step-test 2    # reset and version, ports only
+.\it8888ctl.exe sb-step-test 7 mode=autoinit session=1 sb16=1    # a tone by DMA, 10 s, 8-bit
+.\it8888ctl.exe sb-step-test 7 mode=autoinit session=1 sb16=2    # the same, 16-bit over the 8-bit channel
+```
+
+4. Then Doom, from `software\emulators\dosbox-x\run`: `.\dev_sb.ps1 -Card sb16-ct4170 -CardOpl`.
+
+Stop at the first step that fails or reports a slow access. The `PNP:` lines also show what the card's registers hold: `8220` means that the card looks at all 16 address bits, so it is set to the port where the bridge passes 220h on. Next to a GUS, add `ch=3` to the two tone commands. For a CT2940 use `-Card sb16-ct2940`.
+
+The music in Doom is quiet next to its effects on this card too, with the FM level at its maximum. `-SfxVol 4` lowers the effects for one run.
 
 ## Recovery without a power-off
 

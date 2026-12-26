@@ -5,7 +5,7 @@
 
 static uint16_t su_alias(uint16_t alias) { return alias ? alias : (uint16_t)0x8000u; }
 
-int isa8888_setup_windows(uint16_t alias, isa8888_setup_window *out)
+int isa8888_setup_windows(uint16_t alias, int vga, isa8888_setup_window *out)
 {
   static const isa8888_setup_window w[ISA8888_SETUP_WINDOWS] = {
     { ISA8888_CFG_POS_IO1, 7, 0x300 },
@@ -18,10 +18,13 @@ int isa8888_setup_windows(uint16_t alias, isa8888_setup_window *out)
   int i;
   for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i) {
     out[i] = w[i];
+    if (!vga && w[i].reg == ISA8888_CFG_POS_IO5) out[i].base = 0xA78;
     out[i].base = (uint16_t)(out[i].base + su_alias(alias));
   }
   return ISA8888_SETUP_WINDOWS;
 }
+
+uint16_t isa8888_setup_pnp_port(uint16_t alias) { return (uint16_t)(su_alias(alias) + 0xA79u); }
 
 uint16_t isa8888_setup_port(uint16_t alias, uint16_t isa_port)
 {
@@ -37,14 +40,14 @@ const char *isa8888_setup_step_name(int step)
   return step >= 0 && step < ISA8888_STEPS ? n[step] : "?";
 }
 
-int isa8888_setup_state(const isa8888_setup_ops *ops, uint16_t alias, int *pgus)
+int isa8888_setup_state(const isa8888_setup_ops *ops, uint16_t alias, int *open)
 {
   isa8888_cfg_write d[ISA8888_CFG_DEFAULT_COUNT];
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
   uint32_t v = 0;
   int i, n, hit = 0, all = 1;
 
-  *pgus = 0;
+  *open = 0;
   if (ops->cfg_read(ops->ctx, 0x00, &v) != 0 || v == 0xFFFFFFFFul)
     return ISA8888_SETUP_SILENT;
   /* DMA windows of channels 0-3: 0 at power-on, only an init sets them */
@@ -63,14 +66,18 @@ int isa8888_setup_state(const isa8888_setup_ops *ops, uint16_t alias, int *pgus)
   }
   if (!hit)
     return ISA8888_SETUP_NONE;
-  n = isa8888_setup_windows(alias, w);
+  n = isa8888_setup_windows(alias, 0, w);
   for (i = 0; i < n; ++i) {
     if (ops->cfg_read(ops->ctx, w[i].reg, &v) != 0 || v == 0xFFFFFFFFul)
       return ISA8888_SETUP_SILENT;
-    if (w[i].reg == ISA8888_CFG_POS_IO0)   /* the setup before 2026-12-26 left it alone */
-      *pgus = isa8888_cfg_pos_covers(v, w[i].base, 1ul << w[i].size_log2);
-    else if (!isa8888_cfg_pos_covers(v, w[i].base, 1ul << w[i].size_log2))
+    if (isa8888_cfg_pos_covers(v, w[i].base, 1ul << w[i].size_log2)) {
+      if (w[i].reg == ISA8888_CFG_POS_IO0) *open |= ISA8888_OPEN_PGUS;
+      if (w[i].reg == ISA8888_CFG_POS_IO5) *open |= ISA8888_OPEN_PNP;
+    } else if (w[i].reg == ISA8888_CFG_POS_IO5 && isa8888_cfg_pos_covers(v, su_alias(alias) + 0x500ul, 8)) {
+      *open |= ISA8888_OPEN_VGA;
+    } else if (w[i].reg != ISA8888_CFG_POS_IO0) {   /* the setup before 2026-12-26 left that one alone */
       all = 0;
+    }
   }
   return all ? ISA8888_SETUP_READY : ISA8888_SETUP_PARTIAL;
 }
@@ -79,7 +86,7 @@ static int su_windows(const isa8888_setup_ops *ops, uint16_t alias, isa8888_setu
 {
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
   uint32_t v;
-  int i, n = isa8888_setup_windows(alias, w);
+  int i, n = isa8888_setup_windows(alias, ops->vga, w);
   for (i = 0; i < n; ++i) {
     /* fast, as every window so far: behind an ASM1083 the caller's config
        write makes it slow (isa8888_path_slow_decode) */
@@ -111,7 +118,7 @@ int isa8888_setup_run(const isa8888_setup_ops *ops, uint16_t alias, isa8888_setu
   r->bad_reg = 0;
   r->wrote = r->read = 0;
   if (ops->say) ops->say(ops->ctx, ISA8888_STEP_CHECK, -1);
-  r->state = isa8888_setup_state(ops, alias, &r->pgus);
+  r->state = isa8888_setup_state(ops, alias, &r->open);
   if (ops->stopped && ops->stopped(ops->ctx))
     r->state = ISA8888_SETUP_SILENT;
   if (ops->say) ops->say(ops->ctx, ISA8888_STEP_CHECK, r->state == ISA8888_SETUP_SILENT);
@@ -135,7 +142,7 @@ int isa8888_setup_run(const isa8888_setup_ops *ops, uint16_t alias, isa8888_setu
     if (ops->say) ops->say(ops->ctx, step, e != 0);
     if ((ops->stopped && ops->stopped(ops->ctx)) || (e != 0 && !may_fail))
       return ISA8888_SETUP_FAILED;
-    if (step == ISA8888_STEP_WINDOWS) r->pgus = 1;
+    if (step == ISA8888_STEP_WINDOWS) r->open = ISA8888_OPEN_PGUS | (ops->vga ? ISA8888_OPEN_VGA : ISA8888_OPEN_PNP);
     if (step == ISA8888_STEP_MEMORY) r->memory = e == 0;
     if (step == ISA8888_STEP_ASPM) r->aspm = e == 0;
     if (step == ISA8888_STEP_DMA) r->dma = e == 0;

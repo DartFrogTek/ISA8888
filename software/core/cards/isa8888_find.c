@@ -51,13 +51,21 @@ static int fc_pgus(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
 }
 
 /* a DSP: reset, wait for AAh, ask its version */
-static int fc_sb(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
+int isa8888_find_sb(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
 {
   uint8_t a, b, c = 0;
   int i;
   FC_R(0x22C, &a);
   FC_R(0x22E, &b);
-  if (a == 0xFF && b == 0xFF) return 0;
+  if (a == 0xFF && b == 0xFF) {
+    /* an empty slot, or a card with a byte waiting (bit 7 of 22Eh) that reads its
+       unused bits as ones: a CT4170 after it is switched on, or after a reset that
+       nobody read the answer of.  Taking the byte tells. */
+    FC_R(0x22A, &c);
+    FC_R(0x22E, &b);
+    if (c == 0xFF && b == 0xFF) return 0;
+    c = 0;
+  }
   FC_W(0x226, 1);
   fc_wait_us(be, 5);
   FC_R(0x22E, &b);
@@ -104,6 +112,7 @@ int isa8888_sb16_config(const isa8888_backend *be, uint16_t alias, isa8888_found
   uint8_t r80, r81, want;
   /* a GUS has IRQ 5 and DMA 1: this one goes out of its way */
   const uint8_t irq = f->gus ? 7 : 5, dma = f->gus ? 3 : 1;
+  const uint8_t pnp_irq = f->sb_irq, pnp_dma = f->sb_dma;
   int wrote = 0;
   if (!f->sb || f->sb_major < 4) return 0;
   FC_W(0x224, 0x81);
@@ -111,6 +120,20 @@ int isa8888_sb16_config(const isa8888_backend *be, uint16_t alias, isa8888_found
   FC_W(0x224, 0x80);
   FC_R(0x225, &r80);
   if (r80 == 0xFF && r81 == 0xFF) return 0;
+  if (f->sb_pnp) {
+    /* the Plug and Play registers have the last word; only a 16-bit channel
+       that the mixer still names is taken out */
+    f->sb_cfg = ISA8888_SB_CFG_PNP;
+    if ((r81 & SB_HIGH_DMA) && pnp_dma) {
+      FC_W(0x224, 0x81);
+      FC_R(0x224, &r81);
+      FC_W(0x225, (uint8_t)(1u << pnp_dma));
+      FC_R(0x225, &r81);
+    }
+    f->sb_irq = pnp_irq;
+    f->sb_dma = pnp_dma;
+    return 0;
+  }
   if (!sb_irq_of(r80) || (f->gus && sb_irq_of(r80) == 5)) {
     FC_W(0x225, (uint8_t)(irq == 7 ? 0x04 : 0x02));
     FC_R(0x225, &r80);
@@ -166,7 +189,7 @@ static int fc_crtc(const isa8888_backend *be, uint16_t alias, uint16_t index, in
   return 0;
 }
 
-static int fc_video(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
+static int fc_video(const isa8888_backend *be, uint16_t alias, int port102, isa8888_found *f)
 {
   uint8_t v;
   int yes;
@@ -178,7 +201,7 @@ static int fc_video(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
   if (yes) { f->video = ISA8888_VIDEO_MONO; return 0; }
   /* switch a VGA on, as a PC BIOS does: 46E8h (2E8h in 10 bits), 102h and 3C3h */
   FC_W(0x2E8, 0x16);
-  FC_W(0x102, 1);
+  if (port102) FC_W(0x102, 1);
   FC_W(0x2E8, 0x0E);
   FC_W(0x3C3, 1);
   FC_R(0x3CC, &v);
@@ -187,7 +210,7 @@ static int fc_video(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
   return 0;
 }
 
-int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int pgus, isa8888_found *f)
+int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int opened, isa8888_found *f)
 {
   uint8_t v, w;
   int i;
@@ -210,10 +233,10 @@ int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int pgus, isa8
     f->picomem = v == (uint8_t)(w + 1u);
   }
 
-  if (pgus && fc_pgus(be, alias, f) != 0) return -1;
-  if (fc_sb(be, alias, f) != 0) return -1;
+  if ((opened & ISA8888_OPEN_PGUS) && fc_pgus(be, alias, f) != 0) return -1;
+  if (isa8888_find_sb(be, alias, f) != 0) return -1;
 
-  if (fc_video(be, alias, f) != 0) return -1;
+  if (fc_video(be, alias, opened & ISA8888_OPEN_VGA, f) != 0) return -1;
 
   if (be->mem_read) {
     f->n_areas = isa8888_mem_scan(be, 0xA0000ul, 0xFFFFFul, f->area, ISA8888_FOUND_AREAS);

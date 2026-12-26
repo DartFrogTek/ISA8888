@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * isa8888_find - which cards answer behind an IT8888 that setup.h has opened.
- * `pgus`: that setup opened the PicoGUS's control port too, so it is asked.
- * Without it a PicoGUS is found as the card it plays, only not by name.
+ * `opened`: what setup.h says is open.  With ISA8888_OPEN_PGUS the PicoGUS's
+ * control port is asked too (without it a PicoGUS is found as the card it plays,
+ * only not by name); with ISA8888_OPEN_VGA a sleeping VGA is also woken through
+ * 102h.  Plug and Play cards answer nowhere before isa8888_pnp_setup.
  *
  * Runs on the service contract (isa8888_backend), so on the Windows driver, on
  * DOS and on the simulators.  Most checks only read.  What is written: the
@@ -18,6 +20,7 @@
 
 #include "isa8888_bridge.h"
 #include "isa8888_mem.h"
+#include "../include/isa8888/setup.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +49,7 @@ typedef struct isa8888_found {
   int sb;   uint8_t sb_major, sb_minor; /* a DSP at 220h, a PicoGUS's too */
   uint8_t sb_dma;                     /* 1 or 3 as its mixer says (DSP 4 and up); 0 = not known */
   uint8_t sb_irq;                     /* 2, 5, 7 or 10 the same way; 0 = not known */
+  int sb_pnp;                         /* 1 = switched on by isa8888_pnp_setup; IRQ and DMA are from there */
   int sb_cfg;                         /* enum isa8888_sb_cfg, after isa8888_sb16_config */
   int pgus; uint8_t pgus_protocol, pgus_mode; char pgus_fw[48];
   int ne2k; uint8_t ne2k_cr;          /* 300h */
@@ -60,11 +64,14 @@ enum isa8888_sb_cfg {
   ISA8888_SB_CFG_NONE = 0,    /* no Sound Blaster 16, or no mixer answers */
   ISA8888_SB_CFG_KEPT,        /* it had an IRQ and one 8-bit DMA channel */
   ISA8888_SB_CFG_SET,         /* set now */
-  ISA8888_SB_CFG_FIXED        /* it does not take the write: Plug and Play, a PicoGUS */
+  ISA8888_SB_CFG_FIXED,       /* it does not take the write: Plug and Play, a PicoGUS */
+  ISA8888_SB_CFG_PNP          /* set by Plug and Play; its mixer may not show it */
 };
 
 /* 0 = looked at everything; -1 = an access failed: nothing more was sent. */
-int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int pgus, isa8888_found *f);
+int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int opened, isa8888_found *f);
+/* only the Sound Blaster at 220h, after something was switched on; sets sb.. in f */
+int isa8888_find_sb(const isa8888_backend *be, uint16_t alias, isa8888_found *f);
 
 /*
  * A Sound Blaster 16 without IRQ and DMA jumpers (CT2230 and the like) keeps

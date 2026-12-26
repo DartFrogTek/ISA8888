@@ -273,19 +273,19 @@ Added 2026-12-20. Part of the plug and play goal.
 
 **Why:** SB16 PnP, AWE32/64 and many later network cards stay silent until software runs the ISA PnP isolation protocol. The protocol uses the ADDRESS port 279h, WRITE_DATA A79h and a READ_DATA port that software picks. Without it they never answer at all, and they are probably the most common card a user will plug in.
 
-**To do:** isolation, reading each card's resource data, and assigning ports, IRQ and DMA, in core as a module on `isa8888_backend`. Driver, it8dos and DOSBox-X then use it.
+**Status, 2026-12-26:** passed on the M93p with a CT4170 (220h, IRQ 7, DMA 3 next to a PicoGUS; DSP 4.16) and a CT2940 (the same, DSP 4.13): a tone, and Doom with effects and music. The NE2000 there turned out to be Plug and Play too (EDI0119). It answered at 300h by itself next to the CT4170 and was silent next to the CT2940, so since then the setup switches it on at 300h, IRQ 3 when it is off (simulation only). Core `cards/isa8888_pnp.c` does the isolation, reads each card's description and gives its parts free ports, an IRQ and an 8-bit DMA channel. `it8888ctl setup` and `it8dos cards` use it, so DOSBox-X finds the card ready ([how to](../isa8888/testbed.md#a-plug-and-play-sound-blaster-16-ct4170)). Not done: cards that need memory, and a way to choose ports, IRQ and DMA by hand.
 
-**Ports (worked out 2026-12-26, not tried):** 279h is inside today's window 8200h-827Fh (as 8279h). A READ_DATA port fits there too, for example 273h. A79h is not: cards decode 12 address bits for it, so it must go out as 8A79h, and all six IT8888 windows are in use. One has to be given up for it, probably the VGA's 102h (8500h) when no video card is fitted. That must happen in the once-per-boot setup.
+**Ports:** 279h goes out as 8279h and values come back at 273h (8273h), both in windows that were open already. Cards look at 12 address bits for A79h, so it must go out as 8A79h, and all six IT8888 windows were in use. It has the window of the VGA's 102h now; `setup vga` gives that back for a boot. A card that looks at all 16 address bits gets the bridge's port (8220h for 220h) in its registers.
 
 **Cards here to test with (2026-12-26):**
 
 | Card | Plug and Play | What it is good for |
 |---|---|---|
 | Sound Blaster 16 CT2230 (1994) | no: [jumpers for the port, IRQ and DMA set by software](https://www.dosdays.co.uk/topics/sb16.php) | first real Sound Blaster. Real OPL3 (CT1747). From a photo all jumpers are closed, as from the factory: 220h, MIDI at 330h. The card setup gives it IRQ 5 and DMA 1 since 2026-12-26. Passed that day: 8-bit and 16-bit tones over DMA 1, and Doom with its own OPL3 ([how to](../isa8888/testbed.md#a-sound-blaster-16-ct2230)) |
-| Sound Blaster 16 CT4170 | [yes](https://retronn.de/imports/hwgal/hw_ct4170.html), Vibra16XV | first Plug and Play test. [Reported to work with 8-bit DMA alone, in an 8-bit slot](https://www.vogons.org/viewtopic.php?p=858264). FM is Creative's own copy of the OPL3 |
-| Sound Blaster 16 CT2940 | [yes](https://www.dosdays.co.uk/topics/sb16.php) | second Plug and Play test |
+| Sound Blaster 16 CT4170 | [yes](https://retronn.de/imports/hwgal/hw_ct4170.html), Vibra16XV | first Plug and Play test, passed 2026-12-26. [Reported to work with 8-bit DMA alone, in an 8-bit slot](https://www.vogons.org/viewtopic.php?p=858264). FM is Creative's own copy of the OPL3 |
+| Sound Blaster 16 CT2940 | [yes](https://www.dosdays.co.uk/topics/sb16.php) | second Plug and Play test, passed 2026-12-26 |
 | UMAX UDS-IS11 (970160-07, 1996), SCSI for scanners | not this revision, from a photo: chip DTCT-436, port set by J2-J4 and IRQ by J5-J9, all empty pads. No jumper = 340h-35Fh by the table on the board. [The later 970160-16 has Plug and Play](https://lkml.rescloud.iu.edu/9901.0/0121.html) | SCSI without DMA, later. 340h clashes with the PicoGUS in GUS mode (340h-34Fh); a jumper on J4 alone should give 320h-33Fh |
-| Jaton Communicator V.90 modem (1999) | [by jumpers](https://www.manualsdir.com/manuals/131713/jaton-communicator-v90.html?page=15): COM1-4 or Plug and Play (all of 9 to 27 fitted). On the photo it looks set to COM2, IRQ 3 | Plug and Play test with a card that is not a sound card. Ambient MD4450C and MD5650D with their own flash and RAM, so it looks like a real modem and not a software one. COM1 and COM3 land on the IT8888's DMA registers in the alias block (83E8h, 83F8h), COM2 and COM4 are in no window |
+| Jaton Communicator V.90 modem (1999) | [by jumpers](https://www.manualsdir.com/manuals/131713/jaton-communicator-v90.html?page=15): COM1-4 or Plug and Play (all of 9 to 27 fitted). On the photo it looks set to COM2, IRQ 3 | Plug and Play test with a card that is not a sound card. Ambient MD4450C and MD5650D with their own flash and RAM, so it looks like a real modem and not a software one. COM1 and COM2 are reached at 87F8h and 86F8h, inside today's windows |
 
 A Sound Blaster at 220h and the PicoGUS in Sound Blaster mode clash: keep the PicoGUS in GUS mode or take it out.
 
@@ -299,7 +299,7 @@ Grown into a full design on 2026-12-20: [CONTROL_PANEL.md](CONTROL_PANEL.md) (sk
 
 For now everything stays stock: no mixer writes, and the games keep their shipped volumes. Line-in recordings measured the card's FM music 3 to 14 dB under its digital effects (SB_STEP_TEST_REVIEW.md (research repo) 42f-42g). But the speakers in use are poor, so it isn't clear how much of what was heard is the card and how much the speakers. Instead of fixed per-game or per-card values, users get a control.
 
-Heard again on 2026-12-26 with `dev_sb.ps1 -CardOpl` (Doom, music and effects both at 8): loud effects, low music. To investigate soon. A real Sound Blaster 16 (CT2230) with the same Doom volumes, the same day: "maybe a bit" loud, but more level than the PicoGUS. The bridge writes no levels in either case, so most of it is probably the PicoGUS's own mix of its effects and FM music: start there.
+Heard again on 2026-12-26 with `dev_sb.ps1 -CardOpl` (Doom, music and effects both at 8): loud effects, low music. To investigate soon. A real Sound Blaster 16 (CT2230) with the same Doom volumes, the same day: "maybe a bit" loud, but more level than the PicoGUS. The bridge writes no levels in either case, so most of it is probably the PicoGUS's own mix of its effects and FM music: start there. **Later that day:** a CT4170 and a CT2940 have the same loud effects and low music, with the FM level at its maximum. So the PicoGUS is probably not the cause. What all these runs share is Doom's own volumes and the bridge: check those two first.
 
 **Scope, first cut:**
 

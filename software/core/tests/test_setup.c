@@ -7,6 +7,7 @@
 #include <string.h>
 
 static int bad;
+#define BOTH (ISA8888_OPEN_PGUS | ISA8888_OPEN_PNP)
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++bad; } } while (0)
 
 typedef struct hw {
@@ -80,18 +81,18 @@ int main(void)
     CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_OK);
     CHECK(!strcmp(h.log, "ibmad"));
     CHECK(r.state == ISA8888_SETUP_NONE && r.memory && r.aspm && r.dma);
-    CHECK(h.writes == ISA8888_SETUP_WINDOWS && r.pgus);
+    CHECK(h.writes == ISA8888_SETUP_WINDOWS && r.open == BOTH);
     CHECK(h.cfg[0x58 >> 2] == (k ? 0xA20095D0ul : 0xE20085D0ul));
     /* again: ready, no write, only the DMA buffer is looked at */
     h.log[0] = 0; h.writes = 0;
     CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_ALREADY);
-    CHECK(!strcmp(h.log, "d") && h.writes == 0 && r.state == ISA8888_SETUP_READY && r.pgus);
+    CHECK(!strcmp(h.log, "d") && h.writes == 0 && r.state == ISA8888_SETUP_READY && r.open == BOTH);
     /* the other block's setup is not this one's */
     CHECK(isa8888_setup_state(&o, k ? 0x8000 : 0x9000, &pg) == ISA8888_SETUP_PARTIAL && !pg);
   }
 
   /* no window touches the DMA registers 8380-83FF; every card port is in one */
-  isa8888_setup_windows(0, w);
+  isa8888_setup_windows(0, 0, w);
   for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i) {
     for (k = 0; k < i; ++k)
       CHECK(w[k].reg != w[i].reg && (w[k].base + (1u << w[k].size_log2) <= w[i].base || w[i].base + (1u << w[i].size_log2) <= w[k].base));
@@ -100,7 +101,7 @@ int main(void)
     CHECK(b < 0x8380u || a > 0x83FFu);
   }
   {
-    static const uint16_t p[] = { 0x102, 0x1D0, 0x1D1, 0x1D2, 0x220, 0x22F, 0x240, 0x2A0, 0x2A3, 0x2AF, 0x2E8, 0x300, 0x31F, 0x340, 0x347,
+    static const uint16_t p[] = { 0x1D0, 0x1D1, 0x1D2, 0x220, 0x22F, 0x240, 0x2A0, 0x2A3, 0x2AF, 0x2E8, 0x300, 0x31F, 0x340, 0x347,
                                   0x388, 0x3B4, 0x3C0, 0x3DA, 0x3F0, 0x3F7 };
     for (k = 0; k < (int)(sizeof(p) / sizeof(p[0])); ++k) {
       uint16_t hp = isa8888_setup_port(0, p[k]);
@@ -109,6 +110,7 @@ int main(void)
       for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i) in |= hp >= w[i].base && hp < w[i].base + (1u << w[i].size_log2);
       CHECK(in);
     }
+    CHECK(w[4].base <= isa8888_setup_pnp_port(0) && isa8888_setup_pnp_port(0) < w[4].base + 8u && isa8888_setup_pnp_port(0x9000) == 0x9A79);
     CHECK(isa8888_setup_port(0, 0x2E8) == 0x86E8);   /* 46E8h */
     CHECK(isa8888_setup_port(0, 0x3F4) == 0x87F4 && isa8888_setup_port(0x9000, 0x1D0) == 0x95D0);
   }
@@ -118,7 +120,14 @@ int main(void)
   o = power_on(&h, 0x8000);
   CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK);
   h.cfg[0x58 >> 2] = 0xE4000220ul; h.writes = 0;
-  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && !r.pgus && h.writes == 0);
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && r.open == ISA8888_OPEN_PNP && h.writes == 0);
+  /* for a VGA: 102h in place of A79h, known again later; so is a boot by the
+     setup from before Plug and Play, which was always so */
+  o = power_on(&h, 0x8000);
+  o.vga = 1;
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK && r.open == (ISA8888_OPEN_PGUS | ISA8888_OPEN_VGA) && h.cfg[0x6C >> 2] == 0xE3008500ul);
+  o.vga = 0; h.writes = 0;
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && r.open == (ISA8888_OPEN_PGUS | ISA8888_OPEN_VGA) && h.writes == 0);
   /* one of the others missing is a partial setup, whatever 58h has */
   h.cfg[0x58 >> 2] = 0xE20085D0ul; h.cfg[0x6C >> 2] = 0;
   CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_REFUSED && r.state == ISA8888_SETUP_PARTIAL && h.writes == 0);

@@ -24,6 +24,7 @@
 #include "../../../core/fdc/fdc.c"
 #include "../../../core/cards/isa8888_mem.c"
 #include "../../../core/cards/isa8888_find.c"
+#include "../../../core/cards/isa8888_pnp.c"
 #include "../../../core/cards/isa8888_floppy.c"
 #include "../../../core/cards/isa8888_fdcgus.c"
 #include "../../../core/cards/isa8888_ne2k.c"
@@ -290,8 +291,8 @@ extern unsigned read_msw(void);
 #pragma aux read_msw = 0x0F 0x01 0xE0 value [ax];
 
 /* 0 = set up; 2 = not run, 6 = something is wrong with the card's PCI side */
-/* *pgus: 1 = the PicoGUS's control port is open */
-static int do_setup(su *s, int *pgus) {
+/* *open: ISA8888_OPEN_.. bits*/
+static int do_setup(su *s, int vga, int *open) {
   isa8888_setup_ops op;
   isa8888_setup_report r;
   unsigned i;
@@ -327,6 +328,7 @@ static int do_setup(su *s, int *pgus) {
   op.aspm = su_aspm;
   op.dma = su_dma;
   op.say = su_say;
+  op.vga = vga;
 
   if (isa8888_setup_state(&op, it8_alias, &rc) == ISA8888_SETUP_NONE && block_taken(&s->p)) {
     say("Ports %04X-%04X are in use: pick another block, for example it8dos -a A000 ...", it8_alias,
@@ -354,7 +356,7 @@ static int do_setup(su *s, int *pgus) {
     say("The setup failed at: %s. Power off for 30 seconds.", isa8888_setup_step_name(r.step));
     return 6;
   }
-  *pgus = r.pgus;
+  *open = r.open;
   if (!r.dma) {
     say("No 64 KB of conventional memory free for the DMA buffer.");
     return 2;
@@ -363,6 +365,27 @@ static int do_setup(su *s, int *pgus) {
 }
 
 static int found_n(const isa8888_found *f) { return (f->fdc != 0) + (f->gus != 0) + (f->ne2k != 0); }
+
+static void print_pnp(const isa8888_pnp *p) {
+  static const char *const why[] = {"off", "set now", "on", "left off: nothing free that it can use", "not switched on: wants card memory",
+                                    "left off: it did not take the values"};
+  char id[8], m[96];
+  int i, k, j, n;
+  for (i = 0; i < p->n_cards; ++i) {
+    isa8888_pnp_id(p->card[i].id, id);
+    say("Plug and Play card %s %s%s", id, p->card[i].name, p->card[i].sum_ok ? "" : " (its description has an error)");
+    for (k = 0; k < p->n_parts; ++k) {
+      const isa8888_pnp_part *t = &p->part[k];
+      if (t->card != i) continue;
+      m[0] = 0;
+      for (j = n = 0; j < t->n_io; ++j) n += sprintf(m + n, "%s %Xh (%04X)", j ? "," : ": ports", t->io[j], t->base[j]);
+      if (t->irq) n += sprintf(m + n, ", IRQ %u", t->irq);
+      if (t->dma) sprintf(m + n, ", DMA %u", t->dma);
+      isa8888_pnp_id(t->id, id);
+      say("  %s %s%s", id, why[t->state % 6u], m);
+    }
+  }
+}
 
 static void print_found(const isa8888_found *f) {
   say("Cards that answer:");
@@ -374,7 +397,7 @@ static void print_found(const isa8888_found *f) {
   }
   if (f->gus) say("  Gravis Ultrasound at 240h%s", f->pgus ? "" : " (a PicoGUS in GUS mode, or a real one)");
   if (f->sb) say("  Sound Blaster at 220h, DSP %u.%02u", f->sb_major, f->sb_minor);
-  if (f->sb && f->sb_cfg) say("    IRQ %u, DMA %u%s", f->sb_irq, f->sb_dma, f->sb_cfg == ISA8888_SB_CFG_SET ? ", set now" :
+  if (f->sb && f->sb_cfg) say("    IRQ %u, DMA %u%s", f->sb_irq, f->sb_dma, f->sb_cfg == ISA8888_SB_CFG_SET ? ", set now" : f->sb_pnp ? " (Plug and Play)" :
                               f->sb_cfg == ISA8888_SB_CFG_FIXED ? ": not right for the bridge, and it did not take new ones" : "");
   if (f->ne2k) say("  NE2000 at 300h (reads %02X)", f->ne2k_cr);
   if (f->picomem) say("  PicoMEM at 2A0h");
@@ -636,10 +659,11 @@ static int fd8888_resident(void) {
 
 int it8_cmd_cards(int argc, char **argv) {
   int testing = !strcmp(argv[1], "test"), listing = testing || !strcmp(argv[1], "cards");
-  int pgus = 0, i, rc;
+  int opened = 0, vga = 0, i, rc;
   const char *skip = "", *log = "IT8DOS.LOG", *out = NULL, *sum = NULL;
   static su s;
   static isa8888_found f;
+  static isa8888_pnp pnp;
   static char hex[65];
   isa8888_svc_stats st;
   u32 us;
@@ -649,6 +673,7 @@ int it8_cmd_cards(int argc, char **argv) {
     char *v = strchr(argv[i], '=');
     if (v) ++v;
     if (!strcmp(argv[i], "pgus") && !testing) continue;   /* needed until 2026-12-26 */
+    else if (!strcmp(argv[i], "vga")) vga = 1;           /* port 102h in place of the Plug and Play port */
     else if (v && *v && !strncmp(argv[i], "log=", 4)) log = v;
     else if (testing && v && !strncmp(argv[i], "disk=", 5) && isa8888_fdc_geometry_by_name(v)) geom = v;
     else if (testing && v && *v && strlen(v) <= 64 && !strncmp(argv[i], "sha=", 4)) want_sha = v;
@@ -680,7 +705,7 @@ int it8_cmd_cards(int argc, char **argv) {
     goto done;
   }
   memset(&s, 0, sizeof s);
-  rc = do_setup(&s, &pgus);
+  rc = do_setup(&s, vga, &opened);
   if (rc || !listing)
     goto done;
 
@@ -693,9 +718,11 @@ int it8_cmd_cards(int argc, char **argv) {
     goto done;
   }
   note("asking every card port");
-  if (isa8888_find_cards(B, it8_alias, pgus, &f) || isa8888_sb16_config(B, it8_alias, &f)) {
+  if (isa8888_find_cards(B, it8_alias, opened, &f) ||
+      ((opened & ISA8888_OPEN_PNP) && isa8888_pnp_setup(B, it8_alias, &f, &pnp)) || isa8888_sb16_config(B, it8_alias, &f)) {
     result("cards that answer", "FAIL", "a card access was slow");
   } else {
+    print_pnp(&pnp);
     print_found(&f);
     /* only the DMA channels of the cards that answer, as `it8888ctl setup` on Windows */
     i = isa8888_found_channels(&f, CARDS_CHANNELS);

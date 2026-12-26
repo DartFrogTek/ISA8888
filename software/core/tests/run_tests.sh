@@ -51,6 +51,9 @@ ${CC:-cc} $cflags \
   "$here/test_find.c" "$core/cards/isa8888_find.c" "$core/cards/isa8888_mem.c" "$core/cards/isa8888_gf1.c" "$core/hw/setup.c" \
   "$core/hw/it8888_cfg.c" -o "$out/test_find"
 ${CC:-cc} $cflags \
+  "$here/test_pnp.c" "$core/cards/isa8888_pnp.c" "$core/cards/isa8888_find.c" "$core/cards/isa8888_mem.c" "$core/cards/isa8888_gf1.c" \
+  "$core/hw/setup.c" "$core/hw/it8888_cfg.c" -o "$out/test_pnp"
+${CC:-cc} $cflags \
   "$here/test_irq_route.c" "$core/hw/irq_route.c" -o "$out/test_irq_route"
 ${CC:-cc} $cflags \
   "$here/test_irqline.c" -o "$out/test_irqline"
@@ -80,6 +83,7 @@ ${CC:-cc} $cflags \
 "$out/test_ne2k"
 "$out/test_setup"
 "$out/test_find"
+"$out/test_pnp"
 "$out/test_recover"
 "$out/test_irq_route"
 "$out/test_irqline"

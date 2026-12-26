@@ -8,6 +8,7 @@
 #include "../public.h"
 #include "isa8888_backend_sim.h"
 #include "it8888_fake.h"
+#include "../../../../../../../core/tests/pnp_card.h"
 #undef DeviceIoControl
 
 static isa8888_backend g_be;
@@ -311,6 +312,39 @@ static int fk_sb16_write(uint16_t port, uint8_t v) {
   if (!getenv("IT8888_FAKE_SB16_RO")) (void)fk_sb16_regs(r, 1);
   return 1;
 }
+/* IT8888_FAKE_PNP=<file>: the Sound Blaster is a Plug and Play card (core tests/pnp_card.h) and
+   answers only where it was switched on.  A file that is missing = the card after power-on. */
+static int fk_pnp(pnp_bus *b, int save) {
+  const char *fn = getenv("IT8888_FAKE_PNP");
+  FILE *f;
+  int ok = 0;
+  if (!fn || !*fn) return 0;
+  if (save) {
+    if ((f = fopen(fn, "wb")) != NULL) { fwrite(b, sizeof(*b), 1, f); fclose(f); }
+    return 1;
+  }
+  if ((f = fopen(fn, "rb")) != NULL) { ok = fread(b, sizeof(*b), 1, f) == 1; fclose(f); }
+  if (!ok) { memset(b, 0, sizeof(*b)); b->n = 1; pnp_vibra16(&b->c[0], 1); pnp_power_on(b); }
+  return 1;
+}
+static pnp_bus g_pnp;
+static int g_pnp_have;
+/* 1 = the port is the card's and is done here */
+static int fk_pnp_port(uint16_t port, uint8_t *v, int write) {
+  uint16_t p = port & 0x3FFu;
+  if (!g_pnp_have) g_pnp_have = fk_pnp(&g_pnp, 0) ? 1 : -1;
+  if (g_pnp_have < 0) return 0;
+  if (!fk_open(port)) { if (!write) *v = 0xFF; return 1; }
+  if (write && ((port & 0xFFFu) == 0x279 || (port & 0xFFFu) == 0xA79)) {
+    if ((port & 0xFFFu) == 0x279) pnp_address(&g_pnp, *v);
+    else { pnp_data(&g_pnp, *v); (void)fk_pnp(&g_pnp, 1); }
+    return 1;
+  }
+  if (!write && pnp_read(&g_pnp, p, v)) return 1;
+  if (p < 0x220 || p > 0x22F || pnp_at(&g_pnp, 0, 0, 0, 16, port) >= 0) return 0;
+  if (!write) *v = 0xFF;
+  return 1;
+}
 static uint32_t fk_cfg(uint16_t off) {
   uint32_t *r = fk_regs();
   if (r) return r[(off >> 2) & 63];
@@ -505,7 +539,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       uint8_t v = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); if (!fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); if (!fk_pnp_port(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);
@@ -518,7 +552,8 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     if (in && inb >= sizeof(IT8888_PORT_ACCESS)) {
       IT8888_PORT_ACCESS a = *(IT8888_PORT_ACCESS *)in;
       double t0 = fk_ms();
-      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { fk_slow(); if (!fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
+      uint8_t v;
+      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_pnp_port(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
       fk_acc(t0, IT8888_ACC_PORT_WRITE, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 1);

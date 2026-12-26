@@ -30,6 +30,7 @@ It checks out DOSBox-X at the pinned commit as the submodule `software/emulators
 | `dev_gus_doom.ps1` | PicoGUS in GUS mode | `.\dev_gus_doom.ps1` (music on; `-NoMusic` for effects only) |
 | `dev_sb.ps1` | PicoGUS in Sound Blaster mode | `.\dev_sb.ps1 -CardOpl` (Doom; without `-CardOpl` there is no music), `.\dev_sb.ps1 -Game duke3d` |
 | `dev_sb.ps1` | Sound Blaster 16 CT2230 ([setup](testbed.md#a-sound-blaster-16-ct2230)) | `.\dev_sb.ps1 -Card sb16-ct2230 -CardOpl` |
+| `dev_sb.ps1` | Sound Blaster 16 CT4170, Plug and Play ([setup](testbed.md#a-plug-and-play-sound-blaster-16-ct4170)) | `.\dev_sb.ps1 -Card sb16-ct4170 -CardOpl` |
 | `dev_ne2k.ps1` | NE2000 | `.\dev_ne2k.ps1` |
 | `run_test.ps1` | any card and program profile | `.\run_test.ps1 -Program doom -Card sb20-picogus` |
 | `dev_floppy.ps1` | the floppy drive on a DTK PII-101 FDC | `.\dev_floppy.ps1` (live A:), `-Snapshot` (whole-disk image first) |
@@ -241,7 +242,7 @@ A video card can join the PicoGUS on a backplane, with or without the NE2000 and
 
 - The first script after a power-off sets all the cards up. In that boot `dev_vga.ps1` and `dev_gus_doom.ps1` without `-Video` work too.
 - `-Video` takes the card types above. With SVSET in `software\testbed\byo\serdavision` it switches a SerdaVision to that type first. Without it, or with `-NoSwitch`, the card is used as it is.
-- The IT8888 has six port windows, and this uses five: 300h-37Fh (NE2000 and PicoGUS), 240h-24Fh (PicoGUS), 780h-7FFh (video and floppy controller), 46E8h and 102h.
+- The IT8888 has six port windows, and this uses five: 300h-37Fh (NE2000 and PicoGUS), 240h-24Fh (PicoGUS), 780h-7FFh (video and floppy controller), 46E8h and 102h. Since 2026-12-26 `it8888ctl setup` opens 102h only with `setup vga` ([why](testbed.md#one-card-setup-per-boot)): run that first if a VGA card stays silent.
 - That setup passed on the M93p on 2026-12-24 behind the ASM1083 with the other three cards and no video card: `gusflop -Net` made 2099 DMA uploads, read all 80 track sides the same and had 533 of 533 pings answered, with no wrong byte and no slow access (slowest 32 us).
 - Video accesses wait for the end of a PicoGUS upload. While a floppy track comes in they go out in pieces of 16 bytes, at least 20 us apart, so drawing is slower then.
 - In a conf file: `video = true` next to `card = gus`, with the `machine` and `[dos]` settings of `conf\vga-card.conf`.

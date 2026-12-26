@@ -24,19 +24,20 @@ static uint8_t sb_mix_irq = 0xF2;   /* and 80h */
 static int sb_config;           /* run isa8888_sb16_config too */
 static uint8_t dsp_major = 4;
 static int sb_mix_ro;           /* it takes no write to them */
-static int ask_pgus = 1;        /* the setup opened its control port */
+static int open_what = ISA8888_OPEN_PGUS | ISA8888_OPEN_VGA;   /* by the setup */
 static const char fw[] = "picogus-multi v4";
 
 /* inside a window of the setup? */
 static int open_port(const bus *b, uint16_t hp)
 {
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
-  int i, n = isa8888_setup_windows(b->alias, w);
+  int i, n = isa8888_setup_windows(b->alias, open_what & ISA8888_OPEN_VGA, w);
   for (i = 0; i < n; ++i)
     if (hp >= w[i].base && hp < w[i].base + (1u << w[i].size_log2)) return 1;
   return 0;
 }
 
+static int sb_waits;            /* a byte waits at power-on, and unused bits read as ones */
 static int rd(void *c, uint16_t hp, uint8_t *v)
 {
   bus *b = (bus *)c;
@@ -60,6 +61,7 @@ static int rd(void *c, uint16_t hp, uint8_t *v)
   if (b->cards & C_SB) {
     if (p == 0x22E) *v = b->dsp_n ? 0xAA : 0x2A;
     if (p == 0x22C) *v = 0x2A;
+    if (sb_waits && (p == 0x22E || p == 0x22C)) *v = b->dsp_n ? 0xFF : 0x7F;
     if (p == 0x224) *v = b->mix_i;
     if (p == 0x225 && b->mix_i == 0x80) *v = b->mix_irq;
     if (p == 0x225 && b->mix_i == 0x81) *v = b->mix_dma;
@@ -122,7 +124,8 @@ static int run(bus *b, unsigned cards, uint8_t mode, uint16_t alias, isa8888_fou
   b->cur[0] = 0x33; b->cur[1] = 0x44;
   be.ctx = b; be.port_read = rd; be.port_write = wr; be.now_us = now;
   if (cards & C_MEM) be.mem_read = mr;
-  i = isa8888_find_cards(&be, alias, ask_pgus, f);
+  if (sb_waits) { b->dsp_n = 1; b->dsp_q[0] = 0xAA; }
+  i = isa8888_find_cards(&be, alias, open_what, f);
   if (i || !sb_config) return i;
   b->mix_writes = b->b2b = 0;
   return isa8888_sb16_config(&be, alias, f);
@@ -201,9 +204,9 @@ int main(void)
   /* next to a VGA that is off: both are found in one boot */
   CHECK(run(&b, C_PGUS | C_GUS | C_VGA_OFF, 1, 0x8000, &f, -1) == 0 && f.pgus && f.gus && f.video_woken);
   /* a boot set up without the control port: it is not asked */
-  ask_pgus = 0;
+  open_what = ISA8888_OPEN_VGA;
   CHECK(run(&b, C_PGUS | C_GUS, 1, 0x8000, &f, -1) == 0 && f.gus && !f.pgus && !b.pg_asked);
-  ask_pgus = 1;
+  open_what = ISA8888_OPEN_PGUS | ISA8888_OPEN_VGA;
   CHECK(run(&b, C_SB, 0, 0x8000, &f, -1) == 0 && f.sb && f.sb_major == 4 && f.sb_minor == 5 && !f.pgus);
   CHECK(run(&b, C_PMEM | C_VGA | C_MEM, 0, 0x8000, &f, -1) == 0 && f.picomem && f.video == ISA8888_VIDEO_VGA);
   CHECK(!f.video_woken && f.video_bios && b.woken == 0 && f.n_areas == 3 && b.cur[0] == 0x33);
@@ -230,6 +233,11 @@ int main(void)
   }
   sb_mix = 0x02;
   test_sb16_config();
+  sb_waits = 1;
+  CHECK(run(&b, C_SB, 0, 0x8000, &f, -1) == 0 && f.sb && f.sb_major == 4);
+  CHECK(run(&b, 0, 0, 0x8000, &f, -1) == 0 && !f.sb);
+  sb_waits = 0;
+
   printf("test_find: %s\n", bad ? "FAIL" : "PASS");
   return bad != 0;
 }
