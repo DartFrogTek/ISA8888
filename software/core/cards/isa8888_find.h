@@ -1,16 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * isa8888_find - which cards answer behind an IT8888 that setup.h has opened.
- * `fifth` is its fifth window: the PicoGUS's control port is asked only with
- * ISA8888_SETUP_PGUS (without it a PicoGUS is found as the card it plays), and
- * a VGA is switched on only with ISA8888_SETUP_VGA.
+ * `pgus`: that setup opened the PicoGUS's control port too, so it is asked.
+ * Without it a PicoGUS is found as the card it plays, only not by name.
  *
  * Runs on the service contract (isa8888_backend), so on the Windows driver, on
  * DOS and on the simulators.  Most checks only read.  What is written: the
  * PicoGUS's control port (select a register), the index register of a video
  * card and its cursor position (put back), the VGA enable ports when no video
- * card answers, and a Sound Blaster reset when something answers at 220h and
- * no PicoGUS does.  No allocation, no globals.
+ * card answers, and a Sound Blaster reset when something answers at 220h
+ * (from DSP 4 on also its mixer's index register, to read which
+ * DMA channel it uses).  isa8888_sb16_config writes to a Sound Blaster 16's
+ * mixer.  No allocation, no globals.
  */
 #ifndef ISA8888_FIND_H
 #define ISA8888_FIND_H
@@ -26,6 +27,10 @@ extern "C" {
 #define ISA8888_PGUS_MODE_SB   5u
 #define ISA8888_PGUS_MODE_NE2K 7u
 const char *isa8888_pgus_mode_name(unsigned mode);
+/* The mode a PicoGUS firmware string runs in, e.g. "picogus-gus v4.1.1" = GUS;
+   `saved` (register 03h) when the string does not say.  The two differ after a
+   change of mode, until the card's next power-on. */
+unsigned isa8888_pgus_mode_now(const char *fw, unsigned saved);
 
 enum isa8888_video_kind {
   ISA8888_VIDEO_NONE = 0,
@@ -38,7 +43,10 @@ enum isa8888_video_kind {
 typedef struct isa8888_found {
   int fdc;  uint8_t fdc_msr;          /* 3F4h */
   int gus;  uint8_t gus_status;       /* a GF1 at 240h, 246h as read */
-  int sb;   uint8_t sb_major, sb_minor; /* a DSP at 220h; 0.0 = not asked: `pgus` says it is one */
+  int sb;   uint8_t sb_major, sb_minor; /* a DSP at 220h, a PicoGUS's too */
+  uint8_t sb_dma;                     /* 1 or 3 as its mixer says (DSP 4 and up); 0 = not known */
+  uint8_t sb_irq;                     /* 2, 5, 7 or 10 the same way; 0 = not known */
+  int sb_cfg;                         /* enum isa8888_sb_cfg, after isa8888_sb16_config */
   int pgus; uint8_t pgus_protocol, pgus_mode; char pgus_fw[48];
   int ne2k; uint8_t ne2k_cr;          /* 300h */
   int picomem;                        /* its counter port 2A3h counts */
@@ -48,8 +56,37 @@ typedef struct isa8888_found {
   int n_areas;                        /* 0 = no ISA memory */
 } isa8888_found;
 
+enum isa8888_sb_cfg {
+  ISA8888_SB_CFG_NONE = 0,    /* no Sound Blaster 16, or no mixer answers */
+  ISA8888_SB_CFG_KEPT,        /* it had an IRQ and one 8-bit DMA channel */
+  ISA8888_SB_CFG_SET,         /* set now */
+  ISA8888_SB_CFG_FIXED        /* it does not take the write: Plug and Play, a PicoGUS */
+};
+
 /* 0 = looked at everything; -1 = an access failed: nothing more was sent. */
-int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int fifth, isa8888_found *f);
+int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int pgus, isa8888_found *f);
+
+/*
+ * A Sound Blaster 16 without IRQ and DMA jumpers (CT2230 and the like) keeps
+ * both in its mixer, registers 80h and 81h, and loses them with the power: on
+ * a PC, Creative's DOS or Windows driver writes them.  This does it here, after
+ * isa8888_find_cards: what is missing becomes IRQ 5 and DMA 1, one valid IRQ
+ * and one valid 8-bit channel stay.  With a GUS next to it, which has IRQ 5 and
+ * DMA 1, it becomes IRQ 7 and DMA 3 instead, also when it had the GUS's.  A 16-bit channel (5-7) is taken out: the
+ * bridge has 8-bit DMA, and with none set the card sends 16-bit sound over the
+ * 8-bit channel.  Sets sb_irq, sb_dma and sb_cfg from what the card then reads.
+ * 0 = done or nothing to do; -1 = an access failed.  Card idle only.
+ */
+int isa8888_sb16_config(const isa8888_backend *be, uint16_t alias, isa8888_found *f);
+
+/*
+ * The DMA channels these cards use, bit n = channel n; 0 = none of them uses DMA.
+ * Only these should be allowed: an open DREQ line can start a transfer by itself.
+ * Floppy controller: 2.  Sound card: what it says (sb_dma).  A GUS and a Sound
+ * Blaster before DSP 4 cannot say, so for them it is 1, or 3 when `allowed` (the
+ * channels allowed so far, chosen by hand) has 3 and not 1.
+ */
+uint8_t isa8888_found_channels(const isa8888_found *f, unsigned allowed);
 
 #ifdef __cplusplus
 }

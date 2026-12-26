@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "dosbox.h"
+#include "cpu.h"
 #include "inout.h"
 #include "logging.h"
 #include "mem.h"
@@ -54,6 +55,8 @@
 #include "isa8888core/include/isa8888/it8888_cfg.h" /* window words: core hw/it8888_cfg.c */
 #include "isa8888core/backends/sim/isa8888_fdc_sim.h"
 #include "isa8888core/cards/isa8888_share.h" /* the floppy on this card's ISA8888 */
+#include "isa8888core/cards/isa8888_pair.h" /* gus = true: two sound cards */
+#include "isa8888core/backends/sim/isa8888_pair_sim.h"
 #include "isa8888core/cards/isa8888_irqline.h" /* hardware irq = true: when the line may come on again */
 #include "isa8888core/cards/isa8888_irqwire.h" /* the same for card = gus and what is next to it: which card asked */
 
@@ -108,6 +111,28 @@ static struct {
     IO_ReadHandleObject rd;
     IO_WriteHandleObject wr;
 } isanet;
+
+/* gus = true (card = sb): a Gravis Ultrasound or a PicoGUS in GUS mode next to
+   the Sound Blaster on one ISA8888 (core isa8888_pair).  A bridge of its own;
+   driven by the emulator's thread only. */
+static struct {
+    isa8888_bridge *br = NULL;
+    isa8888_pair *pair = NULL;
+    isa8888_backend be;
+    isa8888_config cfg;
+    int irq_poll_us = 0;
+    bool dma_hooked = false;
+    bool sim = false;
+    /* the program's loops on register 8Dh (is the volume ramp over?), for the exit report */
+    uint8_t reg = 0;
+    bool in_loop = false;
+    uint64_t loop_t0 = 0;
+    uint32_t ramp_polls = 0, ramp_loops = 0, ramp_max_us = 0;
+    uint64_t charged_us = 0;  /* time of slow accesses passed in DOS */
+    isa8888_pair_sim simc;
+    IO_ReadHandleObject rd[ISA8888_MAX_RANGES];
+    IO_WriteHandleObject wr[ISA8888_MAX_RANGES];
+} isagus;
 
 /* memory = d0000-d3fff: the card's memory, in the guest at the same address.
    One bus access per guest access; the emulator's thread only. */
@@ -543,6 +568,51 @@ static void isa8888_net_write(Bitu port, Bitu val, Bitu iolen) {
     if (isa.trace_io) { sprintf(m, "NET out %03X w%u = %0*X ...", (unsigned)port, (unsigned)iolen, iolen == 2 ? 4 : 2, (unsigned)val); trace_line(m, false); }
     if (iolen == 2) isa8888_io_write16(isanet.br, (uint16_t)port, (uint16_t)val);
     else isa8888_io_write(isanet.br, (uint16_t)port, (uint8_t)val);
+}
+
+/* The Sound Blaster plays in real time.  A GUS access takes about 25 us then, but
+   next to no DOS time, and Doom's music makes thousands a second, so the game
+   fell behind the card.  The time an access took passes in DOS as well. */
+static uint64_t isa8888_gus_t0(void) {
+    return isagus.pair && isa8888_pair_sb_runs(isagus.pair) ? isa.be.now_us(isa.be.ctx) : 0;
+}
+static void isa8888_gus_charge(uint64_t t0) {
+    if (!t0) return;
+    uint64_t us = isa.be.now_us(isa.be.ctx) - t0;
+    if (us < 2) return; /* DOSBox-X's own I/O delay */
+    if (us > 1000) us = 1000;
+    const cpu_cycles_count_t cyc = (cpu_cycles_count_t)((double)CPU_CycleMax * (double)us / 1000.0);
+    CPU_Cycles -= cyc;
+    CPU_IODelayRemoved += cyc;
+    isagus.charged_us += us;
+}
+
+static Bitu isa8888_gus_read(Bitu port, Bitu /*iolen*/) {
+    if (!isagus.br) return 0xFF;
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "GUS in  %03X ...", (unsigned)port); trace_line(m, false); }
+    const uint64_t t0 = isa8888_gus_t0();
+    const Bitu v = isa8888_io_read(isagus.br, (uint16_t)port);
+    isa8888_gus_charge(t0);
+    if (t0 && isagus.reg == 0x8D && port == isagus.cfg.base + 0x105u) {
+        if (!isagus.in_loop) { isagus.in_loop = true; isagus.loop_t0 = t0; isagus.ramp_loops++; }
+        isagus.ramp_polls++;
+        const uint32_t us = (uint32_t)(isa.be.now_us(isa.be.ctx) - isagus.loop_t0);
+        if (us > isagus.ramp_max_us) isagus.ramp_max_us = us;
+    }
+    if (isa.trace_io) { sprintf(m, "GUS in  %03X = %02X", (unsigned)port, (unsigned)v); trace_line(m, false); }
+    return v;
+}
+
+static void isa8888_gus_write(Bitu port, Bitu val, Bitu /*iolen*/) {
+    if (!isagus.br) return;
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "GUS out %03X = %02X ...", (unsigned)port, (unsigned)val); trace_line(m, false); }
+    const uint64_t t0 = isa8888_gus_t0();
+    isa8888_io_write(isagus.br, (uint16_t)port, (uint8_t)val);
+    isa8888_gus_charge(t0);
+    if (port == isagus.cfg.base + 0x103u) isagus.reg = (uint8_t)val;
+    if (isagus.reg != 0x8D) isagus.in_loop = false;
 }
 
 static Bitu isa8888_vid_read(Bitu port, Bitu iolen) {
@@ -1151,12 +1221,36 @@ static void isa8888_net_poll_start(void) {
     if (isanet.irq_poll_us > 0) PIC_AddEvent(isa8888_net_poll_event, (double)isanet.irq_poll_us / 1000.0);
 }
 
+static void isa8888_gus_poll_event(Bitu /*val*/) {
+    if (!isagus.br || isagus.irq_poll_us <= 0) return;
+    isa8888_poll_irq(isagus.br);
+    PIC_AddEvent(isa8888_gus_poll_event, (double)isagus.irq_poll_us / 1000.0);
+}
+
+static void isa8888_gus_dma_callback(DmaChannel *chan, DMAEvent event) {
+    if (!isagus.br) return;
+    if (event == DMA_MASKED)
+        isa8888_dma_mask_event(isagus.br, chan->channum, 1);
+    else if (event == DMA_UNMASKED)
+        isa8888_dma_mask_event(isagus.br, chan->channum, 0);
+}
+
+static void isa8888_gus_hook_dma(void) {
+    if (!isagus.br || isagus.dma_hooked || isagus.cfg.dma < 0) return;
+    DmaChannel *c = GetDMAChannel((uint8_t)isagus.cfg.dma);
+    if (c == NULL) return; /* 8237 not up yet; the tick retries */
+    isagus.dma_hooked = true;
+    c->Register_Callback(isa8888_gus_dma_callback);
+}
+
 static void isa8888_dma_callback(DmaChannel *chan, DMAEvent event) {
     if (!isa.br) return;
     if (event == DMA_MASKED)
         isa8888_dma_mask_event(isa.br, chan->channum, 1);
     else if (event == DMA_UNMASKED)
         isa8888_dma_mask_event(isa.br, chan->channum, 0);
+    else if (event == DMA_READ_COUNTER)
+        isa8888_sb_guest_looks(isa.br);
 }
 
 static void isa8888_hook_dma(void) {
@@ -1516,8 +1610,10 @@ static void isa8888_tick_handler(void) {
     isa8888_pm_tick();
     isa8888_tick(isa.br);
     if (isanet.br) isa8888_tick(isanet.br);
+    isa8888_gus_hook_dma();
+    if (isagus.br) isa8888_tick(isagus.br);
     if (isavid.br) isa8888_tick(isavid.br);
-    if (!isa.dead_reported && isa8888_is_dead(isa.br)) {
+    if (!isa.dead_reported && (isa8888_is_dead(isa.br) || (isagus.br && isa8888_is_dead(isagus.br)))) {
         isa.dead_reported = true;
         LOG_MSG("ISA8888: bridge disabled. Close DOSBox-X and reboot before using the card again.");
     }
@@ -1539,6 +1635,7 @@ static void isa8888_stop(void) {
     ISA8888_FDC_Stop();
     PIC_RemoveEvents(isa8888_poll_event);
     PIC_RemoveEvents(isa8888_net_poll_event);
+    PIC_RemoveEvents(isa8888_gus_poll_event);
     isa8888_irq_unhook();
     isanet.rd.Uninstall();
     isanet.wr.Uninstall();
@@ -1546,6 +1643,8 @@ static void isa8888_stop(void) {
     for (int i = 0; i < ISA8888_MAX_RANGES; i++) {
         isavid.rd[i].Uninstall();
         isavid.wr[i].Uninstall();
+        isagus.rd[i].Uninstall();
+        isagus.wr[i].Uninstall();
     }
     if (isa.tick_added) {
         TIMER_DelTickHandler(isa8888_tick_handler);
@@ -1556,6 +1655,11 @@ static void isa8888_stop(void) {
         if (c != NULL) c->Register_Callback(NULL);
     }
     isa.dma_hooked = false;
+    if (isagus.dma_hooked) {
+        DmaChannel *c = GetDMAChannel((uint8_t)isagus.cfg.dma);
+        if (c != NULL) c->Register_Callback(NULL);
+        isagus.dma_hooked = false;
+    }
     for (int i = 0; i < ISA8888_MAX_RANGES; i++) {
         isa.rd[i].Uninstall();
         isa.wr[i].Uninstall();
@@ -1571,6 +1675,42 @@ static void isa8888_net_report(const isa8888_bridge *br, const isa8888_stats &st
             isa8888_ne_8bit(br) ? "8-bit slot" : "16-bit slot",
             (unsigned long long)st.ne_word_reads, (unsigned long long)st.ne_word_writes,
             (unsigned)st.ne_isr_polls, (unsigned)st.ne_poll_skips, (unsigned)st.ne_resets, (unsigned)st.io_us_max);
+}
+
+static void isa8888_gus_close(void) {
+    if (isagus.br) {
+        isa8888_stats st;
+        isa8888_get_stats(isagus.br, &st);
+        LOG_MSG("ISA8888: GUS next to the Sound Blaster: %llu port reads, %llu port writes, %u DMA uploads (%llu bytes, %u without TC, %u fallbacks to PIO), %u uploads by PIO (%llu bytes), %u IRQs raised to the guest, slowest port access %u us",
+                (unsigned long long)st.port_reads, (unsigned long long)st.port_writes, (unsigned)st.ddma_arms,
+                (unsigned long long)st.dma_bytes, (unsigned)st.ddma_timeouts, (unsigned)st.ddma_fallbacks,
+                (unsigned)st.pio_uploads, (unsigned long long)st.pio_bytes, (unsigned)st.irqs_raised, (unsigned)st.io_us_max);
+        isa8888_destroy(isagus.br);
+        isagus.br = NULL;
+    }
+    if (isagus.pair) {
+        isa8888_pair_stats ps;
+        isa8888_pair_get_stats(isagus.pair, &ps);
+        LOG_MSG("ISA8888: two sound cards on one ISA8888: %u GUS accesses while the Sound Blaster's DMA ran (%u writes, each with a read after it; %u spaced out), "
+                "%u card writes in a row meanwhile (must be 0), %u reads added before a DMA start or end, %u empty reads and %u writes of an unchanged pitch kept off the bus, %.1f s of waiting passed in DOS%s",
+                (unsigned)ps.gus_during_sb, (unsigned)ps.gus_writes_during_sb, (unsigned)ps.paced, (unsigned)ps.ww_during_sb,
+                (unsigned)ps.guard_reads, (unsigned)ps.empty_reads, (unsigned)ps.same_freq, (double)isagus.charged_us / 1e6, ps.stopped ? "; CARD ACCESS STOPPED" : "");
+        LOG_MSG("ISA8888: the game waited for the GUS's volume ramps %u times (%u looks), longest %.1f ms",
+                (unsigned)isagus.ramp_loops, (unsigned)isagus.ramp_polls, (double)isagus.ramp_max_us / 1000.0);
+        isa8888_pair_close(isagus.pair);
+        isagus.pair = NULL;
+    }
+    if (isagus.sim) {
+        isa8888_fdc_sim_stats fs;
+        isa8888_fdc_sim_get_stats(&isagus.simc.gus, &fs);
+        LOG_MSG("ISA8888: SIM two cards: %u Sound Blaster and %u GUS DMA arms; %u wrong arms, %u arms or ends right after a card write, "
+                "%u card writes in a row while the Sound Blaster's channel was armed (all three must be 0); GUS: %u accesses, %u voices started, %u rule breaks%s%s",
+                (unsigned)isagus.simc.arms_sb, (unsigned)isagus.simc.arms_gus, (unsigned)isagus.simc.bad_arm, (unsigned)isagus.simc.bad_last,
+                (unsigned)isagus.simc.ww, (unsigned)fs.gus_accesses, (unsigned)fs.gus_voices, (unsigned)fs.rule_breaks, fs.rule_breaks ? ": " : "", fs.first_break);
+        isa8888_fdc_sim_close(&isagus.simc.gus);
+        isagus.sim = false;
+        isa.be = isagus.simc.sb; /* the rest reports and closes the simulated Sound Blaster */
+    }
 }
 
 static void isa8888_close_bridge(void) {
@@ -1670,6 +1810,9 @@ static void isa8888_close_bridge(void) {
                         (unsigned)st.sb_ses_starts, (unsigned)st.sb_rate_changes, (unsigned)st.sb_ses_resets,
                         (unsigned)st.sb_ses_sc_loop, (unsigned)st.sb_ses_masked_start);
         }
+        if (isa.cfg.sb_hold)
+            LOG_MSG("ISA8888: SB reserve: the card plays %.1f ms behind the game's 8237; it was more than a block late at %u block ends, by %u bytes at most, and the reserve ran out at %u; %u block ends from the clock, %u game IRQs confirmed by the bridge, %u repeated",
+                    isa.cfg.sb_lag_us / 1000.0, (unsigned)st.sb_late_looks, (unsigned)st.sb_hold_max, (unsigned)st.sb_hold_full, (unsigned)st.sb_irq_clock, (unsigned)st.sb_irq_shown, (unsigned)st.sb_irq_again);
         if (st.sb_irq_card)
             LOG_MSG("ISA8888: SB card IRQs against the bridge's clock: estimate minus block end %+d to %+d bytes; %u seen after a stall or a held poll (position kept from the clock), "
                     "%u block ends found merged into one card IRQ (each one, the game got its own IRQ)",
@@ -1694,6 +1837,9 @@ static void isa8888_close_bridge(void) {
         if (isa.cfg.card == ISA8888_CARD_GUS && isa.cfg.gus_rule6_read)
             LOG_MSG("ISA8888: GUS rule 6 (gus read after write): %u reads of base+6 before DDMA arms (%u failed or slow); one more after the GF1 reset at exit, after this line",
                     (unsigned)st.gus_guard_reads, (unsigned)st.sb_guard_blocks);
+        if (st.host_pauses)
+            LOG_MSG("ISA8888: the PC paused DOSBox-X during %u card accesses (longest %u ms); the driver timed those accesses itself and they were fast, so no stop",
+                    (unsigned)st.host_pauses, (unsigned)(st.host_pause_max_us / 1000u));
         if (!isa.sim) {
             /* Part E: the driver's own checks (no bus cycle; older drivers: no line) */
             char dsafe[400];
@@ -1738,6 +1884,7 @@ static void isa8888_close_bridge(void) {
         isa.br = NULL;
         upl_stop();
     }
+    isa8888_gus_close(); /* after the Sound Blaster has let go of the DMA */
     if (isa.share) {
         isa8888_share_stats hs;
         isa8888_share_get_stats(isa.share, &hs);
@@ -2059,6 +2206,92 @@ static void isa8888_video_start(Section_prop *section, uint16_t alias, const isa
     LOG_MSG("ISA8888: video card on the same ISA8888: guest ports 3B0-3DF -> real %04X-%04X", (unsigned)alias + 0x7B0u, (unsigned)alias + 0x7DFu);
 }
 
+/* gus = true with card = sb, before the Sound Blaster's bridge is made: checks
+   the second card's windows (config reads: before any card write) and gives
+   each card its side of the open driver.  false = no second card. */
+static bool isa8888_gus_open(Section_prop *section, uint16_t alias, isa8888_backend *sb) {
+    char ports[64];
+    std::string values;
+    const unsigned rate = (unsigned)section->Get_int("ddma rate");
+    isa8888_config_defaults(&isagus.cfg, ISA8888_CARD_GUS);
+    isagus.cfg.base = isa8888_net_port(section, "gus base", 0x240);
+    isagus.cfg.irq = section->Get_int("gus irq");
+    isagus.cfg.dma = section->Get_int("gus dma");
+    isagus.cfg.ddma_rate = rate;
+    isagus.cfg.gus_upload_ddma = 1;
+    isagus.cfg.gus_async = 0;      /* one thread for both cards */
+    isagus.cfg.gus_rule6_read = 1;
+    isagus.cfg.slow_stop_us = 20000; /* as the Sound Blaster's: a slow access stops both cards */
+    isagus.cfg.gus_pio_word = isagus.cfg.gus_pio_dword = 0;
+    if (isagus.cfg.irq == isa.cfg.irq || isagus.cfg.dma == isa.cfg.dma || (isagus.cfg.dma != 1 && isagus.cfg.dma != 3)) {
+        LOG_MSG("ISA8888: gus = true: the GUS (IRQ %d, DMA %d) and the Sound Blaster (IRQ %d, DMA %d) need an IRQ and a DMA channel (1 or 3) each. No GUS.",
+                isagus.cfg.irq, isagus.cfg.dma, isa.cfg.irq, isa.cfg.dma);
+        return false;
+    }
+    if (!isa.cfg.sb_ring) {
+        LOG_MSG("ISA8888: gus = true needs sb ring = true. No GUS.");
+        return false;
+    }
+    const unsigned b = isagus.cfg.base;
+    sprintf(ports, "%x-%x,%x-%x", b, b + 0xFu, b + 0x100u, b + 0x107u);
+    if (isa8888_config_parse_ports(&isagus.cfg, ports, alias) != 0) {
+        LOG_MSG("ISA8888: bad gus base %03X. No GUS.", b);
+        return false;
+    }
+    if (isa.sim) {
+        char err[200] = "";
+        isa8888_fdc_sim_opts so;
+        memset(&so, 0, sizeof(so));
+        const std::vector<uint8_t> blank(368640, 0);
+        so.data = blank.data();
+        so.data_len = (uint32_t)blank.size();
+        so.gus_base = (uint16_t)(alias + b);
+        so.real_time = 1;
+        if (isa8888_fdc_sim_open(&isagus.simc.gus, &so, err, sizeof(err)) != 0) {
+            LOG_MSG("ISA8888: %s", err);
+            return false;
+        }
+        isagus.simc.sb = isa.be;
+        isagus.simc.sb_base = (uint16_t)(alias + isa.cfg.base);
+        isa8888_pair_sim_open(&isagus.simc, &isa.be);
+        isagus.simc.bus = 1;
+        isagus.sim = true;
+    } else if (!ISA8888_WindowOpen(&isa.be, alias + b, 16, &values) || !ISA8888_WindowOpen(&isa.be, alias + b + 0x100u, 8, &values)) {
+        LOG_MSG("ISA8888: the GUS windows %04X and %04X are not open (%s): set all the cards up once this boot (it8888ctl setup). No GUS.",
+                (unsigned)(alias + b), (unsigned)(alias + b + 0x100u), values.c_str());
+        return false;
+    }
+    if (isa8888_pair_open(&isagus.pair, &isa.be, (uint16_t)(alias + b), 0, sb, &isagus.be) != 0) {
+        LOG_MSG("ISA8888: this driver cannot do two sound cards (no DMA ring). No GUS.");
+        return false;
+    }
+    return true;
+}
+
+/* After the Sound Blaster's bridge is up. */
+static void isa8888_gus_start(Section_prop *section, const isa8888_host &host) {
+    trace_line("creating the GUS bridge");
+    isagus.br = isa8888_create(&isagus.cfg, &isagus.be, &host);
+    if (isagus.br == NULL) {
+        LOG_MSG("ISA8888: could not create the GUS bridge");
+        return;
+    }
+    for (int i = 0; i < isagus.cfg.n_ranges; i++) {
+        const isa8888_port_range &r = isagus.cfg.ranges[i];
+        const Bitu count = (Bitu)(r.guest_last - r.guest_first) + 1u;
+        isagus.rd[i].Install(r.guest_first, isa8888_gus_read, IO_MB, count);
+        isagus.wr[i].Install(r.guest_first, isa8888_gus_write, IO_MB, count);
+        LOG_MSG("ISA8888: guest ports %03X-%03X -> real %04X-%04X", r.guest_first, r.guest_last, r.host_first, (unsigned)(r.host_first + count - 1));
+    }
+    isagus.dma_hooked = false;
+    isa8888_gus_hook_dma();
+    isagus.irq_poll_us = section->Get_int("gus irq poll us");
+    if (isagus.irq_poll_us > 0 && isagus.irq_poll_us < 50) isagus.irq_poll_us = 50;
+    if (isagus.irq_poll_us > 0) PIC_AddEvent(isa8888_gus_poll_event, (double)isagus.irq_poll_us / 1000.0);
+    LOG_MSG("ISA8888: GUS at %03Xh, IRQ %d, DMA %d next to the Sound Blaster: uploads by DMA until the Sound Blaster plays, by port writes after that",
+            (unsigned)isagus.cfg.base, isagus.cfg.irq, isagus.cfg.dma);
+}
+
 static void isa8888_start(Section *sec) {
     Section_prop *section = static_cast<Section_prop *>(sec);
     if (!section->Get_bool("enabled")) return;
@@ -2208,6 +2441,7 @@ static void isa8888_start(Section *sec) {
         so.oracle = sim_oracle;
         so.on_mismatch = sim_mismatch;
         so.ack_wait = section->Get_bool("sim ack wait") ? 1 : 0;
+        so.sb16 = section->Get_bool("sim sb16") ? 1 : 0;
         so.opl_status_low = section->Get_int("sim opl status") + 1;
         isa.stall_ms = (uint32_t)section->Get_int("sim stall ms");
         isa.stall_every_ms = (uint32_t)section->Get_int("sim stall every ms");
@@ -2421,6 +2655,19 @@ static void isa8888_start(Section *sec) {
         video = false;
     }
     const bool shared = (share || video) && isa8888_share_start(section, &be, alias, share);
+    bool two_sound = section->Get_bool("gus");
+    if (two_sound && kind != ISA8888_CARD_SB) {
+        LOG_MSG("ISA8888: gus = true is for card = sb: a GUS next to the Sound Blaster. Not used.");
+        two_sound = false;
+    }
+    if (two_sound) two_sound = isa8888_gus_open(section, alias, &be);
+    /* Doom writes a busy piece of music to the GUS for 20 ms and more at a time and
+       mixes its effects late then: give them a reserve. */
+    if (two_sound) {
+        if (isa.cfg.sb_lag_us == 0)
+            isa.cfg.sb_lag_us = 46500; /* 4 of Doom's blocks */
+        isa.cfg.sb_hold = 1;
+    }
     const int guest_irq = isa.cfg.irq;
     bool hw_irq = section->Get_bool("hardware irq");
     const bool wired = kind == ISA8888_CARD_GUS;
@@ -2474,6 +2721,7 @@ static void isa8888_start(Section *sec) {
         isa8888_poll_start();
         LOG_MSG("ISA8888: %s IRQ status also polled every %d us", kind == ISA8888_CARD_NE2K ? "NE2000" : "GUS", isa.irq_poll_us);
     }
+    if (two_sound) isa8888_gus_start(section, host);
     if (section->Get_bool("net")) {
         if (shared) isa8888_net_start(section, alias, host);
         else LOG_MSG("ISA8888: net = true needs card=gus with floppy = true or video = true, and all of them on one ISA8888. No network card.");
@@ -2557,6 +2805,15 @@ void ISA8888_AddConfigSection(void) {
     Pbool = secprop->Add_bool("net", Property::Changeable::OnlyAtStart, false);
     Pbool->Set_help("With card=gus and the floppy or a video card on one ISA8888: also an NE2000 network\n"
                     "card on the same backplane. Its IT8888 window must be set up (dev_gus_doom.ps1 -Net does it).");
+    Pbool = secprop->Add_bool("gus", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("With card=sb: also a Gravis Ultrasound (or a PicoGUS in GUS mode) on the same ISA8888, so a game can\n"
+                    "use both. Each needs its own IRQ and DMA channel; it8888ctl setup gives them out.");
+    Phex = secprop->Add_hex("gus base", Property::Changeable::OnlyAtStart, 0);
+    Phex->Set_help("gus = true: the GUS's base port (0 = 240).");
+    Pint = secprop->Add_int("gus irq", Property::Changeable::OnlyAtStart, 5);
+    Pint->Set_help("gus = true: the GUS's IRQ (not the one in irq).");
+    Pint = secprop->Add_int("gus dma", Property::Changeable::OnlyAtStart, 1);
+    Pint->Set_help("gus = true: the GUS's DMA channel, 1 or 3 (not the one in dma).");
     Pbool = secprop->Add_bool("video", Property::Changeable::OnlyAtStart, false);
     Pbool->Set_help("With card=gus: also a video card on the same ISA8888 (a backplane), as with card=vga: the\n"
                     "picture is on its own monitor. Needs machine=cga for a VGA, EGA or CGA card (else hercules,\n"
@@ -2653,7 +2910,8 @@ void ISA8888_AddConfigSection(void) {
     Pstring->Set_help("backend=sim, card=vga: write the card's registers and video memory to this file at exit. Empty = none.");
     Pint = secprop->Add_int("sb lag us", Property::Changeable::OnlyAtStart, 0);
     Pint->Set_help("sb ring, auto-init: the card plays the game's data this many us after the game's 8237\n"
-                   "position says (at most one block; 11520 = one 128-byte block at 11111 Hz). For games that\n"
+                   "position says (at most one block, or half of a DMA buffer of 8 blocks or more; 11520 = one\n"
+                   "128-byte block at 11111 Hz; with gus = true 0 means 46500). For games that\n"
                    "refill just ahead of the play position, against the emulator being paused.\n"
                    "0 = none (default).");
     Pint = secprop->Add_int("sb mixer fm", Property::Changeable::OnlyAtStart, -1);
@@ -2688,6 +2946,9 @@ void ISA8888_AddConfigSection(void) {
     Pbool = secprop->Add_bool("sim ack wait", Property::Changeable::OnlyAtStart, false);
     Pbool->Set_help("backend=sim: the simulated card holds its next auto-init block until its IRQ is\n"
                     "acknowledged (2xEh read). A model to test, not a measured behaviour.");
+    Pbool = secprop->Add_bool("sim sb16", Property::Changeable::OnlyAtStart, false);
+    Pbool->Set_help("backend=sim: the simulated card is a Sound Blaster 16 (DSP 4.11, 8-bit transfers only)\n"
+                    "instead of a DSP 2.1. Games then ask mixer 82h whether an IRQ is the card's.");
     Pint = secprop->Add_int("sim opl status", Property::Changeable::OnlyAtStart, 6);
     Pint->Set_help("backend=sim: the OPL status the simulated card answers with no timer running: 6 (06h, the\n"
                    "OPL2 build, default) or 0 (00h, what the owner's picogus-sb-dbopl3 card answers: OPL3).");

@@ -43,6 +43,7 @@ static uint32_t u32(const char *s) { return (uint32_t)strtoul(s, NULL, 0); }
    822Ch (DSP write-buffer status; v4.1.1 sbdsp_read has no side effect there,
    unlike 22Eh which acknowledges the 8-bit IRQ).  Also at process exit (16:28
    froze at the next process's preflight after a final D3h write). */
+static int sbst_slow(HANDLE h, double dt, const char *what);
 static int sbst_dead;            /* (tentative; defined again below) */
 static int fdc_dead;             /* (tentative; defined again below) */
 static int sbst_nowin;           /* (tentative; defined again below) */
@@ -154,6 +155,7 @@ static void r6_guard(HANDLE h, DWORD why) {
   LARGE_INTEGER f, t0, t1;
   double ms;
   BOOL ok;
+  int slow;
   if (sbst_dead) return;
   memset(&a, 0, sizeof(a)); a.Port = 0x822C; a.Width = 1;
   QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
@@ -164,14 +166,15 @@ static void r6_guard(HANDLE h, DWORD why) {
      the guard read is a real card read, so the next write is not a
      back-to-back pair; the counter missed it (the 41h rate's last byte, the
      guard read, then the mixer prime 8224 = 82 with the card idle) */
-  if (ok && ms < 20.0) { r6_wpend = 0; r6_other = 0; sbst_lastw = 0; }
+  slow = ok && sbst_slow(h, ms, "the read after a card write");
+  if (ok && !slow) { r6_wpend = 0; r6_other = 0; sbst_lastw = 0; }
   ++r6_guards;
   if (ddst_log != INVALID_HANDLE_VALUE && ddst_log != NULL && why != 0xFFFFFFFFu)
     ddst_say("rule 6: guard read 822C = %02X in %.3f ms (last card access was a write to %04X; next: ioctl %08lX)",
              (unsigned)(a.Value & 0xFF), ms, r6_wport, why);
   else
     fprintf(stderr, "rule 6: guard read 822C = %02X in %.3f ms\n", (unsigned)(a.Value & 0xFF), ms);
-  if (!ok || ms >= 20.0) {
+  if (!ok || slow) {
     if (ddst_log != INVALID_HANDLE_VALUE && ddst_log != NULL) ddst_say("rule 6: guard read %s: stopping", ok ? "SLOW" : "refused");
     sbst_dead = 1;
     return;
@@ -231,7 +234,7 @@ static const char *drv_err_hint(DWORD e) {
            "access to the IT8888's bus. `it8888ctl safety cfglock=auto` opens it. Behind an ASM1083 the freeze came from "
            "fast-decode I/O windows; the driver now writes them as slow (docs/isa8888/asm1083.md)";
   case ERROR_ACCESS_DENIED:       /* 5: STATUS_ACCESS_DENIED from the channel allow mask */
-    return "refused by the driver's DMA channel allow mask (only channels 1 and 3 are wired on this board); "
+    return "refused by the driver's DMA channel allow mask (`it8888ctl setup` allows the channels of the cards that answer); "
            "nothing reached the bus";
   case ERROR_INVALID_ADDRESS:     /* 487: STATUS_CONFLICTING_ADDRESSES, several cards */
     return "that is another ISA8888 card's PCI bus or port block; nothing reached the bus. Pick that card with card= "
@@ -4840,15 +4843,36 @@ static void sbtr_dump(const char *why) {
   ddst_flush = fl;
 }
 
-/* One timed card access.  A refusal or 20 ms or more stops the test. */
+/* 20 ms or more: was it Windows that paused this program, or the card?  The
+   driver times each access where nothing can interrupt it and counts the slow
+   ones (GET_SAFETY, no bus cycle).  2026-12-26: a tone test stopped on a
+   "40 ms" read while the driver's slowest access was 32 us. */
+static long long sbst_slow_base = -2;   /* the driver's count at the test's first access; -1 = it has none */
+static long long sbst_slow_count(HANDLE h, int first) {
+  IT8888_SAFETY s;
+  if (drv_safety(h, &s) || (!s.Accesses && !first) || s.SlowUs > 20000u || (s.Flags & IT8888_SAFETY_F_LATCHED)) return -1;
+  return (long long)s.SlowCount + s.GateStops;
+}
+static void sbst_slow_start(HANDLE h) { if (sbst_slow_base == -2) sbst_slow_base = sbst_slow_count(h, 1); }
+static int sbst_slow(HANDLE h, double dt, const char *what) {
+  long long n;
+  if (dt < SBST_SLOW_MS) return 0;
+  n = sbst_slow_count(h, 0);
+  if (n < 0 || n != sbst_slow_base) return 1;
+  ddst_say("pause: Windows paused this program for %.1f ms during %s. The driver timed the access itself and it was fast: going on", dt, what);
+  return 0;
+}
+
+/* One timed card access.  A refusal or 20 ms or more on the bus stops the test. */
 static int sbst_in(HANDLE h, uint16_t port, uint8_t *v) {
   if (sbst_dead) { ddst_say("%04X: not accessed (a slow or refused access was already seen)", port); return 1; }
+  sbst_slow_start(h);
   double t0 = sbst_ms(), dt;
   if (port_in8(h, port, v)) { sbtr_add('R', port, 0xFF, 0, t0, sbst_ms() - t0); ddst_say("read %04X refused by the driver: stopping", port); sbtr_dump("the refused read"); sbst_dead = 1; return 1; }
   dt = sbst_ms() - t0;
   sbtr_add('R', port, *v, 0, t0, dt);
   sbst_lastw = 0;
-  if (dt >= SBST_SLOW_MS) {
+  if (sbst_slow(h, dt, "a port read")) {
     ddst_say("SLOW: read %04X took %.1f ms (= %02X): stopping", port, dt, *v);
     if (sbst_last_irq_t > 0.0) ddst_say("SLOW: the read started %.3f ms after the last card IRQ was seen (mixer 82h bit 0)", t0 - sbst_last_irq_t);
     sbtr_dump("the slow read (the last entry)"); sbst_dead = 1; return 1; }
@@ -4856,6 +4880,7 @@ static int sbst_in(HANDLE h, uint16_t port, uint8_t *v) {
 }
 static int sbst_out(HANDLE h, uint16_t port, uint8_t v) {
   if (sbst_dead) { ddst_say("%04X: not accessed (a slow or refused access was already seen)", port); return 1; }
+  sbst_slow_start(h);
   double t0 = sbst_ms(), dt;
   if ((port & 0x0F) == 4) sbst_mixidx = v;
   if (sbst_live) sbst_live_writes++;
@@ -4871,7 +4896,7 @@ static int sbst_out(HANDLE h, uint16_t port, uint8_t v) {
   if (port_out8(h, port, v)) { sbtr_add('W', port, v, 0, t0, sbst_ms() - t0); ddst_say("write %04X = %02X refused by the driver: stopping", port, v); sbtr_dump("the refused write"); sbst_dead = 1; return 1; }
   dt = sbst_ms() - t0;
   sbtr_add('W', port, v, 0, t0, dt);
-  if (dt >= SBST_SLOW_MS) {
+  if (sbst_slow(h, dt, "a port write")) {
     ddst_say("SLOW: write %04X = %02X took %.1f ms: stopping", port, v, dt);
     if (sbst_last_irq_t > 0.0) ddst_say("SLOW: the write started %.3f ms after the last card IRQ was seen (mixer 82h bit 0)", t0 - sbst_last_irq_t);
     sbtr_dump("the slow write (the last entry)"); sbst_dead = 1; return 1; }
@@ -5312,7 +5337,7 @@ static void sbst_emergency(HANDLE h, uint16_t b, unsigned ch, int live) {
     t0 = sbst_ms();
     ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
     dt = sbst_ms() - t0;
-    if (!ok || dt >= SBST_SLOW_MS) {
+    if (!ok || sbst_slow(h, dt, "a config read")) {
       sbst_dead = 1; sbst_nowin = 1; sbst_strand_risk = 1;
       ddst_say("stop path: finish gate %s after %.3f ms (= %08X): NO DDMA_FINISH; the channel is left as it is: power the PC off before the next command",
                ok ? "SLOW" : "REFUSED", dt, (unsigned)ca.Value);
@@ -5400,18 +5425,20 @@ static int sbst_health(HANDLE h) {
     DWORD r;
     double t0, dt;
     BOOL ok;
+    int slow;
     memset(&ca, 0, sizeof(ca)); ca.Offset = 0; ca.Width = 4; ca.Reserved = IT8888_CFG_FLAG_RAW;
     t0 = sbst_ms();
     ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
     dt = sbst_ms() - t0;
     ddst_say("health: raw config read %d of 3: 00h = %08X in %.3f ms", k, (unsigned)ca.Value, dt);
-    if (ok && dt < SBST_SLOW_MS && ca.Value == 0xFFFFFFFFu && k == 1) {
+    slow = ok && sbst_slow(h, dt, "a config read");
+    if (ok && !slow && ca.Value == 0xFFFFFFFFu && k == 1) {
       ddst_say("health:   FFFFFFFF fast on read 1: the known lost first config cycle after card I/O (not a failure)");
       continue;
     }
-    if (!ok || dt >= SBST_SLOW_MS || ca.Value == 0xFFFFFFFFu) {
+    if (!ok || slow || ca.Value == 0xFFFFFFFFu) {
       ddst_say("health: BAD (%s): do not run another command; reboot first",
-               !ok ? "refused" : dt >= SBST_SLOW_MS ? "slow" : "FFFFFFFF");
+               !ok ? "refused" : slow ? "slow" : "FFFFFFFF");
       sbst_dead = 1;
       return 1;
     }
@@ -5437,7 +5464,7 @@ static int sbst_arm_gate(HANDLE h, const char *tag) {
   t0 = sbst_ms();
   ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
   dt = sbst_ms() - t0;
-  if (!ok || dt >= SBST_SLOW_MS) {
+  if (!ok || sbst_slow(h, dt, "a config read")) {
     ddst_say("%s gate: %s after %.3f ms (= %08X): NOT arming; no DDMA-window or card access from here on; reboot first",
              tag, ok ? "SLOW" : "REFUSED", dt, (unsigned)ca.Value);
     sbst_dead = 1; sbst_nowin = 1;
@@ -5477,7 +5504,7 @@ static int sbst_finish(HANDLE h, const char *tag) {
     BOOL ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
     t1 = sbst_ms();
     memset(&fr, 0, sizeof(fr));
-    if (!ok || t1 - t0 >= SBST_SLOW_MS) {
+    if (!ok || sbst_slow(h, t1 - t0, "a config read")) {
       /* 2026-12-12 19:51 froze here: the throw-away read is the gate.  After a
          slow or refused one, the FINISH (settle read, two window writes, up to
          20 config reads) is the chain that freezes the PC: none. */
@@ -5495,7 +5522,7 @@ static int sbst_finish(HANDLE h, const char *tag) {
     ddst_say("%s   finish: cfg04=%08X retries=%u cfg54=%08X auto_finish=%u (throw-away read %08X in %.3f ms, FINISH %.3f ms)%s", tag,
              fr.CfgCmdStatus, fr.ReadRetries, fr.Cfg54Before, fr.AutoFinishCount, (unsigned)ca.Value, t1 - t0, t2 - t1,
              fr.CfgCmdStatus == 0xFFFFFFFFu ? " - IT8888 NOT RESPONDING: stop, reboot" : "");
-    if (t1 - t0 >= SBST_SLOW_MS || t2 - t1 >= SBST_SLOW_MS) {
+    if (sbst_slow(h, t2 - t1, "the finish")) {
       ddst_say("%s   finish: SLOW (20 ms or more): no more card or window access; reboot first", tag);
       sbst_dead = 1; sbst_nowin = 1;
     }
@@ -5645,7 +5672,7 @@ static int sbst_arm_ai(HANDLE h, unsigned ch, uint32_t n, int via_driver, const 
   IT8888_DDMA_STATUS st;
   DWORD r;
   uint8_t mode = (uint8_t)(0x40u | 0x10u | 0x08u | (ch & 3u)); /* single, auto-init, read (RAM->ISA) */
-  uint16_t mp = (uint16_t)(0x8390u + 0x0Bu);                     /* ch1 DDMA base (preflight) + mode */
+  uint16_t mp = (uint16_t)((ch == 3 ? 0x83B0u : 0x8390u) + 0x0Bu);   /* the DDMA base that preflight checked + mode */
   memset(&q, 0, sizeof(q));
   q.Channel = (uint8_t)ch; q.Direction = IT8888_DIR_RAM_TO_ISA; q.BufferOffset = 0; q.Count = n;
   q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT | (via_driver ? IT8888_DDMA_FLAG_AUTOINIT : 0u);
@@ -5663,7 +5690,7 @@ static int sbst_arm_ai(HANDLE h, unsigned ch, uint32_t n, int via_driver, const 
     ok = DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL);
     dt = sbst_ms() - t0;
     ddst_say("%s   config 00h = %08X in %.3f ms (the value does not matter; FFFFFFFF is the known lost first read)", tag, (unsigned)ca.Value, dt);
-    if (!ok || dt >= SBST_SLOW_MS) { ddst_say("%s   config read %s: stopping (armed but masked, card not started: no FINISH, the window is not touched again)", tag, ok ? "SLOW" : "refused"); sbst_dead = 1; sbst_nowin = 1; return 2; }
+    if (!ok || sbst_slow(h, dt, "a config read")) { ddst_say("%s   config read %s: stopping (armed but masked, card not started: no FINISH, the window is not touched again)", tag, ok ? "SLOW" : "refused"); sbst_dead = 1; sbst_nowin = 1; return 2; }
     ddst_say("%s write %04X = %02X: 8237 mode register again, auto-initialize added (channel still masked)", tag, (unsigned)mp, mode);
     if (sbst_out(h, mp, mode)) return 2;
   }
@@ -5691,7 +5718,7 @@ static int sbst_rearm_quiet(HANDLE h, unsigned ch, uint32_t n, double t[5], IT88
   t[0] = sbst_ms();
   r6_tc = 1;
   if (!DeviceIoControl(h, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca), &r, NULL) ||
-      (t[1] = sbst_ms()) - t[0] >= SBST_SLOW_MS) {
+      sbst_slow(h, (t[1] = sbst_ms()) - t[0], "a config read")) {
     /* finish gate: no FINISH after a slow or refused throw-away read */
     t[1] = t[2] = t[3] = t[4] = sbst_ms();
     fr->CfgCmdStatus = 0xFFFFFFFFu;
@@ -5750,7 +5777,8 @@ static int sbst_preflight(HANDLE h, unsigned ch, int need_dma, unsigned force, u
   if (!inf.Started) { ddst_say("preflight: FAIL - driver not started"); ok = 0; }
   if (need_dma) {
     IT8888_DMA_INFO di;
-    if (inf.DdmaBase[ch] != 0x8390) { ddst_say("preflight: FAIL - unexpected DDMA base %04X for ch%u (8390 expected)", inf.DdmaBase[ch], ch); ok = 0; }
+    unsigned db = ch == 3 ? 0x83B0u : 0x8390u;
+    if (inf.DdmaBase[ch] != db) { ddst_say("preflight: FAIL - unexpected DDMA base %04X for ch%u (%04X expected)", inf.DdmaBase[ch], ch, db); ok = 0; }
     memset(&di, 0, sizeof(di));
     if (!ioctl(h, IOCTL_IT8888_DMA_INFO, NULL, 0, &di, sizeof(di), &r) || di.Size < need_bytes ||
         di.LogicalAddress == 0 || di.LogicalAddress + di.Size > 0x01000000ull) {
@@ -6629,7 +6657,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
   /* Refuse what is known to freeze or makes no sense. */
   if ((mixdump || mixset_n) && stage != 2) { fprintf(stderr, "mixdump=1 and mixset= belong to stage 2 (DSP reset and version, no DMA, card idle)\n"); return 2; }
   if (mixdump > 1) { fprintf(stderr, "mixdump=1\n"); return 2; }
-  if (ch != 1) { fprintf(stderr, "ch must be 1 (the PicoGUS SB DMA channel; nothing drives the other DREQs)\n"); return 2; }
+  if (ch != 1 && ch != 3) { fprintf(stderr, "ch must be 1, or 3 for a Sound Blaster that `setup` lists with DMA 3 (nothing drives the other DREQs)\n"); return 2; }
   if (b != 0x8220) { fprintf(stderr, "base must be 0x8220 (cfg58 = E4008220 maps SB 220h there)\n"); return 2; }
   if (stereo) {
     if (stereo > 2 || stage != 7 || mode7 != 1 || session != 1 || apogee || scl_mode || scl || mixw || mixrestore_set || opl || oplro || irqtime || !mixer || pollwrite || oplnote) {
@@ -6817,7 +6845,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       return 1;
     }
     ddst_say("auto-init via %s", via ? "the driver's DDMA_ARM flag (feature 08h)" :
-             "the installed driver's DDMA_ARM, then one write of the 8237 mode register (8390h+0Bh) with bit 4 added, after a throw-away config read");
+             "the installed driver's DDMA_ARM, then one write of the 8237 mode register (its base+0Bh) with bit 4 added, after a throw-away config read");
   }
   sbst_marker_set(stage, logpath); /* removed again only after a clean ending */
   if (sbst_preflight(h, ch, stage >= 4 && stage <= 7, force, stage == 7 ? (mode7 == 1 ? (session ? ringlen : 8u * bytes) : 8u * bytes + 2048u) : bytes)) {
@@ -7521,7 +7549,7 @@ scl_end:
         if (i == 3) { ddst_say("%s   finish gate: the throw-away config read was slow or refused: NO DDMA_FINISH, no more card or window access; power the PC off", tag); rc = 1; started = 0; break; }
         if (i == 1) { ddst_say("%s   IT8888 NOT RESPONDING after FINISH: touch nothing, reboot", tag); rc = 1; started = 0; break; }
         if (i == 2) { ddst_say("%s   ARM or START failed: stop path", tag); sbst_emergency(h, b, ch, 0); rc = 1; started = 0; break; }
-        if (tt[4] - tt[0] >= SBST_SLOW_MS) { ddst_say("%s   SLOW re-arm (%.1f ms): stopping", tag, tt[4] - tt[0]); rc = 1; break; }
+        if (sbst_slow(h, tt[4] - tt[0], "the re-arm")) { ddst_say("%s   SLOW re-arm (%.1f ms): stopping", tag, tt[4] - tt[0]); rc = 1; break; }
       }
     }
     ddst_say("fastrearm: longest masked time %.3f ms", gap_max);
@@ -8888,11 +8916,22 @@ static void su_print_cards(const isa8888_found *f) {
   char list[80] = "";
   int i;
   if (f->fdc) { printf("floppy controller: answers at 3F0h (status %02X)\n", f->fdc_msr); strcat(list, " fdc"); }
-  if (f->pgus) printf("PicoGUS: %s, protocol %u, %s mode\n", f->pgus_fw, f->pgus_protocol, isa8888_pgus_mode_name(f->pgus_mode));
+  if (f->pgus) {
+    unsigned now = isa8888_pgus_mode_now(f->pgus_fw, f->pgus_mode);
+    printf("PicoGUS: %s, protocol %u, %s mode\n", f->pgus_fw, f->pgus_protocol, isa8888_pgus_mode_name(now));
+    if (now != f->pgus_mode) printf("PicoGUS: %s mode is saved in it, from the next power-off on\n", isa8888_pgus_mode_name(f->pgus_mode));
+  }
   if (f->gus) { printf("Gravis Ultrasound: answers at 240h (status %02X)\n", f->gus_status); strcat(list, " gus"); }
   if (f->sb) {
-    if (f->pgus) puts("Sound Blaster: the PicoGUS, at 220h");
-    else printf("Sound Blaster: answers at 220h, DSP %u.%02u\n", f->sb_major, f->sb_minor);
+    printf("Sound Blaster: answers at 220h, DSP %u.%02u", f->sb_major, f->sb_minor);
+    if (f->sb_irq) printf(", IRQ %u", f->sb_irq);
+    if (f->sb_dma) printf(", DMA %u", f->sb_dma);
+    puts(f->sb_cfg == ISA8888_SB_CFG_SET ? " (set now, it has no jumpers for them)" : "");
+    if (f->sb_cfg == ISA8888_SB_CFG_FIXED)
+      puts("Sound Blaster: its IRQ or DMA channel is not right for the bridge, and it did not take new ones (a Plug and Play card?)");
+    if (f->gus && f->sb_dma == 3 && f->sb_irq != 5)
+      puts("NOTE: a Gravis Ultrasound and a Sound Blaster: the GUS has IRQ 5 and DMA 1, the Sound Blaster has the ones above");
+    else if (f->gus) puts("NOTE: a Gravis Ultrasound and a Sound Blaster answer, and both may have IRQ 5 or DMA 1: take one out before you play sound");
     strcat(list, " sb");
   }
   if (f->ne2k) { printf("NE2000: answers at 300h (command register %02X)\n", f->ne2k_cr); strcat(list, " ne2k"); }
@@ -8911,6 +8950,31 @@ static void su_print_cards(const isa8888_found *f) {
   }
   printf("FITTED:%s\n", list[0] ? list : " none");
 }
+/* The DMA channels, from the cards that answer: only theirs after a fresh setup.
+   Later in the same boot missing ones are added and none is taken away, so
+   `channels` by hand still counts (a card this does not know).  Never saved.
+   Driver state only, no bus cycle.  Line for the user: "CHANNELS: ...". */
+static void chan_list(unsigned mask, char *out, size_t n);
+static void su_channels(HANDLE h, const isa8888_found *f, int fresh) {
+  IT8888_STATE st;
+  IT8888_CHANNELS c;
+  DWORD r = 0;
+  char list[24], was[24];
+  unsigned need;
+  if (drv_state(h, &st) != 0) { puts("CHANNELS: not known (this driver is too old to say)"); return; }
+  chan_list(st.ChannelAllowMask, was, sizeof(was));
+  need = isa8888_found_channels(f, st.ChannelAllowMask);
+  if (!need) { printf("CHANNELS: %s, left as they were: no card that uses DMA answers\n", was); return; }
+  memset(&c, 0, sizeof(c));
+  c.Mask = fresh ? need : (st.ChannelAllowMask | need);
+  if (c.Mask == st.ChannelAllowMask) { printf("CHANNELS: %s, as before\n", was); return; }
+  chan_list(c.Mask, list, sizeof(list));
+  if (!DeviceIoControl(h, IOCTL_IT8888_SET_CHANNELS, &c, sizeof(c), &c, sizeof(c), &r, NULL)) {
+    printf("CHANNELS: %s, NOT changed to %s (error %lu)\n", was, list, GetLastError());
+    return;
+  }
+  printf("CHANNELS: %s, for the cards that answer (was %s)\n", list, was);
+}
 static int cmd_setup(HANDLE h, int ac, char **av) {
   static isa8888_found f;
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
@@ -8921,24 +8985,24 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   IT8888_MEM_MAP m;
   su_ctx x;
   uint32_t alias = 0x8000;
-  int i, rc, plan = 0, fifth = ISA8888_SETUP_VGA, usage = 0;
+  int i, rc, plan = 0, usage = 0;
   for (i = 2; i < ac; ++i) {
     if (!strcmp(av[i], "plan")) plan = 1;
-    else if (!strcmp(av[i], "pgus")) fifth = ISA8888_SETUP_PGUS;
+    else if (!strcmp(av[i], "pgus")) continue;   /* needed until 2026-12-26: its control port is always open now */
     else usage = 1;
   }
   if (usage) {
-    puts("setup [plan] [pgus]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer\n"
+    puts("setup [plan] [pgus]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
          "  Once per boot, before any card access.  Run again in the same boot it writes nothing and lists the cards again.\n"
          "  plan: print the windows, touch nothing.\n"
-         "  pgus: open the PicoGUS control port (1D0h) and not the VGA port 102h, to change the PicoGUS's mode.\n"
+         "  pgus: accepted, no effect: the PicoGUS control port (1D0h, at 85D0h) is always opened.\n"
          "  Exit 0 = ready, 2 = refused (nothing written), 3 = failed (power off at the wall for 30 s)");
     return 2;
   }
   setvbuf(stdout, NULL, _IONBF, 0);
   (void)alias_get(h, &alias);
   if (plan) {
-    isa8888_setup_windows((uint16_t)alias, fifth, w);
+    isa8888_setup_windows((uint16_t)alias, w);
     for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i)
       printf("window %02X: %04X-%04X\n", w[i].reg, w[i].base, w[i].base + (1u << w[i].size_log2) - 1u);
     puts("SETUP: PLAN");
@@ -8970,18 +9034,13 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   if (alias_auto(h, 1) < 0) { puts("SETUP: REFUSED slot (no free port block here). Nothing was written"); return 2; }
   (void)alias_get(h, &alias);
   memset(&o, 0, sizeof(o));
-  o.ctx = &x; o.fifth = fifth; o.cfg_read = su_rd; o.cfg_write = su_wr; o.init = su_init; o.bridges = su_bridges;
+  o.ctx = &x; o.cfg_read = su_rd; o.cfg_write = su_wr; o.init = su_init; o.bridges = su_bridges;
 #ifndef IT8888CTL_FAKE
   if (mo_map(h, 0, 0, &m) == 0) o.memory = su_memory;   /* a driver before 0.5 has none */
 #endif
   o.aspm = su_aspm; o.dma = su_dma; o.stopped = su_stopped; o.say = su_say;
   rc = isa8888_setup_run(&o, (uint16_t)alias, &rep);
   if (rc == ISA8888_SETUP_REFUSED) {
-    if (rep.state == ISA8888_SETUP_READY) {
-      puts("SETUP: REFUSED pgus (this boot's setup has no PicoGUS control port). Nothing was written. "
-           "Power off at the wall for 30 s, then `setup pgus` first");
-      return 2;
-    }
     if (rep.state == ISA8888_SETUP_PARTIAL) {
       puts("SETUP: REFUSED partial (this boot's setup was done by an older script or by hand, and some windows are missing). "
            "Nothing was written. Power off at the wall for 30 s to change it");
@@ -9000,11 +9059,15 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us;
   if (mo_map(h, 0, 0, &m) == 0 && m.HostBase) be.mem_read = su_mem_read;
   puts("-- cards");
-  if (isa8888_find_cards(&be, (uint16_t)alias, rep.fifth, &f) != 0 || su_stopped(&x)) {
+  if (isa8888_find_cards(&be, (uint16_t)alias, rep.pgus, &f) != 0 || isa8888_sb16_config(&be, (uint16_t)alias, &f) != 0 ||
+      su_stopped(&x)) {
     puts("SETUP: FAILED at cards (an access was refused or slow). Nothing more was sent. Power off at the wall for 30 s");
     return 3;
   }
+  if (rep.pgus) printf("PICOGUS PORT: %04X\n", isa8888_setup_port((uint16_t)alias, 0x1D0));
+  else puts("PICOGUS PORT: closed (this boot was set up by an older it8888ctl)");
   su_print_cards(&f);
+  su_channels(h, &f, rc != ISA8888_SETUP_ALREADY);
   printf("SETUP: %s memory=%s dma=%s\n", rc == ISA8888_SETUP_ALREADY ? "ALREADY" : "DONE", be.mem_read ? "open" : "no", rep.dma ? "ok" : "no");
   return 0;
 }
@@ -10319,11 +10382,11 @@ static int fdc_preflight(HANDLE h, fdc_run *r, unsigned need, int force) {
   }
   if (drv_state(h, &ds) != 0) { ddst_say("refusing: this driver has no GET_STATE"); return 1; }
   if ((need & 0x04u) && !(ds.ChannelAllowMask & 0x04u)) {
-    ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X): `it8888ctl channels 1,2,3 save` allows it, only with a floppy controller on DREQ2", (unsigned)ds.ChannelAllowMask);
+    ddst_say("refusing: channel 2 is not in the driver's allow mask (%02X): `it8888ctl setup` allows it when a floppy controller answers", (unsigned)ds.ChannelAllowMask);
     return 1;
   }
   if ((ds.ChannelAllowMask & need) != need) {
-    ddst_say("refusing: the driver's allow mask is %02X and this needs %02X: `it8888ctl channels 1,2 save` allows both, only with the floppy controller on DREQ2 and the PicoGUS on DREQ1", (unsigned)ds.ChannelAllowMask, need);
+    ddst_say("refusing: the driver's allow mask is %02X and this needs %02X: `it8888ctl setup` allows both when the floppy controller and the PicoGUS answer", (unsigned)ds.ChannelAllowMask, need);
     return 1;
   }
   if (ds.Flags & (IT8888_STATE_ARMED | IT8888_STATE_ABANDONED)) { ddst_say("refusing: the driver reports a channel armed; power off first. Nothing was sent."); return 1; }

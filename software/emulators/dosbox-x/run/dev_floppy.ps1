@@ -12,9 +12,8 @@
 # image first, and plain DOSBox-X mounts that image (no card access in
 # DOSBox-X).  Sectors that stay bad are listed before DOSBox-X starts.
 #
-# On a boot after a full power-off, with channel 2 allowed (it8888ctl channels 1,2
-# save), elevated, from this folder (the card setup runs first if no other card
-# script did it in this boot):
+# On a boot after a full power-off, elevated, from this folder (the card setup
+# runs first if no other card script did it in this boot, and allows DMA channel 2):
 #   .\dev_floppy.ps1                    # live A: (geometry found by itself: 360K or 1.2 MB, 320K from the boot sector)
 #   .\dev_floppy.ps1 -Geom 360k-250     # live, a 360 KB drive (also 360k, 320k, 320k-250, 1200k)
 #   .\dev_floppy.ps1 -Snapshot          # read the whole disk to run\floppy\*.img first, then open the image

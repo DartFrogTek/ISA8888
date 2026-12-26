@@ -7,7 +7,9 @@
      IT8888_FAKE_SLOW_MS=N   the first card port access after N ms takes 45 ms
                              (tests the slow-access stop and the trace dump)
      IT8888_FAKE_ACKWAIT=1   the simulated card holds its next auto-init block
-                             until its IRQ is acknowledged (a guess to test) */
+                             until its IRQ is acknowledged (a guess to test)
+     IT8888_FAKE_PGUS=<file> a PicoGUS with its control port, its modes kept in
+                             that file (it8888_fake.c, fk_pgus) */
 #ifndef IT8888_FAKE_H
 #define IT8888_FAKE_H
 #include <windows.h>

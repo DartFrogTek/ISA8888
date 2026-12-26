@@ -7,8 +7,8 @@ static void usage(void) {
   puts("it8dos - IT8888 DOS bring-up utility");
   puts("usage:");
   puts("  it8dos test [sha=..] [out=..]        ; card setup, then test every card that answers (README_DOS.md)");
-  puts("  it8dos cards [pgus]                  ; card setup, then the list of cards that answer");
-  puts("  it8dos setup [pgus]                  ; the card setup alone: once per boot, for every card type");
+  puts("  it8dos cards                         ; card setup, then the list of cards that answer");
+  puts("  it8dos setup                         ; the card setup alone: once per boot, for every card type");
   puts("  it8dos info");
   puts("  it8dos init");
   puts("  it8dos dumpcfg");

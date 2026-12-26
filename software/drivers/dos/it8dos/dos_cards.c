@@ -1,10 +1,10 @@
 /*
  * it8dos commands for every card on the ISA8888, as on Windows:
  *
- *   setup [pgus]   one setup per boot: IT8888 init, the port block on the
+ *   setup          one setup per boot: IT8888 init, the port block on the
  *                  bridges, every card type's port window, link power saving
  *                  off (it8888ctl setup)
- *   cards [pgus]   setup, then the list of cards that answer
+ *   cards          setup, then the list of cards that answer
  *   test [options] setup, cards, then a test of each card that answers, with
  *                  the names and the order of software/testbed/regress.ps1:
  *                  floppy READ ID and whole disk, PicoGUS DMA uploads, NE2000
@@ -34,7 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CARDS_CHANNELS 0x06u  /* 1 = PicoGUS, 2 = floppy */
+#define CARDS_CHANNELS 0x06u  /* until the cards are known: 1 = PicoGUS, 2 = floppy */
 
 /* ---- screen and log ---- */
 
@@ -290,7 +290,8 @@ extern unsigned read_msw(void);
 #pragma aux read_msw = 0x0F 0x01 0xE0 value [ax];
 
 /* 0 = set up; 2 = not run, 6 = something is wrong with the card's PCI side */
-static int do_setup(su *s, int fifth) {
+/* *pgus: 1 = the PicoGUS's control port is open */
+static int do_setup(su *s, int *pgus) {
   isa8888_setup_ops op;
   isa8888_setup_report r;
   unsigned i;
@@ -319,7 +320,6 @@ static int do_setup(su *s, int fifth) {
 
   memset(&op, 0, sizeof op);
   op.ctx = s;
-  op.fifth = fifth;
   op.cfg_read = su_read;
   op.cfg_write = su_write;
   op.init = su_init;
@@ -345,8 +345,6 @@ static int do_setup(su *s, int fifth) {
   } else if (rc == ISA8888_SETUP_REFUSED) {
     if (r.state == ISA8888_SETUP_SILENT)
       say("The IT8888 does not answer. Nothing written. Power off for 30 seconds.");
-    else if (r.state == ISA8888_SETUP_READY)
-      say("This boot was set up without the PicoGUS's control port. Restart the PC, then use pgus.");
     else
       say("This boot has another, partial setup (gussetup or init). Restart the PC, then run this first.");
     return 6;
@@ -356,6 +354,7 @@ static int do_setup(su *s, int fifth) {
     say("The setup failed at: %s. Power off for 30 seconds.", isa8888_setup_step_name(r.step));
     return 6;
   }
+  *pgus = r.pgus;
   if (!r.dma) {
     say("No 64 KB of conventional memory free for the DMA buffer.");
     return 2;
@@ -368,9 +367,15 @@ static int found_n(const isa8888_found *f) { return (f->fdc != 0) + (f->gus != 0
 static void print_found(const isa8888_found *f) {
   say("Cards that answer:");
   if (f->fdc) say("  floppy controller at 3F0h (3F4h reads %02X)", f->fdc_msr);
-  if (f->pgus) say("  PicoGUS, firmware %s, in %s mode", f->pgus_fw, isa8888_pgus_mode_name(f->pgus_mode));
+  if (f->pgus) {
+    unsigned now = isa8888_pgus_mode_now(f->pgus_fw, f->pgus_mode);
+    say("  PicoGUS, firmware %s, in %s mode", f->pgus_fw, isa8888_pgus_mode_name(now));
+    if (now != f->pgus_mode) say("    %s mode is saved in it: from the next power-off on", isa8888_pgus_mode_name(f->pgus_mode));
+  }
   if (f->gus) say("  Gravis Ultrasound at 240h%s", f->pgus ? "" : " (a PicoGUS in GUS mode, or a real one)");
-  if (f->sb && !f->pgus) say("  Sound Blaster at 220h, DSP %u.%02u", f->sb_major, f->sb_minor);
+  if (f->sb) say("  Sound Blaster at 220h, DSP %u.%02u", f->sb_major, f->sb_minor);
+  if (f->sb && f->sb_cfg) say("    IRQ %u, DMA %u%s", f->sb_irq, f->sb_dma, f->sb_cfg == ISA8888_SB_CFG_SET ? ", set now" :
+                              f->sb_cfg == ISA8888_SB_CFG_FIXED ? ": not right for the bridge, and it did not take new ones" : "");
   if (f->ne2k) say("  NE2000 at 300h (reads %02X)", f->ne2k_cr);
   if (f->picomem) say("  PicoMEM at 2A0h");
   if (f->video)
@@ -631,7 +636,7 @@ static int fd8888_resident(void) {
 
 int it8_cmd_cards(int argc, char **argv) {
   int testing = !strcmp(argv[1], "test"), listing = testing || !strcmp(argv[1], "cards");
-  int fifth = ISA8888_SETUP_VGA, i, rc;
+  int pgus = 0, i, rc;
   const char *skip = "", *log = "IT8DOS.LOG", *out = NULL, *sum = NULL;
   static su s;
   static isa8888_found f;
@@ -643,7 +648,7 @@ int it8_cmd_cards(int argc, char **argv) {
   for (i = 2; i < argc; ++i) {
     char *v = strchr(argv[i], '=');
     if (v) ++v;
-    if (!strcmp(argv[i], "pgus") && !testing) fifth = ISA8888_SETUP_PGUS;
+    if (!strcmp(argv[i], "pgus") && !testing) continue;   /* needed until 2026-12-26 */
     else if (v && *v && !strncmp(argv[i], "log=", 4)) log = v;
     else if (testing && v && !strncmp(argv[i], "disk=", 5) && isa8888_fdc_geometry_by_name(v)) geom = v;
     else if (testing && v && *v && strlen(v) <= 64 && !strncmp(argv[i], "sha=", 4)) want_sha = v;
@@ -675,7 +680,7 @@ int it8_cmd_cards(int argc, char **argv) {
     goto done;
   }
   memset(&s, 0, sizeof s);
-  rc = do_setup(&s, fifth);
+  rc = do_setup(&s, &pgus);
   if (rc || !listing)
     goto done;
 
@@ -688,10 +693,16 @@ int it8_cmd_cards(int argc, char **argv) {
     goto done;
   }
   note("asking every card port");
-  if (isa8888_find_cards(B, it8_alias, fifth, &f)) {
+  if (isa8888_find_cards(B, it8_alias, pgus, &f) || isa8888_sb16_config(B, it8_alias, &f)) {
     result("cards that answer", "FAIL", "a card access was slow");
   } else {
     print_found(&f);
+    /* only the DMA channels of the cards that answer, as `it8888ctl setup` on Windows */
+    i = isa8888_found_channels(&f, CARDS_CHANNELS);
+    if (i) {
+      S->o.channel_allow = (u8)i;
+      say("DMA channels for them:%s%s%s", i & 2 ? " 1" : "", i & 4 ? " 2" : "", i & 8 ? " 3" : "");
+    }
     if (testing) {
       if (!found_n(&f))
         result("cards that answer", "FAIL", "no card with a test");

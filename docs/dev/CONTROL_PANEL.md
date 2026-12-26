@@ -106,7 +106,7 @@ The community can make skins without touching or rebuilding the code, as with Wi
 | Card profiles | saved setups: PicoGUS, PicoMEM, floppy controller, NE2000, ... |
 | Interrupts | hardware and software interrupt setup (after the interrupt circuit change) |
 | DMA | channel allow mask, activity, transfer statistics |
-| Diagnostics | register viewer, logs, safe tests |
+| Diagnostics | register viewer, logs, safe tests, slot power check (can this PC cut the slot's power; [roadmap](ROADMAP.md#slot-power-a-check-in-the-control-panel-and-a-power-switch-board)) |
 | Settings | startup, skins, notifications, profiles |
 | Sound card | volume page (the original card control app item in the roadmap) |
 

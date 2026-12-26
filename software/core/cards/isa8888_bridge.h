@@ -223,8 +223,12 @@ typedef struct isa8888_config {
      began.  0 = off.  Default 20000 for sb, 0 for gus and generic. */
   uint32_t slow_stop_us;
   /* sb ring, auto-init: the guest's data reaches the card this many us after
-     the guest's 8237 position says (0 = none) */
+     the guest's 8237 position says (0 = none).  At most one block, or half of
+     the guest's buffer when that has 8 blocks or more. */
   uint32_t sb_lag_us;
+  /* sb ring, auto-init, with sb_lag_us over one block: a guest that looks at
+     its 8237 late still sees every block (see ses_hold).  0 = off. */
+  uint32_t sb_hold;
   /* sb ring: the bridge acknowledges the card's block IRQ itself (2xEh read)
      the moment it sees mixer 82h bit 0; the game's own 2xEh reads during a
      transfer are answered here (7Fh, no card access) unless it is waiting
@@ -376,6 +380,14 @@ typedef struct isa8888_backend {
      when the window is not open (it8888ctl mem-open). */
   int (*mem_read)(void *ctx, uint32_t addr, unsigned width, uint8_t *data, uint32_t n);
   int (*mem_write)(void *ctx, uint32_t addr, unsigned width, const uint8_t *data, uint32_t n);
+  /* Optional (2026-12-26): asked after a call that took too long.  0 = the
+     driver, which times each access on its own, has seen no slow one since the
+     backend was opened: the operating system paused this program, not the card.
+     1 = it has, or it cannot tell.  NULL = 1.  No bus cycle. */
+  int (*was_slow)(void *ctx);
+  /* Optional: 1 = another card on this ISA8888 has the DMA for long
+     (isa8888_pair): a GUS upload goes by port writes this time. */
+  int (*dma_busy)(void *ctx);
 } isa8888_backend;
 
 /* The emulator. */
@@ -476,10 +488,17 @@ typedef struct isa8888_stats {
   uint32_t sb_ses_starts;  /* session ring: guest transfers started */
   uint32_t sb_ses_resets;  /* guest DSP resets while the session ring was armed */
   uint32_t sb_rate_changes; /* guest 40h with a time constant different from its previous one */
+  uint32_t sb_irq_clock; /* sb_hold: block ends counted by the clock, the card's IRQ cleared by a late acknowledge */
+  uint32_t sb_irq_again; /* sb_hold: IRQs raised again, the guest had lost one */
+  uint32_t sb_irq_shown; /* mixer 82h read by the guest for a raised IRQ whose bit the card no longer had */
+  uint32_t sb_hold_full; /* ... blocks at which the lag did not cover it: the guest may miss one */
+  uint32_t sb_late_looks, sb_hold_max; /* sb_hold: guest looks that came more than a block late; most bytes held back */
   uint32_t sb_ses_sc_loop;  /* single-cycle transfers longer than the guest's auto-init 8237 buffer
                                (the 8237 loops a small buffer; the program follows its position) */
   uint32_t sb_ses_masked_start; /* transfers started while the guest's channel was masked */
   uint32_t sb_dsp_cmd_n[256]; /* guest DSP commands by first byte (arguments not counted) */
+  uint32_t host_pauses;       /* accesses that took slow_stop_us or longer while the driver saw a fast one: */
+  uint32_t host_pause_max_us; /* ... the operating system paused the emulator, no stop (be.was_slow) */
   uint32_t slow_stops;    /* slow card access: bridge stopped with no reset and no finish */
   uint32_t sb_holds;      /* card's channel kept live on silence (guest masked) */
   uint32_t sb_card_stops; /* bridge's own DSP reset before a finish (exit, slow stop) */
@@ -553,6 +572,8 @@ void isa8888_quiesce(isa8888_bridge *br);
 int isa8888_is_dead(const isa8888_bridge *br);
 /* NE2000: 1 = the card runs in an 8-bit slot (see ne_bus). */
 int isa8888_ne_8bit(const isa8888_bridge *br);
+/* The guest reads its 8237's position on the Sound Blaster's channel (sb_hold). */
+void isa8888_sb_guest_looks(isa8888_bridge *br);
 /* sb ring: bytes the card runs behind the guest's 8237 view in the current
    auto-init transfer (cfg.sb_lag_us); 0 otherwise. */
 uint32_t isa8888_sb_ring_lag(const isa8888_bridge *br);

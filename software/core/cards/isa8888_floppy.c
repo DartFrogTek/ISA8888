@@ -104,7 +104,7 @@ static int io_access(isa8888_floppy *f, int wr, unsigned reg, uint8_t *v)
   dt = clock_us(f) - t0;
   if (dt > f->st.slowest_us)
     f->st.slowest_us = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
-  if (rc != 0 || dt >= f->slow_us) {
+  if (rc != 0 || (dt >= f->slow_us && (!f->be.was_slow || f->be.was_slow(f->be.ctx)))) {
 #ifdef ISA8888_FLOPPY_SMALL
     stop_all(f, "slow");
 #else

@@ -50,7 +50,7 @@ Without `-Card` it tests the cards that answer, and a card that answered at the 
 
 | `-Card` | Tests |
 | --- | --- |
-| `fdc` | READ ID on both heads, then the whole disk against its known-good image. `-Disk` names the disk. `-WriteTest` first formats, writes and reads back one track, which **destroys that track**: scratch disks only. Needs DMA channel 2 in the allow mask. |
+| `fdc` | READ ID on both heads, then the whole disk against its known-good image. `-Disk` names the disk. `-WriteTest` first formats, writes and reads back one track, which **destroys that track**: scratch disks only. |
 | `gus` | PicoGUS in GUS mode: one 8 KB and ten 512-byte DDMA uploads, first and last 16 bytes of each verified |
 | `ne2k` | station address from the PROM, and a buffer RAM write and read |
 
@@ -71,12 +71,85 @@ Since 2026-12-24 every card script uses the same setup, `it8888ctl setup`. The f
 | 380h-3FFh | 8780h-87FFh | AdLib, video, floppy controller |
 | 280h-2FFh, 46E8h | 8680h-86FFh | PicoMEM, VGA switch-on port |
 | 100h-107h | 8500h-8507h | VGA 102h |
+| 1D0h-1D3h | 85D0h-85D3h | PicoGUS control port |
 
-A port window of the IT8888 has at most 128 ports (data sheet, config 58h-6Ch), and five are used. So the PicoGUS control port (1D0h) and the VGA's 102h do not fit together. Only a change of the PicoGUS's mode needs the control port: `pgus_set_sb_mode_safe.ps1` runs `it8888ctl setup pgus`, which opens 1D0h at 85D0h in place of 102h. It needs its own power-on.
+These are all six port windows of the IT8888 (config 58h-6Ch, at most 128 ports each). The last one, 58h, is used since 2026-12-26 and passed on the M93p that day with a whole `regress.ps1` run. Before, the PicoGUS control port took the place of the VGA's 102h and needed a power-on of its own.
 
 `it8888ctl setup plan` prints the windows and touches nothing. Run a second time in one boot, `setup` writes nothing and lists the cards again. A boot set up by hand or by a script from before 2026-12-24 is refused.
 
-Passed on the M93p on 2026-12-24 behind the ASM1083: one setup, then `regress.ps1` twice with a floppy controller, a PicoGUS and an NE2000. Not tried yet: a video card, a PicoMEM and `setup pgus`.
+Passed on the M93p on 2026-12-24 behind the ASM1083: one setup, then `regress.ps1` twice with a floppy controller, a PicoGUS and an NE2000. Not tried yet: a video card, a PicoMEM.
+
+**DMA channels (2026-12-26, passed on the M93p with a floppy controller, a PicoGUS and an NE2000, and with the PicoGUS as a Sound Blaster 2.0; Sound Blaster 16 only in simulation):** the setup also allows the DMA channels of the cards that answer, and no others, so you no longer set them by hand. Its `CHANNELS:` line shows them.
+
+| Card | DMA channel |
+| --- | --- |
+| Floppy controller | 2 |
+| Sound Blaster 16, or a PicoGUS in that mode | 1 or 3, read from the card |
+| GUS, older Sound Blaster, PicoGUS in those modes | 1, because the card cannot say. If yours uses 3: `it8888ctl channels 3 save` before the setup |
+| NE2000, video card | none |
+
+- If no card that uses DMA answers, the channels stay as they were.
+- For a DMA card that the setup does not know, run the setup first, then `it8888ctl channels` with all the channels you need. A later `setup` in the same boot adds missing channels but takes none away.
+- Nothing is saved: each boot starts with the saved channels, and the setup then chooses again.
+
+## PicoGUS: GUS or Sound Blaster
+
+The setup asks a PicoGUS for its firmware and mode and lists them. To change the mode, close DOSBox-X and run from `software\testbed` in an administrator PowerShell:
+
+```powershell
+.\picogus_mode.ps1 sb     # Sound Blaster
+.\picogus_mode.ps1 gus    # GUS
+```
+
+It saves the mode in the card, then resets the slot and the ISA bus as `recover.ps1` does, which restarts the PicoGUS in the new mode while the PC runs. Every card on that ISA8888 is reset with it and set up again. The last line says which mode the card runs in. Passed on the M93p on 2026-12-26 behind the ASM1083: to Sound Blaster and 12 s later back to GUS, about 10 s each, with a floppy controller and an NE2000 on the same bus and no slow access.
+
+`dev_gus_doom.ps1` and `dev_sb.ps1` do this by themselves when the card is in the other mode.
+
+Without the bus reset, `pgus_set_sb_mode_safe.ps1` (and `-BackToGus`) in `software\drivers\windows\win10-kmdf\it8888vdma\tests` only saves the mode:
+
+- The card changes when it starts again: after a power-off at the wall for 30 s, or after at least 30 s of sleep and then `recover.ps1`. Until then it plays on in the old mode, the setup says which mode is waiting, and the other command takes the change back.
+- It needs an `it8888ctl.exe` built on or after 2026-12-26 ([rebuild only the tool](#recovery-without-a-power-off)). A boot that was set up by an older one has to be started again first.
+- Passed on the M93p on 2026-12-26 behind the ASM1083: GUS to Sound Blaster, 5 minutes after a whole `regress.ps1` run in the same boot, then a power-off, and back to GUS with sleep and `recover.ps1`. The setup found `picogus-sb-dbopl3 v4.1.1` with DSP 2.01, then `picogus-gus v4.1.1`.
+
+## A Sound Blaster 16 CT2230
+
+**Passed on the M93p behind the ASM1083 on 2026-12-26**, next to a floppy controller and an NE2000: DSP 4.11, 10 s of 8-bit and 10 s of 16-bit tones over DMA 1 (107 and 215 interrupts, none late), and Doom for 55 s with effects by DMA and music on the card's own OPL3. `it8dos setup` on DOS: simulation only.
+
+This card has jumpers for its ports, but none for IRQ and DMA. It keeps those in its mixer and loses them with the power. `it8888ctl setup` (and `it8dos setup` on DOS) looks at them and, when they are missing, sets IRQ 5 and DMA 1. It also takes out a 16-bit DMA channel, because the ISA8888 has 8-bit DMA; the card then sends 16-bit sound over DMA 1. One valid IRQ and one valid 8-bit channel stay as they are. A Plug and Play card does not take the write, and the setup says so.
+
+1. Jumpers as from the factory, all closed: `IOS0` and `IOS1` (port 220h), `MSEL` and `MPUEN` (MIDI at 330h), `JYEN` (joystick) ([settings](https://th99.classic-computing.de/i/C-D/53587.htm)).
+2. Power off at the wall. Take the PicoGUS out, or leave it in [in GUS mode](#a-ct2230-next-to-a-picogus).
+3. In an administrator PowerShell, from `software\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64`, with an `it8888ctl.exe` built on or after 2026-12-26 ([rebuild only the tool](#recovery-without-a-power-off)):
+
+```powershell
+.\it8888ctl.exe setup             # must say: Sound Blaster: answers at 220h, DSP 4.11, IRQ 5, DMA 1
+.\it8888ctl.exe sb-step-test 2    # reset and version, ports only
+.\it8888ctl.exe sb-step-test 7 mode=autoinit session=1 sb16=1    # a tone by DMA, 10 s, 8-bit
+.\it8888ctl.exe sb-step-test 7 mode=autoinit session=1 sb16=2    # the same, 16-bit over DMA 1
+```
+
+4. Then Doom, from `software\emulators\dosbox-x\run`: `.\dev_sb.ps1 -Card sb16-ct2230 -CardOpl`.
+
+Stop at the first step that fails or reports a slow access.
+
+### A CT2230 next to a PicoGUS
+
+**Both cards passed on the M93p behind the ASM1083 on 2026-12-26**, one at a time in the same boot: Doom on the PicoGUS, and Doom on the CT2230 over IRQ 7 and DMA 3 with music on its own OPL3. The PicoGUS keeps its jumpers (IRQ 5, DMA 1). The setup sees it and gives the CT2230 IRQ 7 and DMA 3, also when the CT2230 had IRQ 5 or DMA 1. Each card has its own speaker output.
+
+1. The PicoGUS must be in GUS mode (`picogus_mode.ps1 gus`) **before** the CT2230 goes in: in Sound Blaster mode both cards answer at 220h. Leave it in GUS mode while both are fitted.
+2. Power off at the wall, add the CT2230, boot.
+3. With an `it8888ctl.exe` built after this change:
+
+```powershell
+.\it8888ctl.exe setup             # must say: Gravis Ultrasound: answers at 240h, and Sound Blaster: ... IRQ 7, DMA 3
+.\it8888ctl.exe sb-step-test 7 mode=autoinit session=1 sb16=1 ch=3    # a tone over DMA 3
+```
+
+4. Doom on each card, from `software\emulators\dosbox-x\run`: `.\dev_sb.ps1 -Card sb16-ct2230 -CardOpl` (it takes IRQ 7 and DMA 3 from the setup), then `.\dev_gus_doom.ps1`.
+
+The CT2230's FM music is quiet next to its effects at the level the card starts with. Its profile sets the FM level to the maximum, which sounded better in Doom. `-MixerFm 192` gives the old level.
+
+5. Both in one game, effects on the CT2230 and music on the PicoGUS (passed 2026-12-26): `.\dev_sb.ps1 -Card sb16-ct2230 -GusMusic` ([docs](dosbox-x.md#two-sound-cards-in-one-game)).
 
 ## Recovery without a power-off
 
@@ -139,7 +212,7 @@ cd software\testbed
 ```
 
 - It uses the [card setup of the boot](#one-card-setup-per-boot), so it can run before or after the other card scripts.
-- Allow both channels first: `it8888ctl channels 1,2 save`. The two are never armed at the same time.
+- The card setup allows both DMA channels. The two are never armed at the same time.
 - DOSBox-X can use both in the same boot: [both cards on one ISA8888](dosbox-x.md#both-cards-on-one-isa8888).
 
 A third card can sit on the same backplane. On the M93p on 2026-12-23, with an NE2000 (Edimax EN-2000PXA) next to the floppy controller and the PicoGUS, each of these passed in its own boot:
@@ -151,7 +224,7 @@ The male-to-male connector carries only the 8-bit part of the slot, so the NE200
 
 ## DMA channels without a power-off
 
-`it8888ctl channels 1,2` changes which DMA channels a card may use at once. `channels_test.ps1` checks that with a floppy controller, in a few seconds. Passed on the M93p on 2026-12-23, behind the ASM1083: with channel 2 taken away both DMA attempts were refused with no card access, and after it was allowed again the sector read the same.
+The [card setup](#one-card-setup-per-boot) chooses the DMA channels by itself. `it8888ctl channels 1,2` changes by hand, at once, which ones a card may use. `channels_test.ps1` checks that with a floppy controller, in a few seconds. Passed on the M93p on 2026-12-23, behind the ASM1083: with channel 2 taken away both DMA attempts were refused with no card access, and after it was allowed again the sector read the same.
 
 ```powershell
 cd software\testbed

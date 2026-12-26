@@ -147,6 +147,7 @@ typedef struct sim {
   unsigned arm_after_40;   /* ... of them arms right after a complete 40h xx */
   unsigned fin_after_w;    /* finishes whose previous card access was a write */
   int arm_s_in;            /* the last arm came between a DSP command's bytes */
+  int drv_slow;            /* what the driver's own timing says (be.was_slow) */
   int stopped;             /* backend stop_all called: every later call is a violation */
   unsigned v_after_stop;   /* backend calls after stop_all */
   unsigned log_trace;      /* "trace ..." log lines */
@@ -572,6 +573,7 @@ static int b_port_batch(void *c, const isa8888_port_op *ops, unsigned n) {
 
 static uint32_t b_dma_buf_size(void *c) { (void)c; return 65536; }
 static void b_stop_all(void *c) { ((sim *)c)->stopped = 1; }
+static int b_was_slow(void *c) { return ((sim *)c)->drv_slow; }
 
 static int b_dma_write(void *c, uint32_t off, const uint8_t *d, uint32_t n) {
   sim *s = (sim *)c;
@@ -692,6 +694,7 @@ static void h_log(void *c, int level, const char *msg) {
     printf("    [log %d] %s\n", level, msg);
 }
 
+static uint32_t g_hold;           /* cfg.sb_hold for make() */
 static uint32_t g_lag_us;         /* cfg.sb_lag_us for make() */
 static uint32_t make_max_uploads; /* set before make() for one test */
 static int make_pio;              /* 1: gus upload = pio (the default) */
@@ -705,6 +708,7 @@ static int make_batch;            /* backend has port_batch */
 static int make_batch_off;        /* gus batch = off */
 static uint32_t make_gap;
 static uint32_t make_watch;
+static int make_was_slow;
 static int make_ring;             /* sb ring = true, backend has ddma_arm_ring */
 static int make_gus_r6;           /* gus read after write */
 static int make_mixrestore;       /* sb mixer restore */
@@ -769,6 +773,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   cfg.sb_clock_steer = make_steer >= 0 ? make_steer : g_steer_all;
   cfg.sb_mixer_0e_restore = make_0e;
   cfg.sb_lag_us = g_lag_us;
+  cfg.sb_hold = g_hold;
   cfg.sb_tap = (uint32_t)make_tap;
   memset(&be, 0, sizeof(be));
   be.ctx = s;
@@ -783,6 +788,7 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   be.ddma_arm_start = b_arm;
   be.ddma_finish = b_finish;
   be.stop_all = b_stop_all;
+  if (make_was_slow) be.was_slow = b_was_slow;
   if (make_ring) {
     be.ddma_arm_ring = b_arm_ring;
     be.ddma_ring_path = b_ring_path;
@@ -2327,6 +2333,107 @@ static void sb_refill_run(int model, uint64_t *mis, unsigned *runs, uint64_t *wb
   free(s);
 }
 
+/* 2026-12-26: Doom next to a GUS.  Its sound code runs from a 140 Hz timer,
+   looks at the 8237 if there was a block IRQ since, and mixes the block after
+   the one that plays.  A wait for the GUS now and then holds up both the IRQ
+   and the timer for late_us.  Every mixed block must play
+   once, whole and in order. */
+static uint32_t g_mix_us; /* the game mixes this long, then clears its flag: an IRQ meanwhile is lost to it */
+static void sb_late_mixer_run(int sb16, uint32_t lag_us, uint32_t late_us, unsigned *mixed, unsigned *bad, isa8888_stats *st) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  const uint32_t phys = 0x6A000, L = 4096, n = 128;
+  uint32_t us, next = 0, held = 0, clear = 0, i;
+  unsigned seen = 0;
+  int flag = 0;
+  uint32_t save = g_lag_us;
+  g_lag_us = lag_us;
+  g_hold = lag_us != 0;
+  make_ring = 1;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
+  make_ring = 0;
+  g_lag_us = save;
+  g_hold = 0;
+  s->played_cap = 1 << 20;
+  s->played = (uint8_t *)malloc(s->played_cap);
+  memset(s->ram + phys, 0, L);
+  program_8237(s, phys, L, 1);
+  dsp(br, 0x40); dsp(br, 256 - 90);
+  dsp(br, 0x48); dsp(br, (uint8_t)(n - 1)); dsp(br, 0);
+  dsp(br, 0x1C);
+  *mixed = 0;
+  for (us = 0; us < 6000000u; us += 100) {
+    sim_step(s, 100);
+    if (us % 1000u == 0)
+      isa8888_tick(br);
+    if (us >= held && s->irq_raised != seen) {
+      seen = s->irq_raised;
+      /* on an SB16 its handler asks the card first whether the IRQ is its own */
+      if (sb16)
+        isa8888_io_write(br, 0x224, 0x82);
+      if (!sb16 || (isa8888_io_read(br, 0x225) & 1)) {
+        flag = 1;
+        (void)isa8888_io_read(br, 0x22E);
+      }
+    }
+    if (clear && us >= clear)
+      flag = 0, clear = 0;
+    if (us >= next) {
+      uint32_t p = (uint32_t)(s->dma.cur_addr - s->dma.base_addr) % L, t = us / 7140u;
+      if (flag) {
+        if (g_mix_us)
+          clear = us + g_mix_us;
+        else
+          flag = 0;
+        isa8888_sb_guest_looks(br);
+        ++*mixed;
+        for (i = 0; i < n; ++i)
+          s->ram[phys + (p / n + 1u) % (L / n) * n + i] = (uint8_t)(1u + *mixed % 250u);
+      }
+      next = (t + 1u) * 7140u;
+      if (t % 9u == 4u)
+        held = next = next + late_us;
+    }
+  }
+  *bad = 0;
+  for (i = 0; i < s->played_n && s->played[i] != 2; ++i) {}
+  if (i == s->played_n)
+    *bad = 1000;
+  for (us = 1; i + n <= s->played_n && us + 8u < *mixed; i += n, ++us) {
+    uint32_t j, w = 0;
+    for (j = 0; j < n; ++j)
+      w |= (uint32_t)(s->played[i + j] != (uint8_t)(1u + us % 250u));
+    *bad += w;
+  }
+  isa8888_get_stats(br, st);
+  dsp(br, 0xDA);
+  sb_done(s, br, "late mixer");
+  free(s);
+}
+static void test_sb_late_mixer(void) {
+  unsigned mixed, bad;
+  isa8888_stats st;
+  printf("SB session ring: a game that mixes late (Doom while it waits for a GUS)\n");
+  sb_late_mixer_run(0, 0, 0, &mixed, &bad, &st);
+  CHECK(bad == 0 && mixed > 400, "no late looks, no lag: %u of %u blocks wrong", bad, mixed);
+  sb_late_mixer_run(0, 0, 25000, &mixed, &bad, &st);
+  CHECK(bad > 20, "25 ms late, no lag: %u of %u blocks wrong (the fault to fix)", bad, mixed);
+  sb_late_mixer_run(0, 46500, 25000, &mixed, &bad, &st);
+  printf("  25 ms late, 46.5 ms lag: %u of %u blocks wrong, %u looks more than a block late, %u bytes held back at most\n", bad, mixed,
+         (unsigned)st.sb_late_looks, (unsigned)st.sb_hold_max);
+  CHECK(bad == 0 && mixed > 400 && st.sb_late_looks > 20, "25 ms late, 46.5 ms lag: %u of %u blocks wrong (want 0)", bad, mixed);
+  sb_late_mixer_run(1, 46500, 25000, &mixed, &bad, &st);
+  printf("  the same on an SB16: %u of %u blocks wrong, the card's IRQ bit shown for it %u times\n", bad, mixed,
+         (unsigned)st.sb_irq_shown);
+  CHECK(bad == 0 && mixed > 400 && st.sb_irq_shown > 20, "SB16, 25 ms late, 46.5 ms lag: %u of %u blocks wrong (want 0)", bad, mixed);
+  g_mix_us = 3000;
+  sb_late_mixer_run(1, 46500, 15000, &mixed, &bad, &st);
+  printf("  it loses an IRQ that comes while it mixes (3 ms): %u of %u blocks wrong, %u IRQs repeated, reserve out at %u\n", bad, mixed,
+         (unsigned)st.sb_irq_again, (unsigned)st.sb_hold_full);
+  CHECK(bad == 0 && mixed > 400 && st.sb_irq_again > 20 && st.sb_hold_full == 0, "lost IRQs: %u of %u blocks wrong (want 0)", bad, mixed);
+  g_mix_us = 0;
+}
+
 /* 2026-12-13: emulator stalls.  The Doom/DMX guest (4096-byte buffer,
    128-byte blocks, writes the block after the one playing) on a card at
    -932 ppm; every 2 s the emulator stops for stall_ms (no bridge tick, no
@@ -2963,6 +3070,36 @@ static void test_sb_slow_stop(void) {
   isa8888_destroy(br);
   CHECK(s->arms == 1 && s->finishes == 0 && s->io_total == ports_before && s->v_after_stop == 0,
         "nothing reaches the card or the driver after the slow access, exit included (%u)", s->v_after_stop);
+  free(s);
+}
+
+/* 2026-12-26: Windows paused the program during a fast access: no stop. */
+static void test_host_pause(void) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  uint32_t i;
+  printf("SB: a pause of the PC is not a slow card\n");
+  make_was_slow = 1;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
+  make_was_slow = 0;
+  for (i = 0; i < 4096; ++i)
+    s->ram[0x6A000 + i] = tone(i);
+  program_8237(s, 0x6A000, 4096, 1);
+  dsp(br, 0x40); dsp(br, 256 - 45);
+  dsp(br, 0x48); dsp(br, 0xFF); dsp(br, 0x07);
+  dsp(br, 0x1C);
+  s->io_stall_us = 40000;
+  (void)isa8888_io_read(br, 0x22E);
+  isa8888_get_stats(br, &st);
+  CHECK(!isa8888_is_dead(br) && s->armed && !s->stopped && st.host_pauses == 1 && st.host_pause_max_us >= 40000 &&
+        st.io_us_max < 20000 && s->log_errors == 0, "40 ms with a fast access in the driver: no stop (%u pauses)", st.host_pauses);
+  s->drv_slow = 1; /* the driver saw a slow one */
+  s->io_stall_us = 40000;
+  (void)isa8888_io_read(br, 0x22E);
+  CHECK(isa8888_is_dead(br) && s->stopped && s->finishes == 0, "40 ms on the bus: stopped as before");
+  isa8888_destroy(br);
+  CHECK(s->v_after_stop == 0, "nothing after the stop");
   free(s);
 }
 
@@ -4523,9 +4660,11 @@ int main(int argc, char **argv) {
   test_sb16();
   test_sb_ring_events();
   test_sb_ring_refill();
+  test_sb_late_mixer();
   test_sb_ring_stall();
   test_sb_ring_fallback();
   test_sb_slow_stop();
+  test_host_pause();
   test_sb_stop_paths();
   test_sb_rule6();
   test_sb_opl();

@@ -116,6 +116,17 @@ if (Select-String -Path $vcx -Pattern "isa8888_share.c" -SimpleMatch -Quiet) {
     } finally { Pop-Location }
     Say "share build entries applied"
 }
+# two sound cards on one ISA8888 (2026-12-26): core isa8888_pair.c
+if (Select-String -Path $vcx -Pattern "isa8888_pair.c" -SimpleMatch -Quiet) {
+    Say "pair build entries already applied"
+} else {
+    Push-Location $dbx
+    try {
+        git apply --ignore-whitespace (Join-Path $here "patches\dosbox-x-pair.patch")
+        if ($LASTEXITCODE -ne 0) { throw "patches\dosbox-x-pair.patch did not apply" }
+    } finally { Pop-Location }
+    Say "pair build entries applied"
+}
 # boot card = true (2026-12-24): one hook in the BIOS, to boot from a card
 if (Select-String -Path (Join-Path $dbx "src\ints\bios.cpp") -Pattern "ISA8888_BootCard" -SimpleMatch -Quiet) {
     Say "boot card hook already applied"
@@ -161,6 +172,10 @@ $files = @(
     @{ Src = Join-Path $core "cards\isa8888_bridge.h";                       Dst = "isa8888core\cards\isa8888_bridge.h" },
     @{ Src = Join-Path $core "cards\isa8888_share.c";                        Dst = "isa8888core\cards\isa8888_share.c" },
     @{ Src = Join-Path $core "cards\isa8888_share.h";                        Dst = "isa8888core\cards\isa8888_share.h" },
+    @{ Src = Join-Path $core "cards\isa8888_pair.c";                            Dst = "isa8888core\cards\isa8888_pair.c" },
+    @{ Src = Join-Path $core "cards\isa8888_pair.h";                            Dst = "isa8888core\cards\isa8888_pair.h" },
+    @{ Src = Join-Path $core "backends\sim\isa8888_pair_sim.c";                 Dst = "isa8888core\backends\sim\isa8888_pair_sim.c" },
+    @{ Src = Join-Path $core "backends\sim\isa8888_pair_sim.h";                 Dst = "isa8888core\backends\sim\isa8888_pair_sim.h" },
     @{ Src = Join-Path $core "cards\isa8888_irqline.h";                      Dst = "isa8888core\cards\isa8888_irqline.h" },
     @{ Src = Join-Path $core "cards\isa8888_irqwire.h";                      Dst = "isa8888core\cards\isa8888_irqwire.h" },
     @{ Src = Join-Path $core "fdc\fdc.c";                                    Dst = "isa8888core\fdc\fdc.c" },

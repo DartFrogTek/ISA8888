@@ -117,7 +117,13 @@ typedef struct sb_ses {
                         behind the card (SES_LAG_US) */
   uint64_t map_j0;   /* transfer byte that the map's stream byte 0 is */
   stream_map map;
+  int looks;         /* the guest read its 8237 in this transfer */
+  uint64_t looked;   /* ... and saw this position (transfer bytes) */
+  uint64_t looked_k; /* ... when the card was here */
+  uint32_t full_for; /* the same for the reserve used up */
+  uint32_t held_for; /* irq_n + 1 of the last hold counted */
   int guest_acked;   /* the guest read 2xEh since the last raise */
+  uint64_t t_unlooked; /* sb_hold: the guest acknowledged then and has not looked at its 8237 since; 0 = it has */
   int card_irq;      /* mixer 82h answers: card IRQs are used */
   int stale;         /* a timed raise came first: a late card IRQ may still be pending */
   uint64_t t_feed;   /* host us of the last feed */
@@ -387,8 +393,25 @@ static void tr_dump(isa8888_bridge *br, const char *why) {
   }
 }
 
+/* An access over the limit: was it the operating system that paused this
+   program, and not the card?  (2026-12-26: a 40 ms "slow read" while the
+   driver's slowest access was 32 us.) */
+static int host_paused(isa8888_bridge *br, uint64_t dt) {
+  if (!br->be.was_slow || br->be.was_slow(br->be.ctx))
+    return 0;
+  if (dt > br->stats.host_pause_max_us)
+    br->stats.host_pause_max_us = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
+  if (br->stats.host_pauses++ < 3)
+    logf_(br, ISA8888_LOG_INFO,
+          "the PC paused the emulator for %u us during a card access. The driver timed the access itself "
+          "and it was fast, so the game goes on.", (unsigned)dt);
+  return 1;
+}
+
 static void io_time(isa8888_bridge *br, uint64_t t0) {
   uint64_t dt = br->be.now_us(br->be.ctx) - t0;
+  if (br->cfg.slow_stop_us && dt >= br->cfg.slow_stop_us && !br->dead && host_paused(br, dt))
+    return;
   br->stats.io_us_total += dt;
   if (dt > br->stats.io_us_max)
     br->stats.io_us_max = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
@@ -676,9 +699,13 @@ static int r6_guard(isa8888_bridge *br, const char *why) {
     br->stats.gus_guard_reads++;
   else
     br->stats.sb_guard_reads++;
-  br->stats.io_us_total += dt;
-  if (dt > br->stats.io_us_max)
-    br->stats.io_us_max = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
+  if (rc == 0 && dt >= lim && host_paused(br, dt)) {
+    lim = 0xFFFFFFFFu;
+  } else {
+    br->stats.io_us_total += dt;
+    if (dt > br->stats.io_us_max)
+      br->stats.io_us_max = (uint32_t)(dt > 0xFFFFFFFFu ? 0xFFFFFFFFu : dt);
+  }
   if (rc != 0 || dt >= lim) {
     br->r6_block = 1;
     br->stats.sb_guard_blocks++;
@@ -1257,7 +1284,7 @@ static void gus_run_transfer(isa8888_bridge *br, uint8_t kick) {
   map_from_state(&map, &st);
   map.autoinit = 0;
   stream_read(br, &map, 0, br->scratch, n);
-  if (!br->cfg.gus_upload_ddma || n <= br->cfg.gus_pio_max) {
+  if (!br->cfg.gus_upload_ddma || n <= br->cfg.gus_pio_max || (br->be.dma_busy && br->be.dma_busy(br->be.ctx))) {
     br->gus_uploads++;
     gus_pio_upload(br, kick, n, st.page_base + st.cur_addr);
     return;
@@ -2659,6 +2686,8 @@ static void sb_service(isa8888_bridge *br) {
 
 #define SES_RING_DEFAULT 32768u
 #define SES_IRQ_WIN_US 3000u   /* read mixer 82h from this long before a block end */
+#define SES_LOOK_US 8000u /* sb_hold: an acknowledged IRQ the guest has not looked for; DMX's timer runs every 7.1 ms */
+#define SES_LOOK_LATE_US 4500u /* ... when the guest is behind */
 #define SES_IRQ_LATE_US 5000u  /* no card IRQ by this long after it: raise from time */
 #define SES_RESET_BACK_US 20000u /* after a reset, silence this far behind C too */
 /* Feed (2026-12-13, Doom on the simulated card): the old feed ran half a
@@ -2937,6 +2966,47 @@ static void ses_tap(isa8888_bridge *br, uint64_t from, uint64_t to) {
     z->tap_from = z->tap_to - 0x10000u;
 }
 
+/* Doom's sound code looks at its 8237 from a timer and mixes the block after
+   the one that plays.  When it comes more than a block late it skips one, and
+   the card plays what stood there a lap ago (2026-12-26, a GUS next to the
+   Sound Blaster: the timer waits for the GUS).  So the guest's 8237 goes no
+   further than the middle of the block after the one it saw last, as long as
+   the lag, less one block, covers it.  (Not to its end: from the last byte of
+   a block DMX takes the next one as playing.)  A guest that has not looked for
+   twice the lag mixes nothing: no hold. */
+static int ses_holding(const isa8888_bridge *br) {
+  const sb_ses *z = &br->ses;
+  return br->cfg.sb_hold && z->looks && z->autoinit && z->n && z->lag > z->n;
+}
+static uint64_t ses_hold(isa8888_bridge *br, uint64_t k) {
+  sb_ses *z = &br->ses;
+  uint64_t v, lo;
+  if (!ses_holding(br))
+    return k;
+  if (k > z->looked_k + 2u * z->lag) {
+    z->looks = 0;
+    return k;
+  }
+  v = (z->looked / z->n + 1u) * z->n + z->n / 2u;
+  if (k <= v)
+    return k;
+  lo = k - (z->lag - z->n);
+  if (k > z->lag - z->n && v < lo) {
+    v = lo;
+    if (z->full_for != z->irq_n + 1u) {
+      z->full_for = z->irq_n + 1u;
+      br->stats.sb_hold_full++;
+    }
+  }
+  return v;
+}
+void isa8888_sb_guest_looks(isa8888_bridge *br) {
+  br->ses.t_unlooked = 0;
+  br->ses.looks = 1;
+  br->ses.looked = br->ses.reported;
+  br->ses.looked_k = ses_card_bytes(br, br->be.now_us(br->be.ctx)) - br->ses.s0;
+}
+
 static void ses_account(isa8888_bridge *br, uint64_t k) {
   sb_ses *z = &br->ses;
   if (k <= z->reported)
@@ -3211,7 +3281,20 @@ static void ses_service(isa8888_bridge *br) {
     /* the card stops at its block end (single cycle, DAh): no lag left to run */
     uint64_t lag = 0u; /* the guest's view is the card's position; only the data is shifted */
     uint64_t kv = k > lag ? k - lag : 0u;
-    ses_account(br, (kv < bg ? kv : bg - 1u) + (z->s0b - z->s0)); /* TC shows with the IRQ */
+    if (ses_holding(br)) {
+      uint64_t o = z->s0b - z->s0, h = ses_hold(br, k + o);
+      if (h < bg + o) /* at a block end it waits for the IRQ, which moves it on */
+        ses_account(br, h);
+    } else
+      ses_account(br, (kv < bg ? kv : bg - 1u) + (z->s0b - z->s0)); /* TC shows with the IRQ */
+    /* sb_hold: the guest's late acknowledge cleared the card's IRQ for a block
+       end that is well past; the clock knows it */
+    if (z->clocking && ses_holding(br) && z->card_n == z->irq_n && k >= bc + win) {
+      z->card_n = (uint32_t)((k - win) / z->n);
+      z->unsure = 1;
+      br->stats.sb_irq_clock++;
+      bc = (uint64_t)(z->card_n + 1u) * z->n;
+    }
     if (z->clocking && z->card_n == z->irq_n && k + win >= bc) {
       int seen = 0;
       if (z->card_irq && !(z->guest_acked || br->cfg.sb_self_ack))
@@ -3255,8 +3338,32 @@ static void ses_service(isa8888_bridge *br) {
       }
       k = ses_card_bytes(br, now) - z->s0b;
     }
-    if (z->card_n > z->irq_n && (k >= bg + lag || !z->clocking))
-      ses_raise(br);
+    /* sb_hold: the block's IRQ waits with the 8237 it belongs to, so that the
+       guest looks once for each block */
+    if (z->card_n > z->irq_n && (k >= bg + lag || !z->clocking)) {
+      uint64_t o = z->s0b - z->s0;
+      if (z->clocking && ses_hold(br, k + o) < bg + o) {
+        if (z->held_for != z->irq_n + 1u) {
+          z->held_for = z->irq_n + 1u;
+          br->stats.sb_late_looks++;
+        }
+        if (k > bg && k - bg > br->stats.sb_hold_max)
+          br->stats.sb_hold_max = (uint32_t)(k - bg);
+      } else
+        ses_raise(br);
+    }
+    /* sb_hold: DMX clears its "there was an IRQ" flag after it has mixed, so it
+       loses one that comes while it mixes (2026-12-26, E1M1 in a firefight).
+       It would look at the next IRQ only, and that one waits for its look:
+       ask once more for the same block.  Sooner when another block waits: that
+       IRQ came right after a look, so this one still makes DMX's next tick. */
+    if (z->clocking && ses_holding(br) && z->guest_acked && z->t_unlooked &&
+        now - z->t_unlooked >= (z->card_n > z->irq_n ? SES_LOOK_LATE_US : SES_LOOK_US)) {
+      z->t_unlooked = 0;
+      z->guest_acked = 0;
+      br->stats.sb_irq_again++;
+      irq_raise(br);
+    }
   }
   if (!br->dead && now - z->t_feed >= SES_FEED_US) {
     z->t_feed = now;
@@ -3288,13 +3395,15 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
   z->n = n;
   z->s0 = z->s0b = z->c_base;
   z->reported = 0;
+  z->looks = 0;
+  z->looked = z->looked_k = 0;
+  z->t_unlooked = 0;
+  z->held_for = z->full_for = 0;
   z->irq_n = 0;
   z->card_n = 0;
   z->fed_to = 0;
   z->sil_to = 0;
   z->lag = autoinit ? (uint32_t)ses_bytes_for(br->cfg.sb_lag_us, rate) : 0u;
-  if (z->lag > n) /* at most one block (2026-12-13; was half a block) */
-    z->lag = n;
   z->exit_auto = 0;
   z->paused = 0;
   z->map_j0 = 0;
@@ -3309,6 +3418,11 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
     z->masked = 0;
   } else {
     z->masked = 1; /* fed silence until the guest unmasks */
+  }
+  if (z->lag > n) { /* one block (2026-12-13), or half of a buffer of many (2026-12-26) */
+    uint32_t most = !z->masked && z->map.base_len >= 8u * n ? z->map.base_len / 2u : n;
+    if (z->lag > most)
+      z->lag = most;
   }
   if (z->w16)
     br->stats.sb16_w16_starts++;
@@ -3975,6 +4089,17 @@ static uint8_t sb_read(isa8888_bridge *br, uint16_t port) {
     return ackoff == SB_RSTAT16 ? 0xFF : 0x7F;
   }
   v = raw_read(br, port);
+  /* 2026-12-26 (Doom on the CT2230 next to a GUS): on an SB16 the game's
+     handler asks mixer 82h whether the IRQ is the card's.  When the bridge
+     raises block ends late, or from the clock, the game's last acknowledge may
+     have cleared the card's bit already: the game would take the IRQ for
+     another device's and never catch up.  Until it acknowledges, the bit is
+     set, as on a card whose IRQ line is up. */
+  if (off == 5 && br->sb_card_mix_idx == 0x82 && br->ses.on && br->ses.xfer && !br->ses.guest_acked &&
+      !br->dead && !(v & ses_ibit(br))) {
+    v |= ses_ibit(br);
+    br->stats.sb_irq_shown++;
+  }
   if (off == 5)
     sb_mix_restore(br); /* sb mixer restore: index 82h back after the game's mixer read */
   if (off == SB_RDATA)
@@ -3982,6 +4107,7 @@ static uint8_t sb_read(isa8888_bridge *br, uint16_t port) {
   if (off == ackoff) {
     irq_lower(br); /* reading 2xEh acknowledges the 8-bit IRQ (2xFh the 16-bit one) */
     br->ses.guest_acked = 1;
+    br->ses.t_unlooked = br->ses.on && br->ses.xfer && br->cfg.sb_hold ? br->be.now_us(br->be.ctx) : 0;
     /* the guest's ISR refills now or just after: copy what it has so far */
     if (br->ses.on && br->ses.xfer && !br->dead) {
       uint64_t now = br->be.now_us(br->be.ctx);

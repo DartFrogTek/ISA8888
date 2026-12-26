@@ -21,6 +21,9 @@ ${CC:-cc} $cflags \
 ${CC:-cc} $cflags \
   "$here/test_share.c" "$core/cards/isa8888_share.c" "$core/cards/isa8888_bridge.c" "$core/cards/isa8888_floppy.c" \
   "$core/backends/sim/isa8888_fdc_sim.c" "$core/fdc/fdc.c" -lpthread -o "$out/test_share"
+${CC:-cc} $cflags -D_DEFAULT_SOURCE -I"$core/cards" \
+  "$here/test_pair.c" "$core/cards/isa8888_pair.c" "$core/cards/isa8888_bridge.c" "$core/backends/sim/isa8888_pair_sim.c" \
+  "$core/backends/sim/isa8888_backend_sim.c" "$core/backends/sim/isa8888_fdc_sim.c" "$core/fdc/fdc.c" -o "$out/test_pair"
 ${CC:-cc} $cflags \
   "$here/test_ddma.c" "$core/hw/ddma.c" -o "$out/test_ddma"
 ${CC:-cc} $cflags \
@@ -64,6 +67,7 @@ ${CC:-cc} $cflags \
 "$out/test_floppy"
 "$out/test_fdcgus"
 "$out/test_share"
+"$out/test_pair"
 "$out/test_ddma"
 "$out/test_safety"
 "$out/test_it8888_cfg"

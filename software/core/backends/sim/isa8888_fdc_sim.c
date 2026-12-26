@@ -50,7 +50,19 @@ typedef struct fs_ctx {
   int since_arm_ok;          /* only MSR reads since the arm so far */
   int last_was_result;
   /* the PicoGUS (gus_base) and channel 1 */
+  uint8_t g_al_cmd, g_tctl, g_dctl, g_tcount[2]; /* 2x8h echo, regs 45h and 41h, timer counts */
+  int g_ton[2], g_tirq[2], g_dirq, g_dirq_done;
+  uint64_t g_tnext[2];
+  uint8_t g_voice;           /* 3x2h */
+  uint16_t g_vreg[32][16];   /* registers 00h-0Dh of each voice, read back at 80h-8Dh */
   uint8_t *dram;
+  struct {                   /* the voice's last volume ramp */
+    uint64_t t0;
+    uint32_t us;             /* how long it takes */
+    uint16_t from, to;       /* volume, 12 bits */
+    uint8_t on, irq;         /* going; done and asking */
+  } g_ramp[32];
+  uint8_t g_nv;              /* active voices */
   uint8_t g_reg, g_lo;
   uint16_t g_dma;            /* 42h */
   uint32_t g_addr;           /* 43h, 44h */
@@ -500,6 +512,91 @@ static int is_gus(const fs_ctx *s, uint16_t port)
   return s->o.gus_base && port >= s->o.gus_base && port < s->o.gus_base + 0x110u;
 }
 
+/* A volume ramp moves by the rate register's step once a voice frame, 1.6 us a
+   voice.  When it is over it may ask for an IRQ. */
+static void gus_ramp_start(fs_ctx *s, unsigned n)
+{
+  uint8_t ctl = (uint8_t)(s->g_vreg[n][13] >> 8);
+  unsigned rate = s->g_vreg[n][6] >> 8, a = s->g_vreg[n][9] >> 4, b, d;
+  s->g_ramp[n].on = s->g_ramp[n].irq = 0;
+  if ((ctl & 3u) || !(rate & 63u))
+    return;
+  b = (ctl & 0x40u ? s->g_vreg[n][7] : s->g_vreg[n][8]) >> 4;
+  d = ctl & 0x40u ? (a > b ? a - b : 0u) : (b > a ? b - a : 0u);
+  s->g_ramp[n].t0 = fs_now(s);
+  s->g_ramp[n].from = (uint16_t)a;
+  s->g_ramp[n].to = (uint16_t)(d ? b : a);
+  s->g_ramp[n].us = (uint32_t)(((uint64_t)d << (3u * (rate >> 6))) * (s->g_nv < 14u ? 14u : s->g_nv) * 16u / 10u / (rate & 63u) *
+                                (s->o.gus_ramp_x ? s->o.gus_ramp_x : 1u));
+  s->g_ramp[n].on = 1;
+}
+static void gus_ramp(fs_ctx *s, unsigned n)
+{
+  uint64_t dt;
+  int span;
+  if (!s->g_ramp[n].on)
+    return;
+  dt = fs_now(s) - s->g_ramp[n].t0;
+  span = (int)s->g_ramp[n].to - (int)s->g_ramp[n].from;
+  if (dt < s->g_ramp[n].us) {
+    s->g_vreg[n][9] = (uint16_t)((s->g_ramp[n].from + (int)((int64_t)span * (int64_t)dt / (int64_t)s->g_ramp[n].us)) << 4);
+    return;
+  }
+  s->g_vreg[n][9] = (uint16_t)(s->g_ramp[n].to << 4);
+  s->g_vreg[n][13] |= 0x0100u;
+  s->g_ramp[n].on = 0;
+  s->g_ramp[n].irq = (s->g_vreg[n][13] >> 13) & 1u;
+}
+static int gus_ramp_asks(fs_ctx *s)
+{
+  int n, who = -1;
+  for (n = 31; n >= 0; --n) {
+    gus_ramp(s, (unsigned)n);
+    if (s->g_ramp[n].irq)
+      who = n;
+  }
+  return who;
+}
+
+/* The GF1's timers (80 and 320 us a count) and the DMA's terminal count IRQ,
+   as the IRQ status register at base+6 shows them. */
+static uint8_t gus_irqstat(fs_ctx *s)
+{
+  uint64_t t = fs_now(s);
+  unsigned i;
+  for (i = 0; i < 2; ++i) {
+    uint32_t per = (256u - s->g_tcount[i]) * (i ? 320u : 80u);
+    if (!s->g_ton[i] || t < s->g_tnext[i])
+      continue;
+    s->g_tnext[i] += per * ((t - s->g_tnext[i]) / per + 1u);
+    if (s->g_tctl & (4u << i))
+      s->g_tirq[i] = 1;
+  }
+  if (s->g_run && !s->o.gus_dead && t >= s->g_done && (s->g_dctl & 0x20u) && !s->g_dirq_done)
+    s->g_dirq = s->g_dirq_done = 1;
+  return (uint8_t)((gus_ramp_asks(s) >= 0 ? 0x40 : 0) | (s->g_tirq[0] ? 0x04 : 0) | (s->g_tirq[1] ? 0x08 : 0) | (s->g_dirq ? 0x80 : 0));
+}
+
+/* A read of register 41h takes the DMA's IRQ back. */
+static int gus_dma_ack(fs_ctx *s)
+{
+  s->g_dirq = 0;
+  return 0;
+}
+
+static void gus_timer_write(fs_ctx *s, uint8_t v)
+{
+  unsigned i;
+  if (s->g_al_cmd != 0x04u || (v & 0x80u))
+    return;
+  for (i = 0; i < 2; ++i) {
+    int on = (v >> i) & 1;
+    if (on && !s->g_ton[i])
+      s->g_tnext[i] = fs_now(s) + (256u - s->g_tcount[i]) * (i ? 320u : 80u);
+    s->g_ton[i] = on;
+  }
+}
+
 static uint8_t gus_access(fs_ctx *s, int wr, unsigned reg, uint8_t v)
 {
   ++s->st.gus_accesses;
@@ -512,27 +609,69 @@ static uint8_t gus_access(fs_ctx *s, int wr, unsigned reg, uint8_t v)
   s->last_was_result = 0;
   if (!wr) {
     if (reg == 0x006u)
-      return 0x00;
-    if (reg == 0x105u && s->g_reg == 0x41u)
+      return gus_irqstat(s);
+    if (reg == 0x00Au) /* how a program finds a GUS: the last byte written to 2x8h */
+      return s->g_al_cmd;
+    if (reg == 0x105u && s->g_reg == 0x8Fu)
+    {
+      int n = gus_ramp_asks(s);
+      if (n < 0)
+        return 0xE0; /* no voice asks */
+      s->g_ramp[n].irq = 0;
+      return (uint8_t)(0xA0 | n);
+    }
+    if ((reg == 0x105u || reg == 0x104u) && s->g_reg >= 0x80u && s->g_reg <= 0x8Du) {
+      uint16_t r;
+      gus_ramp(s, s->g_voice);
+      r = s->g_vreg[s->g_voice][s->g_reg & 15u];
+      if (s->g_reg == 0x8Du && s->g_ramp[s->g_voice].irq)
+        r |= 0x8000u;
+      return (uint8_t)(reg == 0x105u ? r >> 8 : r);
+    }
+    if (reg == 0x105u && s->g_reg == 0x41u && !gus_dma_ack(s))
       return (uint8_t)(s->g_run && !s->o.gus_dead && fs_now(s) >= s->g_done ? 0x41 : s->g_run ? 0x01 : 0x00);
     if (reg == 0x107u)
       return (uint8_t)(s->dram[s->g_addr % FS_DRAM] ^ (++s->g_reads == s->o.gus_flip_at ? 0x10 : 0));
     return 0x00;
   }
-  if (reg == 0x103u)
+  if (reg == 0x008u)
+    s->g_al_cmd = v;
+  else if (reg == 0x009u)
+    gus_timer_write(s, v);
+  else if (reg == 0x102u)
+    s->g_voice = v & 31u;
+  else if (reg == 0x103u)
     s->g_reg = v;
   else if (reg == 0x104u)
     s->g_lo = v;
   else if (reg == 0x107u)
     s->dram[s->g_addr % FS_DRAM] = v;
   else if (reg == 0x105u) {
-    if (s->g_reg == 0x42u)
+    if (s->g_reg < 0x0Eu) {
+      if (s->g_reg == 0 && !(v & 3u))
+        ++s->st.gus_voices;
+      if (s->g_reg != 13u)
+        gus_ramp(s, s->g_voice);
+      s->g_vreg[s->g_voice][s->g_reg] = (uint16_t)(s->g_lo | (unsigned)v << 8);
+      if (s->g_reg == 13u)
+        gus_ramp_start(s, s->g_voice);
+    } else if (s->g_reg == 0x0Eu) {
+      s->g_nv = (uint8_t)((v & 31u) + 1u);
+    } else if (s->g_reg == 0x42u)
       s->g_dma = (uint16_t)(s->g_lo | (unsigned)v << 8);
     else if (s->g_reg == 0x43u)
       s->g_addr = (s->g_addr & 0xFF0000u) | s->g_lo | (uint32_t)v << 8;
     else if (s->g_reg == 0x44u)
       s->g_addr = (s->g_addr & 0xFFFFu) | (uint32_t)v << 16;
+    else if (s->g_reg == 0x45u) {
+      s->g_tctl = v;
+      if (!(v & 0x04u)) s->g_tirq[0] = 0;
+      if (!(v & 0x08u)) s->g_tirq[1] = 0;
+    } else if (s->g_reg == 0x46u || s->g_reg == 0x47u)
+      s->g_tcount[s->g_reg - 0x46u] = v;
     else if (s->g_reg == 0x41u) {
+      s->g_dctl = v;
+      s->g_dirq_done = 0;
       s->g_run = v & 1;
       if (s->g_run && !s->armed1)
         rule_break(s, "PicoGUS DMA started with channel 1 not armed");

@@ -28,6 +28,15 @@ static void fk_slow(void) {
   }
 }
 
+/* Windows pausing the program: the driver's own timing does not see it */
+static double g_pause_ms = -1.0;
+static void fk_pause(void) {
+  if (g_pause_ms >= 0.0 && fk_ms() >= g_pause_ms) {
+    g_pause_ms = -1.0;
+    Sleep(45);
+  }
+}
+
 HANDLE fake_open(void) {
   isa8888_sim_opts o;
   const char *e = getenv("IT8888_FAKE_SLOW_MS");
@@ -41,6 +50,9 @@ HANDLE fake_open(void) {
     QueryPerformanceCounter(&g_t0);
     if (e && *e)
       g_slow_ms = atof(e);
+    e = getenv("IT8888_FAKE_PAUSE_MS");
+    if (e && *e)
+      g_pause_ms = atof(e);
     g_open = 1;
     fprintf(stderr, "it8888ctl_fake: SIMULATED IT8888 + PicoGUS SB (no driver, no hardware)%s%s\n",
             g_slow_ms >= 0.0 ? "; one slow card access injected" : "",
@@ -58,6 +70,7 @@ HANDLE fake_open(void) {
 static IT8888_SAFETY g_sf;
 static int g_sf_init, g_latched, g_r6_pend, g_armed;
 static uint16_t g_r6_wport;
+static uint32_t g_channels = 0x0Eu;   /* 1, 2 (the simulated FDC, it8888ctl_core.c) and 3; IT8888_FAKE_CHANNELS=0x.. */
 static double g_r6_gap_until;
 
 static void sf_init(void) {
@@ -69,12 +82,14 @@ static void sf_init(void) {
   g_sf.Rule6GapUs = IT8888_RULE6_GAP_US_DEFAULT;
   g_sf.SlowMode = IT8888_SLOW_RECORD;
   g_sf.SlowUs = IT8888_SLOW_US_DEFAULT;
+  if (getenv("IT8888_FAKE_CHANNELS")) g_channels = (uint32_t)strtoul(getenv("IT8888_FAKE_CHANNELS"), NULL, 0);
   if (getenv("ISA8888_FAKE_RULE6_MODE")) g_sf.Rule6Mode = (uint32_t)atoi(getenv("ISA8888_FAKE_RULE6_MODE"));
   if (getenv("ISA8888_FAKE_SLOW_MODE")) g_sf.SlowMode = (uint32_t)atoi(getenv("ISA8888_FAKE_SLOW_MODE"));
 }
 static int fk_host_only(DWORD code) {
   switch (code) {
   case IOCTL_IT8888_GET_FEATURES: case IOCTL_IT8888_GET_STATE: case IOCTL_IT8888_GET_SAFETY:
+  case IOCTL_IT8888_SET_CHANNELS:
   case IOCTL_IT8888_SET_SAFETY: case IOCTL_IT8888_IRQ_STATUS: case IOCTL_IT8888_IRQ_ACK:
   case IOCTL_IT8888_WAIT_IRQ: case IOCTL_IT8888_TRACE_GET: case IOCTL_IT8888_TRACE_CLEAR:
   case IOCTL_IT8888_DMA_ALLOC: case IOCTL_IT8888_DMA_FREE: case IOCTL_IT8888_DMA_INFO:
@@ -152,7 +167,7 @@ static uint32_t *fk_regs(void) {
   if (!have) {
     FILE *f = fopen(fn, "rb");
     have = 1;
-    if (!f || fread(r, sizeof(r), 1, f) != 1) { memset(r, 0, sizeof(r)); r[0] = 0x88881283u; r[1] = 0x02000000u; }
+    if (!f || fread(r, sizeof(r), 1, f) != 1) { memset(r, 0, sizeof(r)); r[0] = 0x88881283u; r[1] = 0x02000000u; r[0x58 >> 2] = 0xE4000220u; }
     if (f) fclose(f);
   }
   return r;
@@ -176,6 +191,125 @@ static int fk_lost(int clear) {
   f = fopen(fn, "rb");
   if (f) fclose(f);
   return f != NULL;
+}
+/* the driver keeps its channels while it runs: with IT8888_FAKE_CFG in <that file>.channels,
+   so the next it8888ctl of the same "boot" finds them */
+static uint32_t fk_channels(const uint32_t *set) {
+  char fn[512];
+  FILE *f;
+  if (set) g_channels = *set;
+  if (!getenv("IT8888_FAKE_CFG")) return g_channels;
+  snprintf(fn, sizeof(fn), "%s.channels", getenv("IT8888_FAKE_CFG"));
+  f = fopen(fn, set ? "wb" : "rb");
+  if (f) {
+    if (set) fwrite(&g_channels, sizeof(g_channels), 1, f);
+    else if (fread(&g_channels, sizeof(g_channels), 1, f) != 1) g_channels = 0x0Eu;
+    fclose(f);
+  }
+  return g_channels;
+}
+/* IT8888_FAKE_PGUS=<file>: a PicoGUS control port (1D0h-1D2h) and what of the card shows
+   which firmware runs.  The file: "<running mode> <live mode> <saved mode>", 1 = GUS, 5 = SB.
+   Another firmware starts at power-on (the test writes the file) and at the ISA reset of a
+   recovery (not with IT8888_FAKE_PGUS_STAYS). */
+static int g_pg[3], g_pg_reg = -1, g_pg_knock, g_pg_n;
+static int fk_pgus(int save) {
+  const char *fn = getenv("IT8888_FAKE_PGUS");
+  FILE *f;
+  if (!fn || !*fn) return 0;
+  if ((f = fopen(fn, save ? "w" : "r")) == NULL) return 0;
+  if (save) fprintf(f, "%d %d %d\n", g_pg[0], g_pg[1], g_pg[2]);
+  else if (fscanf(f, "%d %d %d", &g_pg[0], &g_pg[1], &g_pg[2]) != 3) { fclose(f); return 0; }
+  fclose(f);
+  return 1;
+}
+/* is `port` inside a window the setup opened?  Only then does the card see it */
+static int fk_open(uint16_t port) {
+  uint32_t *r = fk_regs(), v;
+  int i;
+  if (!r) return 1;
+  for (i = 0x58 >> 2; i <= 0x6C >> 2; ++i) {
+    v = r[i];
+    if ((v & 0x80000000u) && port >= (v & 0xFFFFu) && port < (v & 0xFFFFu) + (1u << ((v >> 24) & 7u))) return 1;
+  }
+  return 0;
+}
+static int fk_pgus_read(uint16_t port, uint8_t *v) {
+  static const char *fw;
+  uint16_t p = port & 0x3FFu;
+  if (!fk_pgus(0)) return 0;
+  if (!fk_open(port)) { *v = 0xFF; return 1; }
+  if (g_pg[0] == 1 && p >= 0x220 && p <= 0x22F && getenv("IT8888_FAKE_SB16") && *getenv("IT8888_FAKE_SB16")) return 0;   /* a CT2230 next to it */
+  if (g_pg[0] == 1 && p >= 0x220 && p <= 0x22F) { *v = 0xFF; return 1; }   /* no DSP in the GUS firmware */
+  if (g_pg[0] == 1 && p == 0x246) { *v = 0; return 1; }
+  if (p != 0x1D1 && p != 0x1D2) return 0;
+  *v = 0xFF;
+  fw = g_pg[0] == 1 ? "picogus-gus v4.1.1" : "picogus-sb-dbopl3 v4.1.1";
+  if (p == 0x1D1) { if (g_pg_reg == 6) *v = 0x20; return 1; }
+  switch (g_pg_reg) {
+  case 0x01: *v = 4; break;
+  case 0x02: *v = (uint8_t)(g_pg_n <= (int)strlen(fw) ? fw[g_pg_n++] : 0); break;
+  case 0x03: *v = (uint8_t)g_pg[1]; break;
+  case 0x06: *v = 2; break;
+  case 0x31: *v = 6; break;
+  case 0x32: *v = 5; break;
+  case 0x33: *v = 1; break;
+  default: break;
+  }
+  return 1;
+}
+static int fk_pgus_write(uint16_t port, uint8_t v) {
+  uint16_t p = port & 0x3FFu;
+  if ((p != 0x1D0 && p != 0x1D2) || !fk_pgus(0)) return 0;
+  if (!fk_open(port)) return 1;
+  if (p == 0x1D0) {
+    if (v == 0xCC) g_pg_knock = 1;
+    else if (g_pg_knock) { g_pg_knock = 0; g_pg_reg = v; g_pg_n = 0; }
+    return 1;
+  }
+  if (g_pg_reg == 0x03) { g_pg[1] = v; (void)fk_pgus(1); }
+  if (g_pg_reg == 0xE1 && v == 0xFF) { g_pg[2] = g_pg[1]; (void)fk_pgus(1); }
+  return 1;
+}
+/* IT8888_FAKE_SB16=<file>: the Sound Blaster is a CT2230, DSP 4.13, whose IRQ and DMA
+   registers (mixer 80h, 81h; "<80h> <81h>" in hex) keep what is written.
+   IT8888_FAKE_SB16_RO=1: they do not. */
+static int g_sb_ver;
+static int fk_sb16_regs(unsigned *r, int save) {
+  const char *fn = getenv("IT8888_FAKE_SB16");
+  FILE *f;
+  int ok;
+  if (!fn || !*fn || (f = fopen(fn, save ? "w" : "r")) == NULL) return 0;
+  ok = save ? fprintf(f, "%X %X\n", r[0], r[1]) > 0 : fscanf(f, "%x %x", &r[0], &r[1]) == 2;
+  fclose(f);
+  return ok;
+}
+static int fk_sb16_read(uint16_t port, uint8_t *v) {
+  unsigned r[2];
+  uint16_t p = port & 0x3FFu;
+  uint8_t i = 0;
+  if ((p != 0x225 && p != 0x22A) || !fk_sb16_regs(r, 0) || !fk_open(port)) return 0;
+  if (p == 0x22A) {
+    g_be.port_read(g_be.ctx, port, v);
+    if (g_sb_ver) *v = g_sb_ver-- == 2 ? 4 : 13;
+    return 1;
+  }
+  g_be.port_read(g_be.ctx, (uint16_t)(port - 1u), &i);
+  if (i != 0x80 && i != 0x81) return 0;
+  *v = (uint8_t)(i == 0x80 ? r[0] | 0xF0u : r[1]);
+  return 1;
+}
+static int fk_sb16_write(uint16_t port, uint8_t v) {
+  unsigned r[2];
+  uint16_t p = port & 0x3FFu;
+  uint8_t i = 0;
+  if ((p != 0x225 && p != 0x22C) || !fk_sb16_regs(r, 0) || !fk_open(port)) return 0;
+  if (p == 0x22C) { g_sb_ver = v == 0xE1 ? 2 : 0; return 0; }
+  g_be.port_read(g_be.ctx, (uint16_t)(port - 1u), &i);
+  if (i != 0x80 && i != 0x81) return 0;
+  r[i & 1] = v;
+  if (!getenv("IT8888_FAKE_SB16_RO")) (void)fk_sb16_regs(r, 1);
+  return 1;
 }
 static uint32_t fk_cfg(uint16_t off) {
   uint32_t *r = fk_regs();
@@ -271,7 +405,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       st->Features = 0x0Fu | 0x7F0u | 0x1800u;
       st->Flags = IT8888_STATE_OWNED | IT8888_STATE_CALLER_IS_OWNER;
       st->OwnerProcessId = (uint32_t)GetCurrentProcessId();
-      st->ChannelAllowMask = 0x0Eu;   /* 1, 2 (the simulated FDC, it8888ctl_core.c) and 3 */
+      st->ChannelAllowMask = fk_channels(NULL);
       /* test hooks: another owner, or an abandoned arm (dry runs only) */
       if (getenv("ISA8888_FAKE_OTHER_OWNER")) {
         st->Flags = IT8888_STATE_OWNED;
@@ -289,6 +423,16 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       n = sizeof(IT8888_STATE);
     }
     break;
+  case IOCTL_IT8888_SET_CHANNELS:
+    if (in && inb >= sizeof(IT8888_CHANNELS) && outb >= sizeof(IT8888_CHANNELS)) {
+      IT8888_CHANNELS c = *(IT8888_CHANNELS *)in;
+      if (c.Mask & ~0xEFu) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+      c.OldMask = fk_channels(NULL); c.Reserved = 0;
+      fk_channels(&c.Mask);
+      *(IT8888_CHANNELS *)out = c;
+      n = sizeof(c);
+    }
+    break;
   case IOCTL_IT8888_RECOVER:   /* IT8888_FAKE_RECOVER=<result>, default 0 = it worked */
     if (in && inb >= sizeof(IT8888_RECOVER) && outb >= sizeof(IT8888_RECOVER)) {
       IT8888_RECOVER *o = (IT8888_RECOVER *)out;
@@ -303,6 +447,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
         if (!o->Result) {
           uint16_t k;
           (void)fk_lost(1);
+          if (fk_pgus(0) && !getenv("IT8888_FAKE_PGUS_STAYS")) { g_pg[0] = g_pg[1] = g_pg[2]; (void)fk_pgus(1); }   /* the ISA reset restarts it */
           for (k = 4; k < 0x100; k += 4) if (fk_regs()) fk_cfg_write(k, k == 4 ? 0x02000000u : 0);
         } else g_latched = 1;
       }
@@ -360,8 +505,9 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       uint8_t v = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); if (!fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
+      fk_pause();
       fk_r6_note(a.Port, 0);
       a.Value = v;
       *(IT8888_PORT_ACCESS *)out = a;
@@ -372,8 +518,9 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     if (in && inb >= sizeof(IT8888_PORT_ACCESS)) {
       IT8888_PORT_ACCESS a = *(IT8888_PORT_ACCESS *)in;
       double t0 = fk_ms();
-      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { fk_slow(); g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
+      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { fk_slow(); if (!fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
       fk_acc(t0, IT8888_ACC_PORT_WRITE, a.Port);
+      fk_pause();
       fk_r6_note(a.Port, 1);
     }
     break;

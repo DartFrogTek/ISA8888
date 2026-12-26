@@ -54,6 +54,7 @@ static isa8888_setup_ops power_on(hw *h, uint16_t alias)
   isa8888_setup_ops o;
   memset(h, 0, sizeof(*h));
   h->cfg[0] = 0x88881283ul;
+  h->cfg[0x58 >> 2] = 0xE4000220ul;   /* on at power-on, at a port no bridge passes */
   h->fail = h->slow = -1; h->dead_window = -1;
   h->alias = alias;
   memset(&o, 0, sizeof(o));
@@ -69,34 +70,37 @@ int main(void)
   isa8888_setup_report r;
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
   uint16_t al;
-  int i, k, f5;
+  int i, k, pg;
 
   for (k = 0; k < 2; ++k) {
     al = k ? 0x9000 : 0x8000;
     o = power_on(&h, al);
     h.slow_decode = k;     /* behind an ASM1083 the windows end up slow */
-    CHECK(isa8888_setup_state(&o, al, &f5) == ISA8888_SETUP_NONE);
+    CHECK(isa8888_setup_state(&o, al, &pg) == ISA8888_SETUP_NONE && !pg);
     CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_OK);
     CHECK(!strcmp(h.log, "ibmad"));
     CHECK(r.state == ISA8888_SETUP_NONE && r.memory && r.aspm && r.dma);
-    CHECK(h.writes == ISA8888_SETUP_WINDOWS && h.cfg[0x58 >> 2] == 0);
+    CHECK(h.writes == ISA8888_SETUP_WINDOWS && r.pgus);
+    CHECK(h.cfg[0x58 >> 2] == (k ? 0xA20095D0ul : 0xE20085D0ul));
     /* again: ready, no write, only the DMA buffer is looked at */
     h.log[0] = 0; h.writes = 0;
     CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_ALREADY);
-    CHECK(!strcmp(h.log, "d") && h.writes == 0 && r.state == ISA8888_SETUP_READY);
+    CHECK(!strcmp(h.log, "d") && h.writes == 0 && r.state == ISA8888_SETUP_READY && r.pgus);
     /* the other block's setup is not this one's */
-    CHECK(isa8888_setup_state(&o, k ? 0x8000 : 0x9000, &f5) == ISA8888_SETUP_PARTIAL);
+    CHECK(isa8888_setup_state(&o, k ? 0x8000 : 0x9000, &pg) == ISA8888_SETUP_PARTIAL && !pg);
   }
 
   /* no window touches the DMA registers 8380-83FF; every card port is in one */
-  isa8888_setup_windows(0, ISA8888_SETUP_VGA, w);
+  isa8888_setup_windows(0, w);
   for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i) {
+    for (k = 0; k < i; ++k)
+      CHECK(w[k].reg != w[i].reg && (w[k].base + (1u << w[k].size_log2) <= w[i].base || w[i].base + (1u << w[i].size_log2) <= w[k].base));
     unsigned a = w[i].base, b = a + (1u << w[i].size_log2) - 1u;
     CHECK((a & ((1u << w[i].size_log2) - 1u)) == 0);
     CHECK(b < 0x8380u || a > 0x83FFu);
   }
   {
-    static const uint16_t p[] = { 0x102, 0x220, 0x22F, 0x240, 0x2A0, 0x2A3, 0x2AF, 0x2E8, 0x300, 0x31F, 0x340, 0x347,
+    static const uint16_t p[] = { 0x102, 0x1D0, 0x1D1, 0x1D2, 0x220, 0x22F, 0x240, 0x2A0, 0x2A3, 0x2AF, 0x2E8, 0x300, 0x31F, 0x340, 0x347,
                                   0x388, 0x3B4, 0x3C0, 0x3DA, 0x3F0, 0x3F7 };
     for (k = 0; k < (int)(sizeof(p) / sizeof(p[0])); ++k) {
       uint16_t hp = isa8888_setup_port(0, p[k]);
@@ -109,20 +113,15 @@ int main(void)
     CHECK(isa8888_setup_port(0, 0x3F4) == 0x87F4 && isa8888_setup_port(0x9000, 0x1D0) == 0x95D0);
   }
 
-  /* the PicoGUS control port in place of the VGA's 102h: only when asked for,
-     and a boot set up without it is refused then, not the other way round */
-  isa8888_setup_windows(0, ISA8888_SETUP_PGUS, w);
-  CHECK(w[4].reg == 0x6C && w[4].base == 0x85D0 && w[4].size_log2 == 2 && w[0].base == 0x8300);
+  /* a boot set up before 2026-12-26, with 58h left alone: ready, but without the
+     PicoGUS's control port, and nothing is opened later */
   o = power_on(&h, 0x8000);
-  o.fifth = ISA8888_SETUP_PGUS;
-  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK && r.fifth == ISA8888_SETUP_PGUS);
-  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && r.fifth == ISA8888_SETUP_PGUS);
-  o.fifth = ISA8888_SETUP_VGA;
-  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && r.fifth == ISA8888_SETUP_PGUS);
-  o = power_on(&h, 0x8000);
-  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK && r.fifth == ISA8888_SETUP_VGA);
-  o.fifth = ISA8888_SETUP_PGUS; h.writes = 0;
-  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_REFUSED && r.state == ISA8888_SETUP_READY && h.writes == 0);
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK);
+  h.cfg[0x58 >> 2] = 0xE4000220ul; h.writes = 0;
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && !r.pgus && h.writes == 0);
+  /* one of the others missing is a partial setup, whatever 58h has */
+  h.cfg[0x58 >> 2] = 0xE20085D0ul; h.cfg[0x6C >> 2] = 0;
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_REFUSED && r.state == ISA8888_SETUP_PARTIAL && h.writes == 0);
 
   /* a script's older setup: refused, nothing written */
   o = power_on(&h, 0x8000);

@@ -38,11 +38,11 @@ typedef struct sim_ctx {
   uint32_t count, pos;
   /* DSP */
   int in_reset;
-  uint8_t cmd, args[2], need, have, cmd_open;
+  uint8_t cmd, args[3], need, have, cmd_open;
   uint8_t q[16];
   unsigned qn, qh;
   uint8_t last_out;
-  uint32_t rate, block, left;
+  uint32_t rate, rate16, block, left;
   int playing, autoi, irq, req, hold;
   int speaker;                 /* DSP 2.01: off at power-on and after a reset; D1h on, D3h off */
   int speaker_ever;            /* a D1h has come: muted bytes before it are detection transfers */
@@ -211,7 +211,13 @@ static void q_put(sim_ctx *s, uint8_t b) {
     s->q[(s->qh + s->qn++) % sizeof(s->q)] = b;
 }
 
-static uint8_t dsp_args(uint8_t c) {
+static uint8_t dsp_args(const sim_ctx *s, uint8_t c) {
+  if (s->o.sb16) {
+    if (c == 0x41 || c == 0x42)
+      return 2;
+    if (c >= 0xB0 && c <= 0xCF)
+      return 3;
+  }
   switch (c) {
   case 0x10: case 0x38: case 0x40: case 0xE0: case 0xE4: return 1;
   case 0x14: case 0x16: case 0x17: case 0x24: case 0x48: case 0x74: case 0x75:
@@ -233,6 +239,20 @@ static void dsp_start(sim_ctx *s, uint32_t left, int autoi) {
 static void dsp_cmd(sim_ctx *s) {
   uint32_t len = ((uint32_t)s->args[0] | ((uint32_t)s->args[1] << 8)) + 1;
   s->st.dsp_cmds++;
+  if (s->o.sb16) {
+    if (s->cmd == 0x41 || s->cmd == 0x42) {
+      s->rate16 = ((uint32_t)s->args[0] << 8) | s->args[1];
+      return;
+    }
+    if (s->cmd >= 0xC0 && s->cmd <= 0xCF && !(s->cmd & 8)) {
+      if (s->rate16)
+        s->rate = s->args[0] & 0x20 ? 2u * s->rate16 : s->rate16;
+      s->block = ((uint32_t)s->args[1] | ((uint32_t)s->args[2] << 8)) + 1;
+      s->speaker = s->speaker_ever = 1; /* an SB16 has no speaker switch */
+      dsp_start(s, s->block, (s->cmd & 4) != 0);
+      return;
+    }
+  }
   switch (s->cmd) {
   case 0x40: s->rate = 1000000u / (256u - s->args[0]); break;
   case 0x48: s->block = len; break;
@@ -246,7 +266,7 @@ static void dsp_cmd(sim_ctx *s) {
   case 0xD4: if (s->left) { s->playing = 1; s->req = 1; s->last = s_now(s); } break;
   case 0xDA: s->autoi = 0; break;
   case 0xE0: q_put(s, (uint8_t)~s->args[0]); break;
-  case 0xE1: q_put(s, 2); q_put(s, 1); break;
+  case 0xE1: q_put(s, s->o.sb16 ? 4 : 2); q_put(s, s->o.sb16 ? 11 : 1); break;
   case 0xD8: q_put(s, 0xFF); break;
   case 0xF2: s->irq = 1; s->st.irqs++; break;
   default: break;
@@ -367,10 +387,10 @@ static int s_port_write(void *c, uint16_t port, uint8_t v) {
   case 0xC:
     if (!s->cmd_open) {
       s->cmd = v;
-      s->need = dsp_args(v);
+      s->need = dsp_args(s, v);
       s->have = 0;
       s->cmd_open = 1;
-    } else if (s->have < 2) {
+    } else if (s->have < sizeof(s->args)) {
       s->args[s->have++] = v;
     }
     if (s->cmd_open && s->have >= s->need) {

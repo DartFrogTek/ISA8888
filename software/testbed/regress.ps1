@@ -25,11 +25,12 @@
 #
 # What it runs, in this order:
 #   1. it8888ctl version and state: contract, driver free, no slow stop, no
-#      abandoned DMA, the channels the cards need are allowed.  No bus cycle.
+#      abandoned DMA.  No bus cycle.
 #   2. First card script of a boot only: it8888ctl alive, then bridge-path
 #      (read-only), compared with the known-good path.  Before the card setup,
 #      because the windows look different after it.
-#   3. The card setup if this boot had none (it8888ctl setup: every card).
+#   3. The card setup if this boot had none (it8888ctl setup: every card), and
+#      whether it allowed the DMA channels the cards need.
 #   4. Floppy, then PicoGUS, then both at once (one_card.ps1, needs a known-good
 #      image of the disk), then the network card.
 #   5. it8888ctl state again: slow accesses, refusals, abandoned DMA since 1.
@@ -204,8 +205,8 @@ if (-not $DryRun) {
     $fresh = -not (Get-IsaMark $isa $boot)
 }
 
-# Bus numbers and channel masks differ once there is a second card, so those
-# values are kept apart from the one-card ones.
+# Bus numbers differ once there is a second card, so those values are kept apart
+# from the one-card ones.
 $many = $(if ($isa.Count -gt 1) { ".$($isa.Count)cards" } else { '' })
 
 Log "=== ISA8888 regression run: $(if ($all) { 'every fitted card' } else { "card $cardText" })$(if ($DryRun) { ' (DRY RUN)' }) $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
@@ -221,8 +222,6 @@ $s0 = Get-State 'before'
 if (-not $DryRun -and -not $script:stopped) {
     if ($s0.Exit -ne 0) { Fail-Card 'driver state' $s0 'the driver is not free or not clean' }
     elseif (-not $s0.Parsed) { $script:stopped = $true; Result 'driver state' 'FAIL' 'cannot read the counters from it8888ctl state' }
-    elseif ($all) { Compare-Known 'channel mask' "mask.all$many" ('{0:X2}' -f $s0.Mask) ('mask {0:X2}' -f $s0.Mask) }
-    else { Compare-Known 'channel mask' "mask.$cardText$many" ('{0:X2}' -f $s0.Mask) ('mask {0:X2}' -f $s0.Mask) }
 }
 
 # ---- 2. the path to the IT8888, before the card setup ----
@@ -262,12 +261,14 @@ if (-not $script:stopped) {
             foreach ($x in $fit) { if ($x -notin 'fdc', 'gus', 'ne2k') { Result $x 'SKIP' 'answers; this run has no test for it' } }
             if (-not $run.Count) { Result 'cards' 'FAIL' 'no card with a test answers' }
         } else { Result 'cards that answer' 'PASS' $t }
-        foreach ($x in $run) {
-            if ($need.ContainsKey($x) -and -not ($s0.Mask -band (1 -shl $need[$x]))) {
-                $script:stopped = $true
-                Result 'DMA channels' 'FAIL' ("{0} needs channel {1}, which is not allowed (mask {2:X2}): it8888ctl channels 1,2 save" -f $x, $need[$x], $s0.Mask)
-            }
-        }
+        # the setup chooses them from the cards that answer
+        $m = (Get-State 'after the setup').Mask
+        $on = $(if ($m -le 0) { 'none' } else { @(0..7 | Where-Object { $m -band (1 -shl $_) }) -join ', ' })
+        $lack = @($run | Where-Object { $need.ContainsKey($_) -and ($m -lt 0 -or -not ($m -band (1 -shl $need[$_]))) })
+        if ($lack.Count) {
+            $script:stopped = $true
+            Result 'DMA channels' 'FAIL' "allowed: $on. $(@($lack | ForEach-Object { "$_ needs channel $($need[$_])" }) -join ', '). Is this it8888ctl.exe built from the current source?"
+        } else { Result 'DMA channels' 'PASS' "allowed: $on" }
     }
 }
 

@@ -14,6 +14,7 @@ $tests = @(
     @{ Name = "test_floppy";   Src = @("tests/test_floppy.c", "cards/isa8888_floppy.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @() },
     @{ Name = "test_fdcgus";  Src = @("tests/test_fdcgus.c", "cards/isa8888_fdcgus.c", "cards/isa8888_floppy.c", "cards/isa8888_gf1.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @() },
     @{ Name = "test_share";   Src = @("tests/test_share.c", "cards/isa8888_share.c", "cards/isa8888_bridge.c", "cards/isa8888_floppy.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @(); Pthread = $true },
+    @{ Name = "test_pair";    Src = @("tests/test_pair.c", "cards/isa8888_pair.c", "cards/isa8888_bridge.c", "backends/sim/isa8888_pair_sim.c", "backends/sim/isa8888_backend_sim.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @("cards") },
     @{ Name = "test_ddma";     Src = @("tests/test_ddma.c", "hw/ddma.c");               Inc = @() },
     @{ Name = "test_safety";   Src = @("tests/test_safety.c", "hw/safety.c");           Inc = @() },
     @{ Name = "test_it8888_cfg"; Src = @("tests/test_it8888_cfg.c", "hw/it8888_cfg.c");  Inc = @() },

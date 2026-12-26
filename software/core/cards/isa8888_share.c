@@ -82,7 +82,7 @@ static int guard_read(isa8888_share *s)
   rc = s->raw.port_read(s->raw.ctx, (uint16_t)(s->o.fdc_base + SH_MSR), &v);
   ++s->st.guard_reads;
   touched(s, LAST_FDC_RD);
-  if (rc != 0 || s->t_last - t0 >= SH_SLOW_US) {
+  if (rc != 0 || (s->t_last - t0 >= SH_SLOW_US && (!s->raw.was_slow || s->raw.was_slow(s->raw.ctx)))) {
     stop_locked(s);
     return -1;
   }
@@ -299,6 +299,7 @@ static void c_fin_info(void *c, uint32_t *retries, uint32_t *cfg54, uint32_t *cm
 static uint64_t b_now(void *c) { return raw_now((isa8888_share *)c); }
 static void b_sleep(void *c, uint32_t ms) { isa8888_share *s = (isa8888_share *)c; s->raw.sleep_ms(s->raw.ctx, ms); }
 static void b_spin(void *c, uint32_t us) { isa8888_share *s = (isa8888_share *)c; s->raw.spin_us(s->raw.ctx, us); }
+static int b_was_slow(void *c) { isa8888_share *s = (isa8888_share *)c; return s->raw.was_slow(s->raw.ctx); }
 static void b_stop(void *c)
 {
   isa8888_share *s = (isa8888_share *)c;
@@ -560,6 +561,7 @@ int isa8888_share_open(isa8888_share **out, const isa8888_backend *raw, const is
   card->sleep_ms = b_sleep;
   card->spin_us = raw->spin_us ? b_spin : NULL;
   card->stop_all = b_stop;
+  card->was_slow = s->raw.was_slow ? b_was_slow : NULL;
 
   memset(fdc, 0, sizeof(*fdc));
   fdc->ctx = s;
@@ -575,6 +577,7 @@ int isa8888_share_open(isa8888_share **out, const isa8888_backend *raw, const is
   fdc->now_us = f_now;
   fdc->sleep_ms = f_sleep;
   fdc->stop_all = b_stop;
+  fdc->was_slow = s->raw.was_slow ? b_was_slow : NULL;
   *out = s;
   return 0;
 }
@@ -593,6 +596,7 @@ void isa8888_share_net(isa8888_share *s, isa8888_backend *net)
   net->sleep_ms = b_sleep;
   net->spin_us = s->raw.spin_us ? b_spin : NULL;
   net->stop_all = b_stop;
+  net->was_slow = s->raw.was_slow ? b_was_slow : NULL;
   net->busy = n_busy;
 }
 

@@ -17,10 +17,10 @@
 # before it runs; 2 s of quiet after the save.  No restore_8888_8893_min.ps1:
 # the boot ends in a power-off.
 #
-# Since 2026-12-24 the bridge side is the setup every card script shares
-# (it8888ctl setup pgus): the control port 1D0h is then at 85D0h.  Run it right
-# after a power-on: a boot that another script set up has no control port, and
-# this script stops there.  DOSBox-X closed, from
+# Since 2026-12-26 the setup every card script shares (it8888ctl setup) opens
+# the control port 1D0h too, at 85D0h.  So this runs in any boot, also after
+# other cards and scripts were used, and needs no power-on of its own.  The new
+# mode still starts only when the card loses its power.  DOSBox-X closed, from
 # software\drivers\windows\win10-kmdf\it8888vdma\tests:
 #
 #   powershell -ExecutionPolicy Bypass -File .\pgus_set_sb_mode_safe.ps1 -WhatIf
@@ -31,6 +31,13 @@
 #
 # Then shut down and power off at the wall or PSU switch for 30 s.  A run with
 # neither switch does all of it at once.  -BackToGus does the same towards GUS.
+# Until that power-off the card plays on in its old mode, and the other switch
+# takes the change back.  30 s of sleep and then software\testbed\recover.ps1 do as
+# well (M93p, 2026-12-26).  software\testbed\picogus_mode.ps1 does it all while the
+# PC runs.
+#
+# Exit code: 0 done, 1 stopped, 2 wrong options, 3 the card already runs that mode,
+# 4 that mode is saved already and waits for the card to start again.
 
 param(
     [switch]$BackToGus,
@@ -87,10 +94,10 @@ function Invoke-Native([string]$exe, [string[]]$a) {
     $o = & $exe @a 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
     return (($o | Out-String).TrimEnd())
 }
-function Stop-Here([string]$why) {
+function Stop-Here([string]$why, [int]$code = 1) {
     Log "STOP: $why"
     Log "end: nothing more was sent to the card."
-    exit 1
+    exit $code
 }
 function Ctl([string]$exe, [string[]]$a) {
     Log "> $(Split-Path -Leaf $exe) $($a -join ' ')"
@@ -132,7 +139,7 @@ if ($env:ISA8888_TEST_BOOT) { $tb = $env:ISA8888_TEST_BOOT -split '\|'; $boot = 
 if (-not $dry) { $no = Test-IsaResume $Ctl $isa $bootType; if ($no) { Stop-Here $no } }
 
 # --- 1. bridge side, once per boot -------------------------------------------
-Log "step 1-2: the card setup of this boot (it8888ctl setup pgus), and the PicoGUS control port 1D0h at 85D0h"
+Log "step 1-2: the card setup of this boot (it8888ctl setup), and the PicoGUS control port 1D0h at 85D0h"
 $u = Use-IsaSetup $Ctl $isa $boot @("pgus") { param($s) Log $s } $here -DryRun:$dry
 if (-not $u.Ok) { Stop-Here $u.Why }
 if (-not $u.Fresh) { Log "the card setup already ran this boot" }
@@ -167,10 +174,11 @@ if (-not $WhatIf) {
         if ($v.fwstring -ne $sbFw -or $v.bootmode -ne "5") { Stop-Here "-SbType needs the card in SB mode ('$sbFw', boot mode 5); it runs '$($v.fwstring)' in mode $($v.bootmode). Switch to SB first (this script without -SbType), power off, then run this in a fresh boot." }
         if ($v.sbtype -eq "$SbType") { Stop-Here "SB type is already $SbType ($($sbTypeNames[$SbType])): nothing to write" }
     } else {
-    if ($v.fwstring -eq $toFw -and $v.bootmode -eq "$toMode") { Stop-Here "the card already runs '$toFw' in mode ${toMode}: nothing to do" }
-    if ($v.fwstring -eq $fromFw -and $v.bootmode -eq "$toMode") { Stop-Here "boot mode $toMode is already saved (it takes effect at power-on): nothing to write. Shut down and power off at the wall or PSU switch for 30 s." }
-    if ($v.fwstring -ne $fromFw) { Stop-Here "firmware string '$($v.fwstring)', expected '$fromFw'" }
-    if ($v.bootmode -ne "$fromMode") { Stop-Here "boot mode $($v.bootmode), expected $fromMode" }
+    if ($v.fwstring -eq $toFw -and $v.bootmode -eq "$toMode") { Stop-Here "the card already runs '$toFw' in mode ${toMode}: nothing to do" 3 }
+    if ($v.fwstring -eq $fromFw -and $v.bootmode -eq "$toMode") { Stop-Here "boot mode $toMode is already saved (it takes effect at power-on): nothing to write. Shut down and power off at the wall or PSU switch for 30 s, or run software\testbed\picogus_mode.ps1." 4 }
+    if ($v.fwstring -eq $toFw -and $v.bootmode -eq "$fromMode") { Log "the card runs '$toFw', but mode $fromMode is saved for the next power-on: this takes that back" }
+    elseif ($v.fwstring -ne $fromFw) { Stop-Here "firmware string '$($v.fwstring)', expected '$fromFw'" }
+    elseif ($v.bootmode -ne "$fromMode") { Stop-Here "boot mode $($v.bootmode), expected $fromMode" }
     }
     if (-not $BackToGus -and ($v.sbport -ne "220" -or $v.sbirq -ne "5" -or $v.sbdma -ne "1")) {
         Stop-Here "SB settings are port $($v.sbport)h IRQ $($v.sbirq) DMA $($v.sbdma), not 220h / 5 / 1. Not changed: decide first."
@@ -194,4 +202,5 @@ Log "step 5: WRITE CMD_SAVE (E1h) = FFh: the card stores its settings in flash"
 Ctl $Ctl @("pgus-write8", "0xE1", "0xFF", $ctrl) | Out-Null
 Log "step 6: 2 s with nothing on the bus (flash erase and write on the card); no CMD_REBOOT, no more card access"
 if (-not $dry) { Start-Sleep -Seconds 2 }
-Log "end: $(if ($SbType) { "SB type $SbType saved" } else { "boot mode $toName saved" }), no freeze. Now shut down Windows, switch the power off at the wall or PSU switch for 30 s, then boot."
+Log "end: $(if ($SbType) { "SB type $SbType saved" } else { "boot mode $toName saved" }), no freeze. The card changes when it starts again: at the next power-off (at the wall or PSU switch, 30 s), or at once with software\testbed\picogus_mode.ps1."
+exit 0

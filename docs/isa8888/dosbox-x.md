@@ -28,10 +28,13 @@ It checks out DOSBox-X at the pinned commit as the submodule `software/emulators
 | Runner | Card | Example |
 | --- | --- | --- |
 | `dev_gus_doom.ps1` | PicoGUS in GUS mode | `.\dev_gus_doom.ps1` (music on; `-NoMusic` for effects only) |
-| `dev_sb.ps1` | PicoGUS in Sound Blaster mode | `.\dev_sb.ps1 -Game duke3d` |
+| `dev_sb.ps1` | PicoGUS in Sound Blaster mode | `.\dev_sb.ps1 -CardOpl` (Doom; without `-CardOpl` there is no music), `.\dev_sb.ps1 -Game duke3d` |
+| `dev_sb.ps1` | Sound Blaster 16 CT2230 ([setup](testbed.md#a-sound-blaster-16-ct2230)) | `.\dev_sb.ps1 -Card sb16-ct2230 -CardOpl` |
 | `dev_ne2k.ps1` | NE2000 | `.\dev_ne2k.ps1` |
 | `run_test.ps1` | any card and program profile | `.\run_test.ps1 -Program doom -Card sb20-picogus` |
 | `dev_floppy.ps1` | the floppy drive on a DTK PII-101 FDC | `.\dev_floppy.ps1` (live A:), `-Snapshot` (whole-disk image first) |
+
+`dev_gus_doom.ps1` and `dev_sb.ps1` switch a PicoGUS to the mode they need when only the other one answers (since 2026-12-26; `dev_sb.ps1` passed on the M93p with a card in GUS mode, `dev_gus_doom.ps1` with a card in Sound Blaster mode only in simulation; both use [`picogus_mode.ps1`](testbed.md#picogus-gus-or-sound-blaster)). That takes about 10 s and resets every card on that ISA8888.
 
 Each runner checks the card and driver state before it starts DOSBox-X and writes its log and trace into `software\testbed\hdd`.
 
@@ -41,7 +44,7 @@ The `[isa8888]` settings are documented in [`glue/isa8888.conf.example`](../../s
 
 `[isa8888] card = fdc` turns the floppy drive on the card's FDC (87F0h) into a read-only A: in DOSBox-X. There is no image file: each sector DOS asks for is read from the disk at that moment, a track at a time, over DDMA channel 2 (`software/core/cards/isa8888_floppy.c`, it8888ctl fdc-image's proven sequence). A program that reads waits for it as on a real PC, about 4 s for the first read, then about 0.3 s per new track, and sound, timer and keyboard interrupts go on meanwhile (`fdc background = false`: all of DOSBox-X waits). A sector that keeps its CRC error after the retries reaches DOS with the bytes as read, and the DOSBox-X log names it.
 
-Once per boot, set the FDC's window: `it8888vdma\tests\dev_fdc_readid.ps1` (channel 2 must be in the driver's allow mask: `set_channel_mask.ps1 -Mask 0x0E`, then a power-off). Then `run\dev_floppy.ps1` starts DOSBox-X with `conf\fdc-live.conf`, mounts A: and lists it. In DOSBox-X, `ISAFLOP` reads a swapped disk, `ISAFLOP /U` unmounts and `ISAFLOP /S` shows the read counters.
+Once per boot, set the FDC's window: `it8888vdma\tests\dev_fdc_readid.ps1` (its card setup also allows DMA channel 2). Then `run\dev_floppy.ps1` starts DOSBox-X with `conf\fdc-live.conf`, mounts A: and lists it. In DOSBox-X, `ISAFLOP` reads a swapped disk, `ISAFLOP /U` unmounts and `ISAFLOP /S` shows the read counters.
 
 `.\dev_floppy.ps1 -Sim <file.img>` runs the same path on a simulated FDC that holds an image, with no card and no driver.
 
@@ -75,7 +78,7 @@ A PicoGUS in GUS mode and the floppy controller can sit on one ISA8888, through 
 
 Passed on the M93p on 2026-12-23, behind the ASM1083: Doom with 6849 DMA uploads, and Scream Tracker playing through floppy reads (4180 PicoGUS accesses while the floppy's DMA ran), slowest access 29 us. Uploads during floppy reads passed too: `-App gusflop` added to the command above reads a 360K disk twice, the second time with DMA uploads from a timer interrupt. All 80 track sides were the same, 2043 uploads had no wrong byte in the 16 checked of each, and 80 of them waited for a floppy track (0.34 s on average, longest 0.4 s).
 
-- The script's card setup opens a window for each card. It needs channels 1 and 2 (`it8888ctl channels 1,2 save`). Since 2026-12-24 the [setup](testbed.md#one-card-setup-per-boot) is the same for every card.
+- The script's card setup opens a window for each card. It also allows DMA channels 1 and 2 when both cards answer. Since 2026-12-24 the [setup](testbed.md#one-card-setup-per-boot) is the same for every card.
 - One DMA channel is armed at a time. A sound upload that comes during a floppy track waits for the end of the track, up to about 0.5 s. Since 2026-12-23 the game runs on meanwhile and sees the upload as still running. It waits too only when it does something that needs the upload: a write to GF1 register 41h, 42h or 4Ch, a new setup of the DMA channel, a read or write of the card memory the upload fills, or the start of a voice that plays from it. Sounds already in the card play on. Passed on the M93p on 2026-12-23 with the `gusflop -Net` test below: 80 uploads waited for a track (0.36 s on average, longest 0.48 s), the game waited for none of them, and DOSBox-X ran at 96% of real time, against 72% before. No byte was wrong, and 521 of 521 pings were answered, against 227 in the slower run. `-UploadWait` runs the old way.
 - The game's port accesses to the PicoGUS go on while a track comes in, at least 20 us apart, because port reads back to back during floppy DMA twice timed out behind the ASM1083.
 - A slow access on either card stops both. The DOSBox-X log ends with a line that counts the turns and the waits.
@@ -98,6 +101,27 @@ Passed on the M93p on 2026-12-23, behind the ASM1083, with an Edimax EN-2000PXA 
 - With `-Net`, `gusflop` first gets an address by DHCP. During the second read of the disk it also pings the gateway ten times a second with 1000 bytes and compares every byte that comes back.
 - Network accesses wait for the end of a PicoGUS upload, and are at least 20 us apart while a floppy track comes in.
 - In a conf file: `net = true`, with `net base` (default 300) and `net irq` (default 3), next to `card = gus` and `floppy = true` (or `video = true`).
+
+### Two sound cards in one game
+
+A Sound Blaster with a free DMA channel and a PicoGUS in GUS mode (or a GUS) can sit on one ISA8888 and play in the same game: Doom's effects on the Sound Blaster, its music on the GUS. Passed on the M93p on 2026-12-26, on the sixth run: clean effects and good music for 79 seconds of Doom with a lot of shooting, and 1 of 7370 sound blocks late. Fit and test the cards one at a time first ([testbed](testbed.md#a-ct2230-next-to-a-picogus)).
+
+```powershell
+# in software\emulators\dosbox-x\run
+.\dev_sb.ps1 -Card sb16-ct2230 -GusMusic
+```
+
+- Doom loads its instruments into the GUS first. The window stands still for about 15 seconds.
+- In a conf file: `card = sb`, `gus = true`, with `gus base` (default 240), `gus irq` (default 5) and `gus dma` (default 1). The Sound Blaster needs another IRQ and DMA channel. DOSBox-X's own `[gus]` must be off.
+- The Sound Blaster's DMA channel stays armed while it plays. A GUS upload in that time goes over the ports instead of DMA. Uploads before that, such as Doom's instruments, use DMA.
+- The time each GUS access takes passes in DOS too, so that the game keeps up with the Sound Blaster. In the first run on the cards (2026-12-26) it did not: the music was good, but the effects became slow and garbled.
+- The card plays the effects about 46 ms after the game's DMA position says (`sb lag us`, 46500 with `gus = true`; `dev_sb.ps1 -DelayMs 70` for more). E1M1's music makes some 6000 GUS accesses a second, in bursts of 20 ms and more, and Doom mixes its effects only a few ms ahead. In the second run (2026-12-26) the effects went bad now and then for that reason. The DMA position also waits for a game that looks at it late, so that the game mixes every piece. When DOSBox-X closes, the log says how often this reserve ran out.
+- On a Sound Blaster 16, Doom asks the card whether an interrupt is its own. While Doom catches up, the card has often forgotten it, so the bridge answers yes until Doom has served it. Without that, Doom ignored those interrupts and never caught up (third run, 2026-12-26). `sim sb16 = true` makes the simulated card a Sound Blaster 16 for this.
+- Doom also loses an interrupt that comes while it mixes. Then the bridge waited for Doom and Doom for the next interrupt, until the reserve was used up (fourth and fifth run, 2026-12-26). The bridge now asks again after a few ms.
+- Doom writes the pitch of every note to the GUS in each tick, mostly the same value. Those repeats stay off the bus while the Sound Blaster's DMA runs.
+- While the Sound Blaster's DMA runs, the GUS is used at least 20 us apart, and every write to it is followed by a read. A slow access on either card stops both.
+- When DOSBox-X closes, the log counts the GUS uploads and the accesses during the Sound Blaster's DMA.
+- Not together with the floppy, the network card or `hardware irq`.
 
 ### A real interrupt
 

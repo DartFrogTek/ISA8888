@@ -198,6 +198,7 @@ static void test_slow(void)
   int ch = -1;
   printf("slow decode (ASM1083)\n");
   CHECK(isa8888_path_slow_decode(0x60, 4, 0xE30087F0ul, &ch) == 0xA30087F0ul && ch == 1);
+  CHECK(isa8888_path_slow_decode(0x58, 4, 0xE20085D0ul, &ch) == 0xA20085D0ul && ch == 1);
   CHECK(isa8888_path_slow_decode(0x5C, 4, 0xA4008240ul, &ch) == 0xA4008240ul && ch == 0);   /* already slow */
   CHECK(isa8888_path_slow_decode(0x60, 4, 0x630087F0ul, &ch) == 0x630087F0ul && ch == 0);   /* disabled */
   CHECK(isa8888_path_slow_decode(0x63, 1, 0xE3u, &ch) == 0xA3u && ch == 1);

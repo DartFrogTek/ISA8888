@@ -52,6 +52,7 @@ typedef struct win32_ctx {
   int g_block;                           /* a guard read failed or was slow */
   volatile LONG g_gates;
   volatile LONG g_reads, g_blocks;
+  int64_t slow_base;                     /* the driver's count of slow accesses at the open, -1 = none */
   int ring_via_driver;                   /* isa8888_win32_set_ring_via_driver, default 0 */
   int ring_last;                         /* last ring arm: 0 none, 1 port path, 2 driver flag */
   IT8888_VERSION ver;                    /* what the driver reported at open */
@@ -66,6 +67,29 @@ static BOOL raw_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
 
 static double qpc_ms(win32_ctx *c, LARGE_INTEGER a, LARGE_INTEGER b) {
   return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)c->qpf.QuadPart;
+}
+
+/* The driver's own count of slow accesses (GET_SAFETY, no bus cycle).  It times
+   each access where nothing can interrupt it, so a call that took long here
+   while the count stands still means that Windows paused this program.
+   -1 = this driver does not time them. */
+static int64_t drv_slow_count(win32_ctx *c, int at_open) {
+  IT8888_SAFETY s;
+  DWORD r = 0;
+  memset(&s, 0, sizeof(s));
+  if (!DeviceIoControl(c->dev, IOCTL_IT8888_GET_SAFETY, NULL, 0, &s, sizeof(s), &r, NULL) ||
+      r < sizeof(s) || s.Version != IT8888_SAFETY_VERSION || (!s.Accesses && !at_open) || s.SlowUs > 20000u ||
+      (s.Flags & IT8888_SAFETY_F_LATCHED))
+    return -1;
+  return (int64_t)s.SlowCount + s.GateStops;
+}
+static int w_was_slow(void *ctx) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  int64_t n = drv_slow_count(c, 0);
+  return n < 0 || n != c->slow_base;
+}
+static int too_slow(win32_ctx *c, LARGE_INTEGER t0, LARGE_INTEGER t1) {
+  return qpc_ms(c, t0, t1) >= 20.0 && w_was_slow(c);
 }
 
 static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
@@ -104,7 +128,7 @@ static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
     QueryPerformanceCounter(&t0);
     ok = raw_ioctl(c, code, in, inb, out, outb);
     QueryPerformanceCounter(&t1);
-    if (c->g_wpend && (!ok || qpc_ms(c, t0, t1) >= 20.0)) {
+    if (c->g_wpend && (!ok || too_slow(c, t0, t1))) {
       c->g_block = 1;
       InterlockedIncrement(&c->g_blocks);
     } else if (ok) {
@@ -131,7 +155,7 @@ static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
       gok = raw_ioctl(c, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a));
       QueryPerformanceCounter(&t1);
       InterlockedIncrement(&c->g_reads);
-      if (!gok || qpc_ms(c, t0, t1) >= 20.0) {
+      if (!gok || too_slow(c, t0, t1)) {
         c->g_block = 1;
         InterlockedIncrement(&c->g_blocks);
         LeaveCriticalSection(&c->io_lock);
@@ -161,7 +185,7 @@ static BOOL dev_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
       gok = raw_ioctl(c, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca));
       QueryPerformanceCounter(&t1);
       InterlockedIncrement(&c->g_gates);
-      if (!gok || qpc_ms(c, t0, t1) >= 20.0) {
+      if (!gok || too_slow(c, t0, t1)) {
         c->g_block = 1;
         InterlockedIncrement(&c->g_blocks);
         LeaveCriticalSection(&c->io_lock);
@@ -398,7 +422,7 @@ static int w_cfg_gate(win32_ctx *c) {
   ca.Width = 4;
   ca.Reserved = IT8888_CFG_FLAG_RAW;
   ok = raw_ioctl(c, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca));
-  return ok && w_now_us(c) - t0 < 20000u ? 0 : -1;
+  return ok && (w_now_us(c) - t0 < 20000u || !w_was_slow(c)) ? 0 : -1;
 }
 
 /* Gate read, DDMA_ARM ISA->RAM (master clear, channel left masked), a
@@ -580,7 +604,7 @@ static int w_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count) {
       ca.Width = 4;
       ca.Reserved = IT8888_CFG_FLAG_RAW;
       ok = dev_ioctl(c, IOCTL_IT8888_CFG_READ, &ca, sizeof(ca), &ca, sizeof(ca)) &&
-           w_now_us(c) - t0 < 20000u;
+           (w_now_us(c) - t0 < 20000u || !w_was_slow(c));
       if (ok) {
         memset(&pa, 0, sizeof(pa));
         pa.Port = (uint16_t)(c->ddma_base[ch] + 0x0B);
@@ -871,6 +895,7 @@ int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_c
   }
   memset(&info, 0, sizeof(info));
   c->no_config = no_config;
+  c->slow_base = drv_slow_count(c, 1);
   if (!no_config && (!dev_ioctl(c, IOCTL_IT8888_GET_INFO, NULL, 0, &info, sizeof(info)) ||
       !info.Started)) {
     if (err)
@@ -913,6 +938,7 @@ int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_c
   be->dma_buf_size = w_dma_buf_size;
   be->dma_write = w_dma_write;
   be->stop_all = w_stop_all;
+  be->was_slow = w_was_slow;
   be->ddma_ring_path = w_ring_path;
   /* DDMA uploads only with a driver that does a config read before every
      DDMA-window burst (IOCTL_IT8888_GET_FEATURES bit 2, 2026-12-12): after

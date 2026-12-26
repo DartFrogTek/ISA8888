@@ -58,6 +58,13 @@ else
   git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-share.patch"
   echo "share build entries applied"
 fi
+# two sound cards on one ISA8888 (2026-12-26): core isa8888_pair.c
+if grep -q isa8888_pair.c "$dbx/vs/dosbox-x.vcxproj"; then
+  echo "pair build entries already applied"
+else
+  git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-pair.patch"
+  echo "pair build entries applied"
+fi
 # boot card = true (2026-12-24): one hook in the BIOS, to boot from a card
 if grep -q ISA8888_BootCard "$dbx/src/ints/bios.cpp"; then
   echo "boot card hook already applied"
@@ -84,9 +91,9 @@ cp "$drv/public.h" "$hw/it8888_public.h"
 ic="$hw/isa8888core"
 mkdir -p "$ic/cards" "$ic/fdc" "$ic/hw" "$ic/include/isa8888" "$ic/backends/sim"
 cp "$core/cards/isa8888_floppy.c" "$core/cards/isa8888_floppy.h" "$core/cards/isa8888_bridge.h" "$ic/cards/"
-cp "$core/cards/isa8888_share.c" "$core/cards/isa8888_share.h" "$core/cards/isa8888_irqline.h" "$core/cards/isa8888_irqwire.h" "$ic/cards/"
+cp "$core/cards/isa8888_share.c" "$core/cards/isa8888_share.h" "$core/cards/isa8888_pair.c" "$core/cards/isa8888_pair.h" "$core/cards/isa8888_irqline.h" "$core/cards/isa8888_irqwire.h" "$ic/cards/"
 cp "$core/fdc/fdc.c" "$ic/fdc/"
 cp "$core/include/isa8888/fdc.h" "$core/include/isa8888/types.h" "$core/include/isa8888/it8888_cfg.h" "$ic/include/isa8888/"
 cp "$core/hw/it8888_cfg.c" "$ic/hw/"
-cp "$core/backends/sim/isa8888_fdc_sim.c" "$core/backends/sim/isa8888_fdc_sim.h" "$ic/backends/sim/"
+cp "$core/backends/sim/isa8888_fdc_sim.c" "$core/backends/sim/isa8888_fdc_sim.h" "$core/backends/sim/isa8888_pair_sim.c" "$core/backends/sim/isa8888_pair_sim.h" "$ic/backends/sim/"
 echo "copied bridge files into $hw"

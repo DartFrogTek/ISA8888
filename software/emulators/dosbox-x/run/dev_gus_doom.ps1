@@ -199,7 +199,6 @@ if ($Net) {
     $lack = @(@("NE2000.COM") + $(if ($App -eq "gusflop") { @("DHCP.EXE") } else { @() }) | Where-Object { -not (Test-Path (Join-Path $netDir $_)) })
     if ($lack.Count) { Say "-Net needs $($lack -join ' and ') in ${netDir}."; if (-not $DryRun) { Finish } }
 }
-if ($share -and -not $DryRun) { $no = Test-IsaBothChannels $ctl $isa; if ($no) { Say $no; Finish } }
 
 # Card setup, once per boot.
 # Power-on identity (2026-12-12): the newest Kernel-Boot event 27, written at
@@ -300,10 +299,11 @@ if ($Emulated) {
 } else {
     # every card's ports at once; the cards this run uses have to answer
     $need = @("gus") + $(if ($share) { "fdc" }) + $(if ($Net) { "ne2k-300" }) + $(if ($Video) { "video" }) | Where-Object { $_ }
-    $u = Use-IsaSetup $ctl $isa $boot $need { param($x) Say $x } $t -DryRun:$DryRun
+    $u = Use-IsaSetup $ctl $isa $boot $need { param($x) Say $x } $t -DryRun:$DryRun -PicoGus gus
     if (-not $u.Ok) { Say $u.Why; Say "Not started. (-Emulated still works.)"; Finish }
     if (-not $u.Fresh) { Say "Card setup already ran this boot ($boot), skipping it." }
 }
+if ($share -and -not $DryRun) { $no = Test-IsaBothChannels $ctl $isa; if ($no) { Say $no; Finish } }
 
 if (-not $Emulated) { Get-Alias }
 

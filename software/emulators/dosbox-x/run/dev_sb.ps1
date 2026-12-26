@@ -7,6 +7,8 @@
 #                                #   (the SB build decodes OPL at its base+0..3, inside the proven SB
 #                                #   window; no new IT8888 window).  Doom snd_musicdevice 2 (AdLib).
 #                                #   UNPROVEN: run sb-step-test 8, 9, 10 and 7 session=1 opl= first.
+#   .\dev_sb.ps1 -Card sb16-ct2230 -GusMusic   # two sound cards at once: Doom's effects on the CT2230,
+#                                #   its music on a PicoGUS in GUS mode (or a GUS) on the same backplane
 #   .\dev_sb.ps1 -Game duke3d   # Duke Nukem 3D shareware instead of Doom: SB 2.0 effects + AdLib
 #   .\dev_sb.ps1 -Game rott     #   music on the card (as -CardOpl); Rise of the Triad shareware.
 #                                #   Game configs written by sb_games.ps1 (and put back after).
@@ -27,6 +29,7 @@
 #   .\dev_sb.ps1 -Lag            # session ring with a one-block delay: the card plays the
 #                                #   game's data 11.5 ms later (isa8888 sb lag us=11520);
 #                                #   more margin against Windows pausing DOSBox-X
+#   .\dev_sb.ps1 -Card sb16-ct2230 -GusMusic -DelayMs 70   # the effects 70 ms late instead of 46
 #   .\dev_sb.ps1 -Emulated       # same Doom on DOSBox-X's own emulated SB 2.0: no card (A/B)
 #   .\dev_sb.ps1 -NoDoom         # stop at the C:\> prompt
 #   .\dev_sb.ps1 -KeepAspm       # leave the root port's ASPM as it is
@@ -55,6 +58,7 @@ param(
     [string]$Cycles = "30000",
     [switch]$Music,         # music on DOSBox-X's emulated OPL (snd_musicdevice 2, AdLib)
     [switch]$CardOpl,       # music on the card's OPL: isa8888 ports=220-22f,388-38b:8220, DOSBox-X OPL off
+    [switch]$GusMusic,      # Doom's music on the GUS next to this card (snd_musicdevice 5, isa8888 gus=true)
     [switch]$OplAllWrites,  # with -CardOpl: isa8888 sb opl all writes=true (no skipping of unchanged OPL values; reads after writes stay)
     [int]$MusicVol = 8,     # Doom music_volume 0-15 (8 = DEFAULT.ORG, the stock default; 15 from 2026-12-13 to 12-14); Duke3D/ROTT MusicVolume 0-255 (default: the file's)
     [int]$SfxVol = 8,       # Doom sfx_volume 0-15; Duke3D/ROTT FXVolume 0-255 (default: the file's)
@@ -73,6 +77,7 @@ param(
     [switch]$MixerRestore,  # no-op since 2026-12-14 00:50: sb mixer restore is the default (kept so old command lines work)
     [switch]$NoMixerRestore, # isa8888 sb mixer restore=false: IRQs from the clock while a game's mixer index is on the card (the old way)
     [switch]$Lag,           # isa8888 sb lag us=11520 (one 128-byte block at 11111 Hz)
+    [ValidateRange(0,90)][int]$DelayMs = 0, # with -GusMusic: the effects play this many ms late (isa8888 sb lag us); 0 = the default, 46
     [switch]$Emulated,      # bridge off, DOSBox-X's emulated SB 2.0 on (no card access)
     [switch]$NoDoom,
     [string]$Slot = "",        # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
@@ -155,6 +160,7 @@ function Write-Report {
             Select-Object -First 80 | ForEach-Object { Say $_.Line }
         if (-not $Emulated) {
             $tkRun = if ($tk) { $tk } else { [pscustomobject]@{ Program = $progP; ExpectDsp = @($progP.Devices[$cardP.Kind].ExpectDsp) } }
+            $tkRun | Add-Member -NotePropertyName NoSfx -NotePropertyValue ([bool]$NoSfx) -Force
             Say ""
             Say "--- pass checks: $gameName on $($cardP.Name), card run:"
             Test-TestRun -Lines @(Select-String -Path $log -Pattern '^ISA8888:' | ForEach-Object { $_.Line }) -Card $cardP -Run $tkRun | ForEach-Object { Say $_ }
@@ -211,9 +217,24 @@ if ($Emulated) {
     Say "EMULATED SB 2.0 (A/B reference): the bridge is off, the card is not touched."
 } else {
     $no = Test-IsaResume $ctl $isa $bootType; if ($no) { Say "$no (-Emulated still works.)"; Finish }
-    $u = Use-IsaSetup $ctl $isa $boot @("sb") { param($x) Say $x } -DryRun:$DryRun
+    $u = Use-IsaSetup $ctl $isa $boot @("sb") { param($x) Say $x } -DryRun:$DryRun -PicoGus sb
     if (-not $u.Ok) { Say $u.Why; Say "(-Emulated still works.)"; Finish }
     if (-not $u.Fresh) { Say "Card setup already ran this boot ($boot)." }
+    if (-not $cardP.AsksSetup -and $u.Fitted -contains "gus" -and $u.Fitted -contains "sb") {
+        Say "A Gravis Ultrasound and a Sound Blaster both answer, so the Sound Blaster is not the PicoGUS that profile $Card is for. For a CT2230: -Card sb16-ct2230 -CardOpl"; Finish
+    }
+    # A card with its IRQ and DMA in software: the setup knows which it has (IRQ 7 and DMA 3
+    # next to a GUS).  A second setup only lists the cards.
+    if ($cardP.AsksSetup -and -not $DryRun) {
+        Push-Location $env:TEMP
+        $sl = @((Invoke-Native $ctl @("card=$(if ($isa.Slot) { $isa.Slot } else { $isa.Number })", "setup")) -split "`r?`n" | Where-Object { $_ -match '^Sound Blaster: ' })
+        Pop-Location
+        $sl | ForEach-Object { Say "  $_" }
+        if ("$($sl | Select-Object -First 1)" -notmatch ', IRQ (\d+), DMA (\d+)' -or $sl -match 'not right for the bridge') { Say "The setup does not say which IRQ and DMA channel this Sound Blaster has. Not started."; Finish }
+        $null = "$($sl | Select-Object -First 1)" -match ', IRQ (\d+), DMA (\d+)'
+        $cardP.Irq = [int]$Matches[1]; $cardP.Dma = [int]$Matches[2]
+        $cardP.Blaster = $cardP.Blaster -replace '\bI\d+', "I$($cardP.Irq)" -replace '\bD\d+', "D$($cardP.Dma)" -replace '\bH\d+', "H$($cardP.Dma)"
+    }
     # The card-state marker it8888ctl writes, also written by this script after a
     # card run whose bridge did not reach its ring exit (E_Exit, crash, kill).
     if (Test-Path $cardMark) {
@@ -271,7 +292,17 @@ if ($CardOpl) {
 if ($MusicVol -lt 0 -or $MusicVol -gt 15 -or $SfxVol -lt 0 -or $SfxVol -gt 15 -or $MixerFm -lt -1 -or $MixerFm -gt 255 -or $MixerVoice -lt -1 -or $MixerVoice -gt 255) { Write-Host "-MusicVol/-SfxVol 0-15, -MixerFm/-MixerVoice -1..255" -ForegroundColor Red; exit 2 }
 if (($OplAllWrites -or $NoSfx) -and -not $CardOpl) { Write-Host "-OplAllWrites and -NoSfx go with -CardOpl." -ForegroundColor Red; exit 2 }
 if ($CardOpl -and ($Music -or $Emulated)) { Write-Host "-CardOpl is the card's own OPL: not with -Music or -Emulated." -ForegroundColor Red; exit 2 }
-$anyMusic = $Music -or $CardOpl
+if ($DelayMs -and -not $GusMusic) { Write-Host "-DelayMs goes with -GusMusic." -ForegroundColor Red; exit 2 }
+if ($GusMusic -and ($Lag -or $Music -or $CardOpl -or $Emulated -or $Segments -or $FloppySlot -or $Program -ne "doom" -or -not $cardP.AsksSetup)) {
+    Write-Host "-GusMusic is for Doom on a Sound Blaster that shares the slot with a GUS (-Card sb16-ct2230), without -Lag, -Music, -CardOpl, -Emulated, -Segments and -FloppySlot." -ForegroundColor Red; exit 2 }
+if ($GusMusic) {
+    if (-not $DryRun -and $u.Fitted -notcontains "gus") { Say "-GusMusic: the card setup of this boot found no GUS next to the Sound Blaster. Not started."; Finish }
+    $pats = @(Get-ChildItem (Join-Path $doomDir "ULTRASND\MIDI") -Filter *.pat -ErrorAction SilentlyContinue)
+    if (-not $pats.Count) { Say "-GusMusic: no instrument patches in $doomDir\ULTRASND\MIDI (software\testbed\fetch.ps1 -Id ultrasnd). Not started."; Finish }
+    Say "Two sound cards: effects on the Sound Blaster, music on the GUS ($($pats.Count) patches)."
+    Say "Doom first loads the instruments into the GUS: expect about 15 seconds with the window frozen."
+}
+$anyMusic = $Music -or $CardOpl -or $GusMusic
 $cfgName = $(if ($anyMusic) { "DOOMSBM.CFG" } else { "DOOMSB.CFG" })
 $cfgPath = Join-Path $doomDir $cfgName
 if (-not $DryRun -and $Program -eq "doom") {
@@ -279,12 +310,12 @@ if (-not $DryRun -and $Program -eq "doom") {
     if (-not (Test-Path $orig)) { $orig = Join-Path $doomDir "DEFAULT.CFG" }  # the testbed doom folder has only DEFAULT.CFG
     (Get-Content $orig) `
         -replace '^(snd_sfxdevice\s+)\d+', $(if ($NoSfx) { '${1}0' } else { '${1}3' }) `
-        -replace '^(snd_musicdevice\s+)\d+', $(if ($anyMusic) { '${1}2' } else { '${1}0' }) `
+        -replace '^(snd_musicdevice\s+)\d+', $(if ($GusMusic) { '${1}5' } elseif ($anyMusic) { '${1}2' } else { '${1}0' }) `
         -replace '^(snd_sbport\s+)\d+', '${1}544' `
         -replace '^(music_volume\s+)\d+', "`${1}$MusicVol" `
         -replace '^(sfx_volume\s+)\d+', "`${1}$SfxVol" `
-        -replace '^(snd_sbirq\s+)\d+', '${1}5' `
-        -replace '^(snd_sbdma\s+)\d+', '${1}1' | Set-Content -Encoding ascii $cfgPath
+        -replace '^(snd_sbirq\s+)\d+', "`${1}$(if ($Emulated) { 5 } else { $cardP.Irq })" `
+        -replace '^(snd_sbdma\s+)\d+', "`${1}$(if ($Emulated) { 1 } else { $cardP.Dma })" | Set-Content -Encoding ascii $cfgPath
 }
 $tk = Start-TestProgram -Program $progP -Card $cardP -Tests $t -DryRun:$DryRun -Levels $(if ($gameLevels) { $gameLevels } else { @{} }) -Vars $(if ($Rate) { @{ Rate = [string]$Rate } } else { @{} })
 if ($Program -ne "doom") {
@@ -292,7 +323,7 @@ if ($Program -ne "doom") {
     Say "$($tk.What)."
     foreach ($st in $tk.Steps) { Say "Step for you: $st" }
 }
-else { Say "Wrote $cfgPath ($(if ($NoSfx) { 'snd_sfxdevice 0 = no sound effects (-NoSfx: no SB DMA at all)' } else { 'snd_sfxdevice 3 = SB at 220h IRQ 5 DMA 1' }), music_volume $MusicVol, sfx_volume $SfxVol, snd_musicdevice $(if ($CardOpl) { '2 = AdLib on the card''s OPL' } elseif ($Music) { '2 = AdLib on the emulated OPL' } else { '0 = none' }))." }
+else { Say "Wrote $cfgPath ($(if ($NoSfx) { 'snd_sfxdevice 0 = no sound effects (-NoSfx: no SB DMA at all)' } else { "snd_sfxdevice 3 = SB at 220h IRQ $(if ($Emulated) { 5 } else { $cardP.Irq }) DMA $(if ($Emulated) { 1 } else { $cardP.Dma })" }), music_volume $MusicVol, sfx_volume $SfxVol, snd_musicdevice $(if ($GusMusic) { '5 = GUS' } elseif ($CardOpl) { '2 = AdLib on the card''s OPL' } elseif ($Music) { '2 = AdLib on the emulated OPL' } else { '0 = none' }))." }
 
 foreach ($f in @($trace, $log)) {
     if (Test-Path $f) {
@@ -351,6 +382,7 @@ if ($Emulated) {
     # 4950/0 with 19 restores, 00:45-00:48); -NoMixerRestore for the old fallback
     $brg['sb mixer restore'] = $(if ($NoMixerRestore) { 'false' } else { 'true' })
     if ($Lag)      { $brg['sb lag us'] = '11520' }
+    if ($DelayMs)  { $brg['sb lag us'] = "$($DelayMs * 1000)" }
     # 2026-12-13: every card write followed by a read of 8220 (OPL as select, read,
     # data, read: 600 000 clean during DMA); forced here, so neither a conf file nor
     # a card profile can turn it off by accident
@@ -358,6 +390,13 @@ if ($Emulated) {
     $brg['sb read after write during transfer'] = 'true'
     foreach ($k in $dbx.Keys) { $dbArgs += @("-set", "$k=$($dbx[$k])") }
     foreach ($k in $brg.Keys) { $dbArgs += @("-set", "isa8888 $k=$($brg[$k])") }
+    if ($cardP.Irq -ne 5 -or $cardP.Dma -ne 1) {     # sb-doom.conf has IRQ 5 and DMA 1
+        $dbArgs += @("-set", "isa8888 irq=$($cardP.Irq)", "-set", "isa8888 dma=$($cardP.Dma)")
+        if ($Program -eq "doom") { $dbArgs += @("-c", "set BLASTER=$($cardP.Blaster)") }
+    }
+}
+if ($GusMusic) {
+    $dbArgs += @("-set", "gus gus=false", "-set", "isa8888 gus=true", "-c", "set ULTRASND=240,1,1,5,5", "-c", "set ULTRADIR=C:\ULTRASND")
 }
 $dbArgs += $floppyArgs
 # the program's own DOSBox-X settings (e.g. dos ems=true for ST3 and Second Reality)
@@ -367,9 +406,9 @@ if ($Program -ne "doom") { foreach ($c in $tk.Commands) { $dbArgs += @("-c", $c)
 elseif (-not $NoDoom) { $dbArgs += @("-c", ("doom -config $($cfgName.ToLower()) " + $DoomArgs).Trim()) }
 $quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
 Say ""
-if (-not $Emulated) { Say "DOSBox-X's own audio is OFF for this card run (mixer nosound=true, pcspeaker=false): any sound you hear comes from the PicoGUS.$(if ($Music) { ' The emulated OPL music is muted too.' })" }
+if (-not $Emulated) { Say "DOSBox-X's own audio is OFF for this card run (mixer nosound=true, pcspeaker=false): any sound you hear comes from the card.$(if ($Music) { ' The emulated OPL music is muted too.' })" }
 Say "> dosbox-x $($quoted -join ' ')"
-Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB (PicoGUS), DMA $(if ($Segments) { 'in segments (-Segments)' } else { "by the session ring, armed once after the first 40h; IRQs $(if ($TimeIrq) { 'from time (-TimeIrq)' } else { 'from the card (mixer 82h)' }); delay $(if ($Lag) { 'one block, 11.5 ms (-Lag)' } else { 'none (add -Lag for a one-block delay)' })" })" }). Music: $(if ($CardOpl) { "the card's OPL (388h-38Bh -> 8220h-8223h)" } elseif ($Music) { 'emulated OPL' } else { 'off' }). Quit $gameName, then close the DOSBox-X window."
+Say "$(if ($Emulated) { 'Emulated SB 2.0' } else { "Real SB ($Card), DMA $(if ($Segments) { 'in segments (-Segments)' } else { "by the session ring, armed once after the first 40h; IRQs $(if ($TimeIrq) { 'from time (-TimeIrq)' } else { 'from the card (mixer 82h)' }); delay $(if ($GusMusic) { "$(if ($DelayMs) { $DelayMs } else { 46 }) ms, a reserve for the music (-DelayMs)" } elseif ($Lag) { 'one block, 11.5 ms (-Lag)' } else { 'none (add -Lag for a one-block delay)' })" })" }). Music: $(if ($GusMusic) { 'the GUS at 240h, IRQ 5, DMA 1' } elseif ($CardOpl) { "the card's OPL (388h-38Bh -> 8220h-8223h)" } elseif ($Music) { 'emulated OPL' } else { 'off' }). Quit $gameName, then close the DOSBox-X window."
 if ($DryRun) { Finish }
 $p = Start-Process -FilePath $dosbox -ArgumentList $quoted -WorkingDirectory $t -PassThru
 $p.WaitForExit()

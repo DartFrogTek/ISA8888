@@ -66,8 +66,8 @@ function Start-TestProgram($Program, $Card, [string]$Tests, [switch]$DryRun, [ha
     $what = "$($Program.Title) from $root"
     $cfg = [string]$dev.Config
     if ($cfg -like 'sbgame:*') {
-        if ($Card.Base -ne '220' -or $Card.Irq -ne 5 -or $Card.Dma -ne 1) { throw "$cfg writes 220h/IRQ 5/DMA 1; card $($Card.Name) is $($Card.Base)h/$($Card.Irq)/$($Card.Dma)" }
-        $g = Set-SbGameConfig -Game $cfg.Substring(7) -Tests $Tests -DryRun:$DryRun @Levels
+        if ($Card.Base -ne '220') { throw "$cfg writes port 220h; card $($Card.Name) is at $($Card.Base)h" }
+        $g = Set-SbGameConfig -Game $cfg.Substring(7) -Tests $Tests -DryRun:$DryRun -Irq $Card.Irq -Dma $Card.Dma @Levels
         $r.Restore = $g; $what = "Wrote $($g.What)"
     } elseif ($cfg) { throw "unknown config hook '$cfg'" }
     $cmds = @()
@@ -107,9 +107,21 @@ function Test-TestRun([string[]]$Lines, $Card, $Run, [switch]$Sim) {
         if ($cmds -contains '90' -or $cmds -contains '91') { $o.Add("NOTE: high-speed DMA (90h/91h): 90h (auto-init) stops DSP parsing until a DSP reset; 91h (single cycle) takes commands again at its end (2026-12-14, Second Reality)") }
     } elseif ($all -match 'SB DSP commands from the game: none') {
         $o.Add("NOTE: the program sent no DSP command")
+    } elseif ($Run.NoSfx) { $o.Add("NOTE: no sound effects in this run (-NoSfx), so no DSP commands")
     } else { $o.Add("FAIL: no 'SB DSP commands' line: no exit report (killed?) or not an SB run") }
     if ($all -match '(\d+) card writes right after another card write with no read between') { Check ([int]$Matches[1] -eq 0) "back-to-back card writes: $($Matches[1]) (must be 0)" }
     if ($all -match 'while the card was in a transfer: (\d+) by the bridge on its own') { Check ([int]$Matches[1] -eq 0) "card writes by the bridge itself during a transfer: $($Matches[1]) (must be 0)" }
+    if ($all -match 'two sound cards on one ISA8888: .*? (\d+) card writes in a row meanwhile') {
+        Check ([int]$Matches[1] -eq 0) "two sound cards: card writes in a row during the Sound Blaster's DMA: $($Matches[1]) (must be 0)"
+        if ($all -match 'GUS next to the Sound Blaster: .*? (\d+) DMA uploads \(\d+ bytes, (\d+) without TC, (\d+) fallbacks') {
+            $n = [int]$Matches[1]; $tc = [int]$Matches[2]; $fb = [int]$Matches[3]
+            $qs = $(if ($all -match 'DDMA transfers \(.*? (\d+) IRQs raised to the guest') { [int]$Matches[1] } else { 0 })
+            if ($all -match 'and the reserve ran out at (\d+);') {
+                Check ([int]$Matches[1] * 100 -le [Math]::Max($qs, 100)) "two sound cards: the effects' reserve ran out at $($Matches[1]) of $qs block ends (at most 1 in 100)"
+            }
+            Check ($n -gt 0 -and $tc -eq 0 -and $fb -eq 0) "two sound cards: $n GUS uploads by DMA, $tc without an end, $fb failed"
+        }
+    }
     if ($all -match '(\d+) DDMA calls refused mid-session') { Check ([int]$Matches[1] -eq 0) "DDMA calls refused mid-session: $($Matches[1]) (must be 0)" }
     if ($all -match 'SB ring exit: (.*)') {
         $ex = $Matches[1].Trim()

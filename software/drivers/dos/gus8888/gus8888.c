@@ -1990,10 +1990,10 @@ static int is_set_up(void)
   isa8888_pci_node n[ISA8888_PATH_MAX];
   isa8888_bridge_plan pl;
   unsigned up = 0, i;
-  int fifth;
+  int pgus;
   memset(&op, 0, sizeof op);
   op.cfg_read = su_rd;
-  if (isa8888_setup_state(&op, alias, &fifth) != ISA8888_SETUP_READY || (cfg_rd32(bus, dev, fn, 4) & 7u) != 7u)
+  if (isa8888_setup_state(&op, alias, &pgus) != ISA8888_SETUP_READY || (cfg_rd32(bus, dev, fn, 4) & 7u) != 7u)
     return 0;
   if (bus && !isa8888_path_walk(path_rd, NULL, 0, bus, n, ISA8888_PATH_MAX, &up))
     return 0;

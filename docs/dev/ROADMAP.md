@@ -12,14 +12,14 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 
 1. [Hardware regression runs](#hardware-regression-runs): catches breakage from every item below.
 2. [TLA714 captures from the dev PC](#tla714-captures-from-the-dev-pc): shows the real bus cycles around a failure, so every item below is easier to debug.
-3. [Hardware interrupts after the circuit change](#hardware-interrupts-after-the-circuit-change): works since 2026-12-25 on DOS, in Windows and in DOSBox-X. Left: the circuit on the new PCBs, and a few smaller points.
+3. [Hardware interrupts after the circuit change](#hardware-interrupts-after-the-circuit-change): works since 2026-12-25 on DOS, in Windows and in DOSBox-X. The circuit is on the new PCBs. Left: their other three interrupt lines, and a few smaller points.
 4. [Several ISA8888 cards](#several-isa8888-cards): moved up on 2026-12-23, while the interrupt parts are late. First run with two cards passed the same day. Both cards in one DOSBox-X passed the same day.
 5. [Runtime DMA channel allow mask](#runtime-dma-channel-allow-mask): ends the power-off after each mask change. Written with the item above. The two-card run used a separate mask for each card (04 and 0A); changing it at runtime still needs its own check.
 6. [Sleep, hibernate and Fast Startup](#sleep-hibernate-and-fast-startup): start with the resume check that refuses card access; setting up again can wait.
 
 **Next: the plug and play goal**
 
-7. [Recovery without a power-off](#recovery-without-a-power-off): what it shows about resets and repeat setup feeds autoconfiguration.
+7. [Recovery without a power-off](#recovery-without-a-power-off): what it shows about resets and repeat setup feeds autoconfiguration. Also here: [slot power](#slot-power-a-check-in-the-control-panel-and-a-power-switch-board), a check in the control panel and a power switch board, to clear a wedge without sleep.
 8. [Full autoconfiguration without a reboot](#full-autoconfiguration-without-a-reboot): needs the runtime mask, and is safer with recovery.
 9. [Core modules: one module per function](#core-modules-one-module-per-function): autoconfiguration and new card types plug into these. New functions come one at a time.
 10. [ISA Plug and Play cards](#isa-plug-and-play-cards): probably the most common cards users will try.
@@ -41,6 +41,7 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 20. [ISA over LPC](#isa-over-lpc): a different bus backend, with open questions about DMA on new boards.
 21. [Direct DMA and IRQs on ICH5 boards](#direct-dma-and-irqs-on-ich5-boards-low-priority-to-investigate): helps only a few old boards.
 22. [Windows interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority): a convenience, the scripts already ask for it again after a restart.
+23. [What switches the DOS timer off](#what-switches-the-dos-timer-off-low-priority): `gus8888` starts it again by itself.
 
 ## The goal: a plug and play ISA bus
 
@@ -112,15 +113,14 @@ Added 2026-12-22.
 - Windows: it8888vdma 0.7.3, the same cards, 1000 of 1000 each.
 - DOSBox-X: an NE2000 alone, a PicoGUS in Doom, and a PicoGUS, NE2000 and floppy controller together, with DMA running and no polling ([how to](../isa8888/dosbox-x.md#a-real-interrupt)).
 
-**Why:** the result decides what goes on the new PCBs.
-
 **Still to do:**
 
-- Put the interrupt circuit on the new PCB.
+- The circuit is on all three new boards (PCI, PCIe, PCI with the male ISA edge; checked in the board files on 2026-12-26): two MM74HCT05 (U5, U6) behind the jumpers J8 and J9. No new board has been tested yet.
+- The new boards use four PCI interrupt lines, the bodge board only INTA#: IRQ 3, 4 and 5 on INTA#, IRQ 6, 7 and 9 on INTB#, IRQ 10, 11 and 12 on INTC#, IRQ 14 and 15 on INTD#. The Windows driver looks up INTA# only (`driver/irq.c`), so a card on IRQ 7, for example, gets no real interrupt there yet. Until that is done, use IRQ 3, 4 or 5.
 - `gus8888` on real DOS uses the card's real interrupt since 2026-12-26. Passed on the M93p the same day with Doom, Duke Nukem 3D and Rise of the Triad in one `regress` run: 8,897 interrupts from the card's own line on IRQ 11, none missed.
 - DOSBox-X: a PicoGUS in Sound Blaster mode is still polled.
 - The other slot (IT8893) and a second ISA8888: not tried with interrupts.
-- Low priority: [the interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority).
+- Low priority: [the interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority), and [what switches the DOS timer off](#what-switches-the-dos-timer-off-low-priority).
 
 ## Several ISA8888 cards
 
@@ -141,17 +141,13 @@ Added 2026-12-22.
 
 Part of the autoconfiguration goal above.
 
-Added 2026-12-20. **Status (2026-12-23):** the driver call (`it8888ctl channels 1,2,3 [save]`) passed on the M93p with `channels_test.ps1` ([how to](../isa8888/testbed.md#dma-channels-without-a-power-off)), and a saved setting was still there after a power-off. Open: whether DOSBox-X should turn channel 2 on by itself, and the INF default.
+Added 2026-12-20. **Status (2026-12-23):** the driver call (`it8888ctl channels 1,2,3 [save]`) passed on the M93p with `channels_test.ps1` ([how to](../isa8888/testbed.md#dma-channels-without-a-power-off)), and a saved setting was still there after a power-off. Since 2026-12-26 the card setup allows the channels of the cards it finds, so a wrong saved value or the default no longer matters after it (see [below](#full-autoconfiguration-without-a-reboot)).
 
 **Why:** today the driver reads `ChannelAllowMask` once at start, so every mask change needs `tests\set_channel_mask.ps1` and then a full power-off. The stored value is also lost silently:
 - A reinstall can reset it (the install script puts it back since 2026-12-23), and so can moving the ISA8888 to another slot or adapter (a new device instance).
 - On 2026-12-20 the mask was back at 0A after a drive swap. DOSBox-X then logged "DDMA arm (ISA->RAM) refused", and `it8888ctl state` showed "channel allow mask 0A; refused: channel 1".
 
 **Done:** `IOCTL_IT8888_SET_CHANNELS`. Refused while a channel is armed or abandoned, and for channel 4. `save` also writes the registry value.
-
-**Idea, not decided:**
-- `dev_floppy.ps1`, and DOSBox-X with `card = fdc`, enable channel 2 themselves at start, and maybe drop back afterwards.
-- A default `ChannelAllowMask` in the INF (HKR AddReg), so a reinstall keeps a known value.
 
 **To check on the card:**
 - Whether changing the mask at runtime is safe in every state. The mask touches no card register; the rule 3 hazard (unmasking a channel whose DREQ floats) happens at DDMA_ARM. Confirm that nothing else reads the mask at an awkward moment (GET_STATE, the auto-finish path).
@@ -189,9 +185,66 @@ Added 2026-12-20.
 - Whether the default init then counts as the second init in one boot that froze the PC.
 - What Windows does when a device under a bridge disappears and comes back.
 
+### Slot power: a check in the control panel, and a power switch board
+
+Added 2026-12-26, idea only, nothing built.
+
+**Why:** after a time-out only the loss of power clears what is stuck (sleep does it, a bus reset does not). To do the same in a running PC, something must cut the card's power.
+
+**1. Check in the control panel: can this PC switch the slot's power?**
+- Read-only, on the PCIe port above the card: the slot is implemented (PCIe Capabilities bit 8) and has a power controller (Slot Capabilities, PCIe capability + 14h, bit 1). Hot-plug support alone is not enough. `it8888ctl pci-cfgread` reads both today.
+- Second way to look for: ACPI power resources of the port (`_PR3`), which some PCs use to turn a device off.
+- The panel says yes or no with the reason, and never tries it by itself.
+- If yes: a "Power-cycle the slot" button, off until the user allows it. It uses Slot Control bit 10 (1 = off). On a port where Windows runs hot-plug itself, Windows owns that register, so this has to be settled first.
+- A "yes" from the registers is not proof: the first use on a PC must check that the card really lost its settings.
+- The M93p has no power controller: 54h on 0:28.1 reads 000CB200h (2026-12-26), no hot-plug either. `_PR3` was not looked at there.
+
+**2. Power switch hardware**
+
+Common to all versions: MOSFET switches with a slow start (the boards have large capacitor banks), not a relay, driven from outside the stuck path, for example by a small USB microcontroller. The order: link reset and bus numbers 0 as `recover.ps1` does today, power off, wait, power on, recovery, setup.
+
+| Version | What it takes |
+|---|---|
+| On the PCIe board | The simplest. The ASM1083 is on the board and loses power together with the IT8888, so no live PCI bus feeds an unpowered chip. By the schematic all rails come from the slot's +12V and +3.3V (5V, -12V, -5V and 1.2V are made on the board), so two switches do it, placed after the 12V source links. A third one on +5V when 5V comes from the SATA or Molex plug. |
+| Daughter board, PCIe x1 | Sits between the slot and the card, and switches +12V and +3.3V. Works for the PCIe board and for the PCI board on an ASM1083 adapter, if the adapter takes all its power from the slot. The same board is the first test (the bodge): it needs no change to a card. |
+| Daughter board, PCI | For the PCI board directly in a PCI slot. Harder: the slot's bus stays live, and would feed the unpowered IT8888 through its signal pins. A PCI-to-PCI bridge chip on the daughter board separates the two (suggested 2026-12-26): the bridge stays powered, and only the card behind it loses its four rails (+5V, +3.3V, +12V, -12V). The other way is bus switches on all PCI signals, as in PCI hot-plug slots: no extra bridge to set up, but no separation while the power is on. |
+
+**Order:** the PCIe x1 daughter board first, on the M93p. If it clears a wedge, the two switches go on the next PCIe board. The PCI daughter board last.
+
+**Open:**
+- What Windows and the root port do when the link drops while the PC runs. The M93p's port has no hot-plug.
+- Signals that still reach the unpowered board on PCIe: the reference clock and PERST#. PERST# should be held low while the power is off.
+- With a PCI-to-PCI bridge: while the card is off, nothing on the bridge's card side may drive or pull a pin high. The bus has to be held in reset, the card's clock stopped, and the pull-ups moved to the switched supply. To check in the datasheet of the chip.
+- With a PCI-to-PCI bridge: whether it stays usable after a time-out. Behind the ASM1083 a bus reset after a time-out froze the PC, and PCI has no link reset to do first, so the power may have to go off before the reset.
+- A frozen PC cannot ask for the power cut. A watchdog on the board that cuts it by itself might release the CPU, because the link then goes down; that is a guess.
+
+### Testing finished cards before shipment: a hot-swap interposer
+
+Added 2026-12-26, idea only.
+
+**Why:** testing a batch of ISA8888 cards today means a power-off and a boot for each card. An interposer that stays in the test PC's slot and cuts the power and the signals lets the next card go in while the PC runs.
+
+**What:** the power switch hardware above, made for the test bench: a PCIe x1 version and a PCI version (with a PCI-to-PCI bridge or 74CBT bus switches).
+- Before power: check each supply rail of the new card for a short.
+- At power-on: limit the current and measure it on each rail, so a bad card is found before it can harm the PC.
+- A light that shows when the card can be taken out.
+- The slow start and the current limit come from a hot-swap controller chip on the interposer, not on every ISA8888: the card is only plugged in with the power off, so no staggered pins are needed. PERST# goes high only when the rails are stable.
+- The PCIe board has the usual short presence pads (A1 and B17, joined), and WAKE#, SMBus and 3.3VAUX are not connected, so nothing on them needs isolating.
+- Controlled over USB, so that one script does it all: power on, recovery and setup, `regress.ps1` with known good ISA cards, power off, pass or fail with a log for each card.
+
+**Open:**
+- Setting up a second card in the same boot. Today the setup runs once per boot, and `recover.ps1` was made for the same card coming back, not another one.
+- Whether Windows finds the new card and starts the driver without a restart. The M93p's port has no hot-plug, so Windows gets no signal there: the script has to disable the device, cut the power, switch on, scan for hardware changes and set up. A PC whose port has hot-plug, with firmware that hands it to Windows ([Microsoft](https://learn.microsoft.com/en-us/windows-hardware/drivers/pci/enabling-pci-express-native-control)), could do it by itself.
+- The driver when the card is gone without warning. It has no surprise-removal code of its own. It reads an absent card as all ones in its config accesses, and never writes that back. Never tried. To add: stop port and memory accesses at once, and fail what waits.
+- The ISA slot is on the card under test, so the ISA test cards have to move from card to card, or be plugged in with a fixture. Only with the power off.
+
 ## Full autoconfiguration without a reboot
 
-**Status, 2026-12-24:** first step done, passed on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: one setup per boot for every card. `it8888ctl setup` (core `hw/setup.c` and `cards/isa8888_find.c`) opens the ports of every card type at the start, so nothing has to change later, and then lists the cards that answer. All card scripts use it, in any order. The DOS tool uses the same two files since 2026-12-24. Next: resources from what was found (DMA channels, and the PicoGUS mode, whose control port has no room in the normal setup), then profiles.
+**Status, 2026-12-24:** first step done, passed on the M93p with a floppy controller, a PicoGUS and an NE2000 behind the ASM1083: one setup per boot for every card. `it8888ctl setup` (core `hw/setup.c` and `cards/isa8888_find.c`) opens the ports of every card type at the start, so nothing has to change later, and then lists the cards that answer. All card scripts use it, in any order. The DOS tool uses the same two files since 2026-12-24.
+
+**Second step, 2026-12-26:** the setup allows the DMA channels of the cards that answer (core `isa8888_found_channels`, on Windows and DOS): 2 for a floppy controller, 1 for a sound card. A Sound Blaster 16 says its channel itself; a GUS cannot, so channel 3 for one is still chosen by hand (`it8888ctl channels 3 save`). Passed on the M93p in Windows the same day, with channels 1 and 3 saved on purpose: the setup changed them to 1 and 2, and a full `regress.ps1` run passed. It passed on DOS too, in a full `regress` run (channels 1 and 2). Next: profiles, and the IRQ of each card.
+
+**Third step, 2026-12-26 (passed on the M93p in Windows, both ways):** the setup opens the PicoGUS's control port too, in the IT8888's sixth port window (58h), so the mode can be changed in any boot, and no window changes later. The new mode needs the card to start again: a power-off, or sleep and `recover.ps1` (passed the same day). `picogus_mode.ps1` does it while the PC runs, with the ISA reset of a recovery (passed the same day, both ways, about 10 s each). The PicoGUS also has a reboot command of its own (E2h), which would leave the other cards alone, but it restarts the card in the middle of the write that asks for it, so it is not used.
 
 **Why:** every change of card, window or channel needs a power-off today. The rules behind that are real (a second default init froze the PC; an allowed channel whose DREQ floats froze the bus, rule 3), so autoconfiguration has to keep them, not skip them.
 
@@ -222,7 +275,19 @@ Added 2026-12-20. Part of the plug and play goal.
 
 **To do:** isolation, reading each card's resource data, and assigning ports, IRQ and DMA, in core as a module on `isa8888_backend`. Driver, it8dos and DOSBox-X then use it.
 
-**To find out first:** whether 279h and A79h reach the bus through the IT8888's windows. They sit outside the alias block, and A79h is an alias of 279h on 10-bit decode. Also which READ_DATA port fits inside a window.
+**Ports (worked out 2026-12-26, not tried):** 279h is inside today's window 8200h-827Fh (as 8279h). A READ_DATA port fits there too, for example 273h. A79h is not: cards decode 12 address bits for it, so it must go out as 8A79h, and all six IT8888 windows are in use. One has to be given up for it, probably the VGA's 102h (8500h) when no video card is fitted. That must happen in the once-per-boot setup.
+
+**Cards here to test with (2026-12-26):**
+
+| Card | Plug and Play | What it is good for |
+|---|---|---|
+| Sound Blaster 16 CT2230 (1994) | no: [jumpers for the port, IRQ and DMA set by software](https://www.dosdays.co.uk/topics/sb16.php) | first real Sound Blaster. Real OPL3 (CT1747). From a photo all jumpers are closed, as from the factory: 220h, MIDI at 330h. The card setup gives it IRQ 5 and DMA 1 since 2026-12-26. Passed that day: 8-bit and 16-bit tones over DMA 1, and Doom with its own OPL3 ([how to](../isa8888/testbed.md#a-sound-blaster-16-ct2230)) |
+| Sound Blaster 16 CT4170 | [yes](https://retronn.de/imports/hwgal/hw_ct4170.html), Vibra16XV | first Plug and Play test. [Reported to work with 8-bit DMA alone, in an 8-bit slot](https://www.vogons.org/viewtopic.php?p=858264). FM is Creative's own copy of the OPL3 |
+| Sound Blaster 16 CT2940 | [yes](https://www.dosdays.co.uk/topics/sb16.php) | second Plug and Play test |
+| UMAX UDS-IS11 (970160-07, 1996), SCSI for scanners | not this revision, from a photo: chip DTCT-436, port set by J2-J4 and IRQ by J5-J9, all empty pads. No jumper = 340h-35Fh by the table on the board. [The later 970160-16 has Plug and Play](https://lkml.rescloud.iu.edu/9901.0/0121.html) | SCSI without DMA, later. 340h clashes with the PicoGUS in GUS mode (340h-34Fh); a jumper on J4 alone should give 320h-33Fh |
+| Jaton Communicator V.90 modem (1999) | [by jumpers](https://www.manualsdir.com/manuals/131713/jaton-communicator-v90.html?page=15): COM1-4 or Plug and Play (all of 9 to 27 fitted). On the photo it looks set to COM2, IRQ 3 | Plug and Play test with a card that is not a sound card. Ambient MD4450C and MD5650D with their own flash and RAM, so it looks like a real modem and not a software one. COM1 and COM3 land on the IT8888's DMA registers in the alias block (83E8h, 83F8h), COM2 and COM4 are in no window |
+
+A Sound Blaster at 220h and the PicoGUS in Sound Blaster mode clash: keep the PicoGUS in GUS mode or take it out.
 
 ## Card control app: taskbar icon and volume control
 
@@ -233,6 +298,8 @@ Grown into a full design on 2026-12-20: [CONTROL_PANEL.md](CONTROL_PANEL.md) (sk
 **Why:** a small program for users of the it8888vdma driver: a taskbar (tray) icon that manages the card. When the card behind the IT8888 is a sound card, it also gives volume sliders or boxes for the card itself.
 
 For now everything stays stock: no mixer writes, and the games keep their shipped volumes. Line-in recordings measured the card's FM music 3 to 14 dB under its digital effects (SB_STEP_TEST_REVIEW.md (research repo) 42f-42g). But the speakers in use are poor, so it isn't clear how much of what was heard is the card and how much the speakers. Instead of fixed per-game or per-card values, users get a control.
+
+Heard again on 2026-12-26 with `dev_sb.ps1 -CardOpl` (Doom, music and effects both at 8): loud effects, low music. To investigate soon. A real Sound Blaster 16 (CT2230) with the same Doom volumes, the same day: "maybe a bit" loud, but more level than the PicoGUS. The bridge writes no levels in either case, so most of it is probably the PicoGUS's own mix of its effects and FM music: start there.
 
 **Scope, first cut:**
 
@@ -245,6 +312,7 @@ For now everything stays stock: no mixer writes, and the games keep their shippe
   - Warn when the mask allows a channel the fitted card profile does not drive: an allowed channel whose DREQ floats froze the bus (rule 3). The usual case is 0E left set after the floppy controller is swapped for the PicoGUS.
   - Warn the other way too: the card profile needs a channel the mask refuses (the floppy controller with 0A gives "DDMA arm refused" in DOSBox-X).
   - The value is stored per device instance (`Enum\<instance>\Device Parameters`), so it goes back to the default when the ISA8888 moves to another slot or adapter. Seen on 2026-12-17 on the move from the IT8893 slot to the ASM1083 adapter. The app should say so when it finds a new instance.
+- **Slot power** (added 2026-12-26): show whether this PC can switch the slot's power, and offer it if so ([slot power](#slot-power-a-check-in-the-control-panel-and-a-power-switch-board)).
 - **For Sound Blaster cards** (sb20-picogus): sliders for FM (mixer 26h), voice (04h) and master (22h, if the card build honours it). Each control steps 3 dB per nibble, from the PicoGUS v4.1.1 table, with a "card default" button that puts back the power-on values (04h EEh, 26h EEh, 22h FFh).
 - **Where the values live:** saved to the card profile's `Levels` (testkit\cards\<card>.psd1), or the app's own settings. The bridge writes them once at start with the card idle, the path proven 2026-12-13. An empty `Levels` means nothing written, which is today's default.
 - **Later:** a GUS (gus-picogus) page with the matching controls.
@@ -274,6 +342,7 @@ Added 2026-12-20.
 - An installer that sets the DMA channel allow mask default.
 - The card control app (above).
 - A short user guide for each supported card.
+- A test of every card before it ships ([hot-swap interposer](#testing-finished-cards-before-shipment-a-hot-swap-interposer)).
 
 ## Native DOS support and testing, higher in the stack
 
@@ -302,8 +371,9 @@ Added 2026-12-20.
 - *Third run (2026-12-26):* with the card's real interrupt, everything passed: 14,890 uploads, every one finished, the PC's clock at 99% (Doom), 94% (Duke Nukem 3D) and 104% (Rise of the Triad). The clock interrupt stopped once and was started again: its interrupt enable bit had been switched off in the clock chip (register B read 02h) with nothing stuck in the interrupt controllers. What switches it off is not known yet, nor in which game it was.
 - *Doom's freeze (2026-12-26):* it came back in simulation under load, also with the version of the third run. Cause: a card interrupt that Doom leaves unanswered was given again at every tick. Fixed.
 - *Fourth run (2026-12-26):* with that fix, and with all three games played in a level, everything passed: 28,450 uploads, every one finished, 18,095 interrupts from the card's own line and none missed, the PC's clock at 95% to 102%, music and effects good in all three. The clock interrupt stopped once again, with the same eight numbers, and was started again.
-- *Black screen (2026-12-26):* on the M93p the picture stays black for about 28 seconds after a game starts, while its sound plays. It is not `gus8888`: `doom -nosound` right after the start of the PC, without it, stays black for about 90 seconds. So it is the PC's video output, the cable or the monitor.
-- *Next:* the black screen; what switches the clock interrupt off; is it only Duke whose effects sound wrong? Then Sound Blaster mode for the DOS driver; the 50 us wait after each voice register write; real-mode games (only a test program in simulation so far); shorter waits with interrupts off (up to 80 ms in the simulation when the game waits for its own upload).
+- *Fifth run (2026-12-26):* with the newer card setup, everything passed: 27,337 uploads, every one finished, 17,252 interrupts from the card's own line and none missed, the PC's clock at 95% to 103%, all three games sounded good. The clock interrupt stopped once and was started again.
+- *Black screen (2026-12-26):* on the M93p the picture stays black for about 28 seconds after a game starts, while its sound plays. It is not `gus8888`: `doom -nosound` right after the start of the PC, without it, stays black for about 90 seconds. It was the monitor, an old Acer on VGA that is slow to lock on to the games' video mode: its Auto button brings the picture at once.
+- *Next:* is it only Duke whose effects sound wrong? Then Sound Blaster mode for the DOS driver; the 50 us wait after each voice register write; real-mode games (only a test program in simulation so far); shorter waits with interrupts off (up to 80 ms in the simulation when the game waits for its own upload).
 
 ## CPU throttler for real DOS (DOSBox-X style cycles)
 
@@ -455,3 +525,16 @@ Added 2026-12-25.
 - Whether the driver can get it started later by itself, for example by not asking during boot and asking once the PC is up.
 
 Each try needs a driver reinstall and a restart of the PC.
+
+## What switches the DOS timer off (low priority)
+
+Added 2026-12-26.
+
+**Why:** `gus8888` lives on the clock chip's interrupt (IRQ 8). On the M93p something switches it off, once in each of the last three `regress` runs. `gus8888` notices within about 50 ms and starts it again, and all three runs passed with good sound, so nothing is broken today.
+
+**What is known:** the eight numbers were the same the first two times, `00 00 00 C0 00 02 40 00`, and `00 00 08 C0 08 02 40 00` the third time, when the card's own IRQ 11 happened to be waiting. The enable bit for the periodic interrupt was off in the clock chip (register B read 02h), and nothing was stuck in the interrupt controllers. It has not been seen in simulation.
+
+**To find out first:**
+
+- When it happens: which game, and whether at its start, in the middle or at its end. `gus8888` could write down the time and the video mode.
+- Who does it. A guess: the PC's BIOS or the game.

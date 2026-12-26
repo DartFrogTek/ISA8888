@@ -15,7 +15,7 @@
 #
 # Needs a boot after a full power-off.  It does the card setup if no other script
 # did in this boot (it8888ctl setup, for every card).
-# Both channels must be allowed: it8888ctl channels 1,2 save
+# The setup allows both channels when both cards answer.
 # Elevated, DOSBox-X closed.  Logs: regress\runs\<time>-one\.
 #
 # Exit code: 0 pass, 1 a test failed, 2 not run.
@@ -100,13 +100,16 @@ if (-not $DryRun -and $isa.Text) { Log $isa.Text }
 $s0 = Get-Counters
 if (-not $DryRun) {
     if ($s0.Exit -ne 0) { Log "The driver is not free or not clean (state exit $($s0.Exit)). Nothing was run."; Log 'NOT RUN'; exit 2 }
-    if (($s0.Mask -band 6) -ne 6) { Log ("DMA channels 1 and 2 are not both allowed (mask {0:X2}). Run  it8888ctl channels 1,2 save  and then this again." -f $s0.Mask); Log 'NOT RUN'; exit 2 }
 }
 
 # ---- card setup, once per boot, for every card ----
 $u = Use-IsaSetup $ctl $isa $boot @('fdc', 'gus') { param($s) Log $s } $runDir -DryRun:$DryRun
 if (-not $u.Ok) { Log $u.Why; Log "logs: $runDir"; Log 'NOT RUN'; exit 2 }
 if (-not $u.Fresh) { Log 'Card setup already ran this boot, skipping it.' }
+if (-not $DryRun) {
+    $no = Test-IsaBothChannels $ctl $isa
+    if ($no) { Log $no; Log "logs: $runDir"; Log 'NOT RUN'; exit 2 }
+}
 
 # ---- the test ----
 $r = Ctl @('fdc-gus-image', 'out=both.img', "geom=$Geometry", "pace=$($Pace -join ',')")

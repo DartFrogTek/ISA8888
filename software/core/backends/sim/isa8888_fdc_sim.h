@@ -28,7 +28,8 @@
    finish (`rule_breaks`).
 
    With `gus_base` set there is also a PicoGUS on the same bridge, as far as
-   isa8888_fdcgus uses it: status port, GF1 registers 41h-44h, 1 MB of DRAM
+   isa8888_fdcgus and a game use it: status port with the timer and DMA IRQs,
+   the echo at base+0Ah, GF1 registers 41h-47h, 1 MB of DRAM
    and DMA uploads on channel 1 (ddma_arm_start).  The bridge has one armed
    channel at a time: a second arm is a rule break. */
 #include "../../cards/isa8888_bridge.h"
@@ -58,6 +59,7 @@ typedef struct isa8888_fdc_sim_opts {
   int real_time;               /* 1 = real clock and real sleeps */
   uint16_t gus_base;           /* 0 = no PicoGUS; else its base, e.g. 8240h */
   int gus_dead;                /* the PicoGUS never raises TC */
+  uint32_t gus_ramp_x;         /* volume ramps take this many times as long as a GF1's (0 = 1) */
   uint32_t gus_flip_at;        /* 0 = never; else DRAM data port read number N (from 1) comes back wrong */
   int write_protect;           /* 1 = the notch is covered: WRITE DATA and FORMAT fail, ST3 bit 6 */
 } isa8888_fdc_sim_opts;
@@ -68,6 +70,7 @@ typedef struct isa8888_fdc_sim_stats {
   uint32_t sectors_moved, crc_errors, not_found;
   uint32_t write_datas, formats, sectors_written, sense_drives;
   uint32_t arms, finishes;
+  uint32_t gus_voices;       /* voices a game started */
   uint32_t gus_uploads, gus_accesses, gus_while_fdc; /* the last: GUS port accesses while channel 2 was armed */
   uint32_t accesses_after_stop;
   uint32_t rule_breaks;

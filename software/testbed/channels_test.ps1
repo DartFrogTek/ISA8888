@@ -104,7 +104,7 @@ $u = Use-IsaSetup $ctl $isa $boot @('fdc') { param($s) Log $s } $runDir
 if (-not $u.Ok) { Log $u.Why; Log "logs: $runDir"; Log 'NOT RUN'; exit 2 }
 $s0 = Get-Counters
 if ($s0.Exit -ne 0 -or $s0.Mask -lt 0) { Log "The driver is not free or not clean (state exit $($s0.Exit)). Nothing was run."; Log 'NOT RUN'; exit 2 }
-if (-not ($s0.Mask -band 4)) { Log ("DMA channel 2 is not allowed (mask {0:X2}). With a floppy controller fitted, run  it8888ctl channels 1,2  and then this again." -f $s0.Mask); Log 'NOT RUN'; exit 2 }
+if (-not ($s0.Mask -band 4)) { Log ("DMA channel 2 is not allowed (mask {0:X2}). The card setup allows it when a floppy controller answers: look at the CHANNELS line of  it8888ctl setup." -f $s0.Mask); Log 'NOT RUN'; exit 2 }
 $full = '0x{0:X2}' -f $s0.Mask
 $less = '0x{0:X2}' -f ($s0.Mask -band 0xFB)
 

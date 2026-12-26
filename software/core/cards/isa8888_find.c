@@ -14,6 +14,13 @@ const char *isa8888_pgus_mode_name(unsigned mode)
   return mode < 8 ? n[mode] : "unknown";
 }
 
+unsigned isa8888_pgus_mode_now(const char *fw, unsigned saved)
+{
+  if (strstr(fw, "-gus")) return ISA8888_PGUS_MODE_GUS;
+  if (strstr(fw, "-sb")) return ISA8888_PGUS_MODE_SB;
+  return saved;
+}
+
 static void fc_wait_us(const isa8888_backend *be, uint32_t us)
 {
   uint64_t t;
@@ -68,6 +75,59 @@ static int fc_sb(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
   FC_R(0x22A, &f->sb_major);
   for (i = 0; i < 100; ++i) { fc_wait_us(be, 10); FC_R(0x22E, &b); if (b & 0x80) break; }
   FC_R(0x22A, &f->sb_minor);
+  if (f->sb_major >= 4) {   /* SB16: mixer 81h has a bit for each DMA channel it uses */
+    FC_W(0x224, 0x81);
+    FC_R(0x225, &a);
+    if (a != 0xFF && (a & 0x0Bu) == 0x02u) f->sb_dma = 1;
+    if (a != 0xFF && (a & 0x0Bu) == 0x08u) f->sb_dma = 3;
+  }
+  return 0;
+}
+
+#define SB_LOW_DMA  0x0Bu                /* channels 0, 1 and 3 */
+#define SB_HIGH_DMA 0xE0u                /* channels 5, 6 and 7 */
+static uint8_t sb_irq_of(uint8_t r)      /* bits 0-3 = IRQ 2, 5, 7, 10; the others read as ones */
+{
+  static const uint8_t irq[4] = { 2, 5, 7, 10 };
+  int i;
+  for (i = 0; i < 4; ++i)
+    if ((r & 0x0Fu) == (1u << i)) return irq[i];
+  return 0;
+}
+static uint8_t sb_dma_of(uint8_t r)
+{
+  return (uint8_t)((r & SB_LOW_DMA) == 0x02u ? 1 : (r & SB_LOW_DMA) == 0x08u ? 3 : 0);
+}
+
+int isa8888_sb16_config(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
+{
+  uint8_t r80, r81, want;
+  /* a GUS has IRQ 5 and DMA 1: this one goes out of its way */
+  const uint8_t irq = f->gus ? 7 : 5, dma = f->gus ? 3 : 1;
+  int wrote = 0;
+  if (!f->sb || f->sb_major < 4) return 0;
+  FC_W(0x224, 0x81);
+  FC_R(0x225, &r81);
+  FC_W(0x224, 0x80);
+  FC_R(0x225, &r80);
+  if (r80 == 0xFF && r81 == 0xFF) return 0;
+  if (!sb_irq_of(r80) || (f->gus && sb_irq_of(r80) == 5)) {
+    FC_W(0x225, (uint8_t)(irq == 7 ? 0x04 : 0x02));
+    FC_R(0x225, &r80);
+    wrote = 1;
+  }
+  if (!sb_dma_of(r81) || (r81 & SB_HIGH_DMA) || (f->gus && sb_dma_of(r81) == 1)) {
+    want = (uint8_t)(dma == 3 || sb_dma_of(r81) == 3 ? 0x08 : 0x02);
+    FC_W(0x224, 0x81);
+    FC_R(0x224, &r81);                   /* a read between two card writes */
+    FC_W(0x225, want);
+    FC_R(0x225, &r81);
+    wrote = 1;
+  }
+  f->sb_irq = sb_irq_of(r80);
+  f->sb_dma = sb_dma_of(r81);
+  f->sb_cfg = !wrote ? ISA8888_SB_CFG_KEPT
+            : f->sb_irq && f->sb_dma && !(r81 & SB_HIGH_DMA) && !(f->gus && (f->sb_irq == 5 || f->sb_dma == 1)) ? ISA8888_SB_CFG_SET : ISA8888_SB_CFG_FIXED;
   return 0;
 }
 
@@ -106,7 +166,7 @@ static int fc_crtc(const isa8888_backend *be, uint16_t alias, uint16_t index, in
   return 0;
 }
 
-static int fc_video(const isa8888_backend *be, uint16_t alias, int fifth, isa8888_found *f)
+static int fc_video(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
 {
   uint8_t v;
   int yes;
@@ -116,7 +176,6 @@ static int fc_video(const isa8888_backend *be, uint16_t alias, int fifth, isa888
   if (yes) { f->video = ISA8888_VIDEO_COLOR; return 0; }
   if (fc_crtc(be, alias, 0x3B4, &yes) != 0) return -1;
   if (yes) { f->video = ISA8888_VIDEO_MONO; return 0; }
-  if (fifth != ISA8888_SETUP_VGA) return 0;   /* 102h is not open */
   /* switch a VGA on, as a PC BIOS does: 46E8h (2E8h in 10 bits), 102h and 3C3h */
   FC_W(0x2E8, 0x16);
   FC_W(0x102, 1);
@@ -128,7 +187,7 @@ static int fc_video(const isa8888_backend *be, uint16_t alias, int fifth, isa888
   return 0;
 }
 
-int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int fifth, isa8888_found *f)
+int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int pgus, isa8888_found *f)
 {
   uint8_t v, w;
   int i;
@@ -151,11 +210,10 @@ int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int fifth, isa
     f->picomem = v == (uint8_t)(w + 1u);
   }
 
-  if (fifth == ISA8888_SETUP_PGUS && fc_pgus(be, alias, f) != 0) return -1;
-  if (f->pgus) f->sb = f->pgus_mode == ISA8888_PGUS_MODE_SB;
-  else if (fc_sb(be, alias, f) != 0) return -1;
+  if (pgus && fc_pgus(be, alias, f) != 0) return -1;
+  if (fc_sb(be, alias, f) != 0) return -1;
 
-  if (fc_video(be, alias, fifth, f) != 0) return -1;
+  if (fc_video(be, alias, f) != 0) return -1;
 
   if (be->mem_read) {
     f->n_areas = isa8888_mem_scan(be, 0xA0000ul, 0xFFFFFul, f->area, ISA8888_FOUND_AREAS);
@@ -164,4 +222,14 @@ int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int fifth, isa
       if (f->area[i].kind == ISA8888_MEM_ROM && f->area[i].first == 0xC0000ul) f->video_bios = 1;
   }
   return 0;
+}
+
+uint8_t isa8888_found_channels(const isa8888_found *f, unsigned allowed)
+{
+  uint8_t m = 0, by_hand = (uint8_t)((allowed & 0x0Au) == 0x08u ? 0x08u : 0x02u);
+  if (f->fdc) m |= 0x04u;
+  if (f->gus && f->sb && f->sb_dma == 3) by_hand = 0x02u;   /* 3 is taken, so the GUS has 1 */
+  if (f->gus) m |= by_hand;
+  if (f->sb) m |= f->sb_dma ? (uint8_t)(1u << f->sb_dma) : by_hand;
+  return m;
 }
