@@ -558,6 +558,13 @@ void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val);
 uint16_t isa8888_io_read16(isa8888_bridge *br, uint16_t port);
 void isa8888_io_write16(isa8888_bridge *br, uint16_t port, uint16_t val);
 
+/* One 16-bit cycle at `port` whatever the card is, for a driver in the
+   emulator that knows its port is 16 bits wide (a SCSI chip's buffer).
+   1 = done, 0 = not possible (an odd port, one that `ports` does not have, or
+   a backend without port_read16/port_write16): then nothing was accessed. */
+int isa8888_port_read16(isa8888_bridge *br, uint16_t port, uint16_t *val);
+int isa8888_port_write16(isa8888_bridge *br, uint16_t port, uint16_t val);
+
 /* Emulated 8237 mask bit of the configured channel changed. */
 void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked);
 

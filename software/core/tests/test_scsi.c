@@ -24,6 +24,20 @@ static int b_wr(void *x, uint16_t p, uint8_t v) {
   if (!b->none && !b->junk && !b->c.asleep && p >= 0x8340 && p <= 0x834F) sc_write(&b->c, p - 0x8340, v);
   return 0;
 }
+static int b_rd16(void *x, uint16_t p, uint16_t *v) {
+  box *b = (box *)x;
+  if (b->left >= 0 && b->n >= b->left) return 1;
+  ++b->n; b->last_write = 0; b->us += 2;
+  *v = b->c.asleep ? 0xFFFF : sc_read16(&b->c, p - 0x8340);
+  return 0;
+}
+static int b_wr16(void *x, uint16_t p, uint16_t v) {
+  box *b = (box *)x;
+  if (b->left >= 0 && b->n >= b->left) return 1;
+  ++b->n; b->last_write = 1; b->us += 2;
+  if (!b->c.asleep) sc_write16(&b->c, p - 0x8340, v);
+  return 0;
+}
 static uint64_t b_now(void *x) { return ++((box *)x)->us; }
 static void b_sleep(void *x, uint32_t ms) { ((box *)x)->us += ms * 1000u; }
 static isa8888_backend on(box *b) {
@@ -86,14 +100,114 @@ int main(void) {
     printf("64 KB written: %ld accesses\n", b.n - all);
     CHECK(!memcmp(disk + 100 * 512, w, sizeof(w)) && !disk[100 * 512 - 1] && !disk[228 * 512]);
     CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, 512, &got, &st) == 2 && s.why && got == 512 && b.c.resets && b.c.st == SC_FREE);
-    b.c.greedy = 1;
+    b.c.attention = 0; b.c.greedy = 1;
     CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, sizeof(w), &got, &st) == 2 && s.why && got == sizeof(w));
-    b.c.greedy = 0;
+    b.c.greedy = 0; b.c.attention = 0;
     CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, sizeof(buf), &got, &st) == 2 && s.why && got == 0);
     CHECK(isa8888_scsi_write(&s, 2, wr, 10, w, sizeof(w), &got, &st) == 1 && got == 0);
-    b.c.disk = NULL;
+    b.c.disk = NULL; b.c.attention = 0;
     CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, sizeof(w), &got, &st) == 0 && st == 2 && got == 0);
     CHECK(isa8888_scsi_cmd(&s, 1, sense, 6, buf, 18, &got, &st) == 0 && buf[2] == 7 && buf[12] == 0x27);
+  }
+  /* the same through the chip's own buffer, in both layouts */
+  for (k = 0; k < 2; ++k) {
+    static uint8_t disk[300 * 512], w[128 * 512];
+    uint8_t wr[10] = {0x2A, 0, 0, 0, 0, 100, 0, 0, 128, 0};
+    for (i = 0; i < sizeof(w); ++i) w[i] = (uint8_t)(i * 29 + i / 512 + 3);
+    memset(disk, 0, sizeof(disk));
+    be = on(&b); b.c.plain400 = k; b.c.drives = 2; b.c.blocks = 300; b.c.disk = disk;
+    CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 0 && !s.fast);
+    s.fast = ISA8888_SCSI_FAST_READ | ISA8888_SCSI_FAST_WRITE;
+    b.c.touched = 0; b.c.attention = 0;   /* the look for the layout wrote to the other one's ports */
+    CHECK(isa8888_scsi_cmd(&s, 1, inq, 6, buf, 36, &got, &st) == 0 && got == 36);
+    all = b.n;
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, sizeof(w), &got, &st) == 0 && st == 0 && got == sizeof(w) && !b.last_write && b.c.st == SC_FREE);
+    printf("64 KB written through the buffer: %ld accesses\n", b.n - all);
+    CHECK(!memcmp(disk + 100 * 512, w, sizeof(w)) && !disk[100 * 512 - 1] && !disk[228 * 512]);
+    wr[0] = 0x28; memset(buf, 0, sizeof(buf));
+    all = b.n;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, sizeof(buf), &got, &st) == 0 && st == 0 && got == sizeof(buf) && !s.parity_bad && !b.last_write);
+    printf("64 KB read through the buffer: %ld accesses\n", b.n - all);
+    CHECK(!memcmp(buf, w, sizeof(w)) && !b.c.touched && b.c.st == SC_FREE);
+    /* fewer bytes than it was told, a buffer that never fills, a drive that stops, one that refuses: an end, and the next command works */
+    wr[8] = 2;
+    b.c.attention = 0;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, 4096, &got, &st) == 2 && s.why && b.c.st == SC_FREE && !b.last_write);
+    wr[0] = 0x2A;
+    b.c.attention = 0;
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, 512, &got, &st) == 2 && s.why && b.c.st == SC_FREE);
+    wr[0] = 0x28; wr[8] = 1; b.c.no_buf = 1;
+    b.c.attention = 0;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, 512, &got, &st) == 2 && s.why && b.c.st == SC_FREE);
+    wr[0] = 0x2A;
+    b.c.attention = 0;
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, 512, &got, &st) == 2 && s.why && b.c.st == SC_FREE);
+    b.c.no_buf = 0; wr[0] = 0x28; b.c.hang_at = 200;
+    b.c.attention = 0;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, 512, &got, &st) == 2 && s.why && b.c.st == SC_FREE);
+    b.c.hang_at = 0; b.c.disk = NULL; wr[0] = 0x2A;
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, 512, &got, &st) == 0 && st == 2 && got == 0);
+    CHECK(isa8888_scsi_cmd(&s, 1, sense, 6, buf, 18, &got, &st) == 0 && buf[2] == 6 && buf[12] == 0x29);   /* "I was reset" comes first */
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, 512, &got, &st) == 0 && st == 2 && got == 0);
+    b.c.disk = disk; wr[0] = 0x28; b.c.touched = 0;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, 512, &got, &st) == 0 && st == 0 && !memcmp(buf, w, 512) && !b.c.touched && !b.last_write);
+    /* an access that fails ends it there */
+    all = b.n;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, 512, &got, &st) == 0);
+    all = b.n - all;
+    for (j = 0; j < all; ++j) {
+      be = on(&b); b.c.plain400 = k; b.c.drives = 2; b.c.blocks = 300; b.c.disk = disk;
+      CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 0);
+      s.fast = 3; b.left = b.n + j;
+      b.c.attention = 0;        /* the look for the layout can reset the bus */
+      CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, 512, &got, &st) == -1 && b.n == b.left);
+    }
+  }
+  /* a DTC436: 16 bits at a time, a call before the end, off the bus after a fault until it is woken */
+  {
+    static uint8_t disk[300 * 512], w[128 * 512];
+    uint8_t wr[10] = {0x2A, 0, 0, 0, 0, 100, 0, 0, 128, 0};
+    for (i = 0; i < sizeof(w); ++i) w[i] = (uint8_t)(i * 23 + i / 512 + 7);
+    be = on(&b); b.c.drives = 2; b.c.blocks = 300; b.c.disk = disk; b.c.wide = b.c.early_irq = b.c.drops = 1;
+    be.port_read16 = b_rd16; be.port_write16 = b_wr16;
+    CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 0);
+    s.fast = 3; b.c.touched = 0;
+    all = b.n;
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, sizeof(w), &got, &st) == 0 && st == 0 && got == sizeof(w) && !b.last_write && !memcmp(disk + 100 * 512, w, sizeof(w)));
+    printf("64 KB written 16 bits at a time: %ld accesses\n", b.n - all);
+    wr[0] = 0x28; all = b.n;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, sizeof(buf), &got, &st) == 0 && st == 0 && got == sizeof(buf) && !memcmp(buf, w, sizeof(w)) && !b.c.touched);
+    printf("64 KB read 16 bits at a time: %ld accesses\n", b.n - all);
+    s.how = ISA8888_SCSI_RESET_FIRST;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, sizeof(buf), &got, &st) == 0 && st == 0 && !memcmp(buf, w, sizeof(w)));
+    s.how = ISA8888_SCSI_BYTES;
+    k = isa8888_scsi_cmd(&s, 1, wr, 10, buf, sizeof(buf), &got, &st);
+    CHECK(k != 0 || memcmp(buf, w, sizeof(w)));
+    s.how = 0; wr[8] = 1; b.c.no_buf = 1; b.c.attention = 0;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, 512, &got, &st) == 2 && s.n_seen && b.c.asleep);
+    b.c.no_buf = 0;
+    CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 1 && isa8888_scsi_wake(&be, 0x8779, 0x8379, 0x340, 0x8340) == 0 && isa8888_scsi_open(&s, &be, 0x8340) == 0);
+    s.fast = 3; b.c.attention = 0;
+    CHECK(isa8888_scsi_reset(&s) == 0); b.c.attention = 0;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, 512, &got, &st) == 0 && st == 0 && !memcmp(buf, w, 512));
+  }
+  /* looks that fall into a change of the bus, by hand and through the buffer */
+  {
+    static uint8_t disk[300 * 512], w[8 * 512];
+    uint8_t c[10] = {0x2A, 0, 0, 0, 0, 9, 0, 0, 8, 0};
+    for (i = 0; i < sizeof(w); ++i) w[i] = (uint8_t)(i * 11 + i / 512 + 3);
+    be = on(&b); b.c.drives = 2; b.c.blocks = 300; b.c.disk = disk;
+    CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 0);
+    b.c.attention = 0; b.c.torn = 1;
+    for (k = 0; k < 4; ++k) {
+      s.fast = k & 1 ? 3 : 0; s.unsure = 0;
+      c[0] = 0x2A;
+      CHECK(isa8888_scsi_write(&s, 1, c, 10, w, sizeof(w), &got, &st) == 0 && st == 0);
+      c[0] = 0x28;
+      CHECK(isa8888_scsi_cmd(&s, 1, c, 10, buf, sizeof(w), &got, &st) == 0 && st == 0 && got == sizeof(w) && !memcmp(buf, w, sizeof(w)));
+      CHECK(s.unsure >= 4 && s.looks[0] == 0x60);
+    }
+    CHECK(!memcmp(disk + 9 * 512, w, sizeof(w)));
   }
   /* asleep until it gets its key, which only one of the ports 379h takes */
   be = on(&b); b.c.asleep = 1;

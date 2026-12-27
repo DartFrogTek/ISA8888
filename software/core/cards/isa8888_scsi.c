@@ -21,7 +21,12 @@
 #define NC_ICR_ATN 0x02
 #define NC_ICR_DATA 0x01
 #define NC_MODE_ARB 0x01
+#define NC_MODE_DMA  0x02
+#define NC_MODE_BUSY 0x04 /* tell when BSY goes away */
+#define NC_MODE_EOP  0x08 /* tell when the count is over */
 #define NC_MODE_TARGET 0x40
+#define NC_TCR_SENT  0x80 /* read, 53C80: the last byte is out */
+#define NC_BSR_END   0x80 /* the count is over */
 #define NC_ST_RST 0x80
 #define NC_ST_BSY 0x40
 #define NC_ST_REQ 0x20
@@ -35,9 +40,19 @@
 #define NC_PH_MSG_OUT 0x18
 #define NC_PH_MSG_IN  0x1C
 
+/* the 53C400's control and status register */
+#define NC_CS_RESET  0x80 /* write */
+#define NC_CS_5380   0x80 /* read: the 5380's registers can be used */
+#define NC_CS_IN     0x40 /* from the drive */
+#define NC_CS_BASE   0x10
+#define NC_CS_WAIT   0x04 /* read: the buffer is not ready for the PC */
+#define NC_CS_IRQ    0x01 /* read: the 5380 has something to say */
+#define NC_BLOCK 128u
+
 #define NC_HOST_ID 0x80
 #define NC_REQ_US  10000000ul   /* how long a drive may think */
 #define NC_ACK_US  1000000ul
+#define NC_BUF_US  2000000ul    /* for 128 bytes, once the drive has begun */
 
 const char *isa8888_scsi_line_name(int line)
 {
@@ -135,6 +150,8 @@ int isa8888_scsi_open(isa8888_scsi *s, const isa8888_backend *be, uint16_t port)
     s->plain400 = layout;
     s->base = (uint16_t)(port + (layout ? 8 : 0));
     s->csr = (uint16_t)(port + (layout ? 0 : 9));
+    s->count = (uint16_t)(port + (layout ? 1 : 10));
+    s->window = (uint16_t)(port + (layout ? 4 : 8));
     nc_put(s, s->csr, 0x80);         /* the 53C400's reset, then the 5380 on the bus */
     (void)nc_rd(s, NC_R_MODE);
     nc_put(s, s->csr, 0x10);
@@ -307,13 +324,130 @@ static int nc_select_drive(isa8888_scsi *s, int id)
   return 0;
 }
 
+/* what the chip says at each step of the fast mode; the last places keep the end */
+static void nc_note(isa8888_scsi *s, uint8_t v)
+{
+  uint32_t t = s->be->now_us ? (uint32_t)(s->be->now_us(s->be->ctx) - s->t0) : 0;
+  if (s->n_seen && s->seen[s->n_seen - 1].v == v) { ++s->seen[s->n_seen - 1].times; return; }
+  if (s->n_seen == ISA8888_SCSI_SEEN) --s->n_seen;
+  s->seen[s->n_seen].v = v;
+  s->seen[s->n_seen].at_us = t;
+  s->seen[s->n_seen++].times = 1;
+}
+/* The 53C400's status once (v & mask) == want, or with `irq` once the 5380 calls; -1 = neither
+   in time.  Linux's g_NCR5380.c: the DTC436 hangs when it is asked without a pause.  A chip that
+   hangs is off the bus: every bit reads as 1. */
+static int nc_cs_wait(isa8888_scsi *s, uint8_t mask, uint8_t want, int irq, uint32_t us)
+{
+  uint64_t t = s->be->now_us ? s->be->now_us(s->be->ctx) + us : 0;
+  uint32_t n = 0;
+  for (;;) {
+    int late = s->be->now_us ? s->be->now_us(s->be->ctx) >= t : ++n > us / 4u;
+    uint8_t v = 0xFF;
+    nc_wait_us(s, 4);
+    if (!s->failed && s->be->port_read(s->be->ctx, s->csr, &v) != 0) s->failed = 1;
+    if (s->failed) return -1;
+    nc_note(s, v);
+    if (v == 0xFF) return -1;
+    if ((v & mask) == want || (irq && (v & NC_CS_IRQ))) return v;
+    if (late) return -1;
+  }
+}
+/* `len` bytes (128 to 32640, whole 128s) through the 53C400's buffer: the chip does the bus's
+   handshake.  The drive asks for a byte of the data phase `ph` when this starts.  Until the
+   status says so, the 5380's registers are not to be touched, not even to read back a write.
+   The buffer of a DTC436 is 16 bits wide: a byte access there loses the other byte.
+   0 = done, 2 = not (s->why). */
+static int nc_buffered(isa8888_scsi *s, int ph, uint8_t *in, const uint8_t *out, uint32_t len)
+{
+  const int wide = !(s->how & ISA8888_SCSI_BYTES) && s->be->port_read16 && s->be->port_write16;
+  uint32_t k = 0, i;
+  int v, ok = 0;
+  uint8_t left = 0xFF;
+  uint16_t w;
+  s->n_seen = 0;
+  s->t0 = s->be->now_us ? s->be->now_us(s->be->ctx) : 0;
+  if (s->how & ISA8888_SCSI_RESET_FIRST) {
+    nc_put(s, s->csr, NC_CS_RESET);
+    nc_wait_us(s, 10);
+    nc_put(s, s->csr, NC_CS_BASE);
+    nc_wait_us(s, 10);
+  }
+  (void)nc_rd(s, NC_R_CLR);                /* no old call from before */
+  s->before[0] = nc_rd(s, NC_R_STAT);
+  s->before[1] = nc_rd(s, NC_R_BSR);
+  nc_put(s, (uint16_t)(s->base + NC_R_TCR), (uint8_t)(ph >> 2));
+  nc_put(s, (uint16_t)(s->base + NC_R_MODE), NC_MODE_DMA | NC_MODE_BUSY | NC_MODE_EOP);
+  nc_put(s, (uint16_t)(s->base + NC_R_ICR), in ? 0 : NC_ICR_DATA);
+  nc_wait_us(s, 1);
+  nc_put(s, (uint16_t)(s->base + (in ? NC_R_CLR : NC_R_BSR)), 0);       /* written: start receiving, or sending */
+  nc_wait_us(s, 1);
+  nc_put(s, s->csr, (uint8_t)(NC_CS_BASE | (in ? NC_CS_IN : 0)));
+  nc_put(s, s->count, (uint8_t)(len / NC_BLOCK));
+  while (!s->failed) {
+    /* from the drive: a DTC436 calls early, a block or more before the end, so that says nothing */
+    v = nc_cs_wait(s, NC_CS_WAIT, 0, !in, NC_BUF_US);
+    if (v < 0 || (v & NC_CS_WAIT)) break;
+    if (!in) {
+      if (k >= len) {
+        if (s->be->port_read(s->be->ctx, s->count, &left) != 0) { s->failed = 1; break; }
+        if (!left) { ok = 1; break; }
+      }
+      if (v & NC_CS_IRQ) break;
+      if (k >= len) continue;
+      for (i = 0; i < NC_BLOCK && !s->failed; ++i, ++k)
+        if (!wide) nc_put(s, s->window, out[k]);
+        else {
+          if (s->be->port_write16(s->be->ctx, s->window, (uint16_t)(out[k] | (uint16_t)out[k + 1] << 8)) != 0) s->failed = 1;
+          ++i; ++k;
+        }
+    } else {
+      for (i = 0; i < NC_BLOCK && !s->failed; ++i, ++k)
+        if (!wide) { if (s->be->port_read(s->be->ctx, s->window, &in[k]) != 0) s->failed = 1; }
+        else {
+          if (s->be->port_read16(s->be->ctx, s->window, &w) != 0) { s->failed = 1; break; }
+          in[k] = (uint8_t)w; in[k + 1] = (uint8_t)(w >> 8);
+          ++i; ++k;
+        }
+      if (k >= len) { ok = 1; break; }
+    }
+  }
+  s->through = k;
+  if (s->failed) return 2;
+  if (ok && nc_cs_wait(s, NC_CS_5380, NC_CS_5380, 0, 100000ul) >= 0) {
+    /* the 5380's own signs of the end.  All bytes went through, so a chip that lacks one is noted
+       and not waited for again; the caller compares the data */
+    if (!in && !nc_wait_for(s, NC_R_TCR, NC_TCR_SENT, NC_TCR_SENT, s->no_end & 1 ? 1000ul : NC_ACK_US)) s->no_end |= 1;
+    if (!nc_wait_for(s, NC_R_BSR, NC_BSR_END, NC_BSR_END, s->no_end & 2 ? 1000ul : NC_ACK_US)) s->no_end |= 2;
+  } else ok = 0;
+  if (!ok) {
+    for (i = 0; i < 4; ++i)                /* the counter, two that no paper names, and the index in the buffer */
+      if (s->be->port_read(s->be->ctx, (uint16_t)(s->count + i), &s->after[i]) != 0) s->failed = 1;
+    nc_put(s, s->csr, NC_CS_RESET);
+    nc_wait_us(s, 10);
+    nc_put(s, s->csr, NC_CS_BASE);
+    nc_wait_us(s, 10);
+  }
+  nc_wr(s, NC_R_MODE, 0);
+  nc_wr(s, NC_R_ICR, 0);
+  (void)nc_rd(s, NC_R_CLR);
+  if (!ok) s->buffer_fault = 1;
+  if (!ok) s->why = "the chip's buffer did not get through";
+  return ok ? 0 : 2;
+}
+
 /* `buf` takes data, `out` gives it: one of them is NULL */
+/* One read of the status can fall into a change of the bus: some lines are then old and some new.
+   With a BlueSCSI about one command in a hundred showed REQ in a phase that never was (2026-12-27).
+   Between two bytes of data the phase cannot change, so only the other reads are done twice. */
 static int nc_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *buf, const uint8_t *out, uint32_t len, uint32_t *got, uint8_t *status)
 {
-  int rc, at = 0, have = 0, last = -1;
+  int rc, at = 0, have = 0, last = -1, done = 0;
+  unsigned flaps = 0;
   uint32_t k = 0;
   uint64_t since;
   s->why = NULL;
+  s->buffer_fault = 0;
   s->bsy_after_us = s->bsy_for_us = 0;
   s->n_message_out = s->n_command = s->n_status = s->n_message_in = 0;
   s->n_data = 0;
@@ -343,14 +477,36 @@ static int nc_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *b
       break;
     }
     ph = st & NC_ST_PHASE;
+    if (ph != last || k >= len || (ph != NC_PH_DATA_IN && ph)) {
+      uint8_t again = nc_rd(s, NC_R_STAT);
+      if (s->failed) return -1;
+      if ((st ^ again) & (NC_ST_RST | NC_ST_BSY | NC_ST_REQ | NC_ST_PHASE)) {
+        if (!s->unsure++) { s->looks[0] = st; s->looks[1] = again; }
+        if (++flaps < 1000) continue;
+        s->why = "the bus does not come to rest"; rc = 2; break;
+      }
+    }
     if (ph != last) { nc_wr(s, NC_R_TCR, (uint8_t)(ph >> 2)); last = ph; }
+    if (len >= 512 && k < len && ((ph == NC_PH_DATA_IN && buf && (s->fast & ISA8888_SCSI_FAST_READ)) ||
+                                  (!ph && out && (s->fast & ISA8888_SCSI_FAST_WRITE)))) {
+      uint32_t m = len - k;
+      /* a DTC436 corrupts longer writes now and then, says Linux */
+      if (m > (buf ? 16384u : 512u)) m = buf ? 16384u : 512u;
+      m -= m % NC_BLOCK;
+      if (m) {
+        rc = nc_buffered(s, ph, buf ? buf + k : NULL, out ? out + k : NULL, m);
+        if (s->failed) return -1;
+        if (!rc) s->n_data = k += m;
+        continue;
+      }
+    }
     if (s->n_message_out > 8 || s->n_status > 8 || s->n_message_in > 64) { s->why = "the drive asks for the same thing over and over (wrong parity?)"; rc = 2; break; }
     if (ph & NC_ST_IO) {
       b = nc_rd(s, NC_R_DATA);
       if ((st & NC_ST_DBP) != (nc_odd(b) ? 0 : NC_ST_DBP)) ++s->parity_bad;
       if (ph == NC_PH_DATA_IN) { if (buf && k < len) buf[k] = b; s->n_data = ++k; }
       else if (ph == NC_PH_STATUS) { *status = b; have = 1; ++s->n_status; }
-      else if (ph == NC_PH_MSG_IN) ++s->n_message_in;
+      else if (ph == NC_PH_MSG_IN) { ++s->n_message_in; if (have && !b) done = 1; }
       else { s->why = "a bus phase that does not exist"; rc = 2; break; }
       nc_put(s, (uint16_t)(s->base + NC_R_ICR), NC_ICR_ACK);
     } else {
@@ -371,6 +527,7 @@ static int nc_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *b
     }
     nc_put(s, (uint16_t)(s->base + NC_R_ICR), 0);
   }
+  if (rc == 2) { s->at_fault[0] = nc_rd(s, NC_R_STAT); s->at_fault[1] = (uint8_t)(have | done << 1); }
   *got = k < len ? k : len;
   nc_release(s);
   if (rc == 2 && isa8888_scsi_reset(s) != 0) return -1;

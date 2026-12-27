@@ -242,10 +242,11 @@ $IsaCardNames = @{ fdc = "a floppy controller"; gus = "a PicoGUS in GUS mode (or
 # .Fitted (cards that answer, $null = not known).  $PicoGus ("gus" or "sb"): when only the
 # other one answers, a PicoGUS is switched to this mode (software\testbed\picogus_mode.ps1,
 # about 10 s: it resets every card on this ISA8888 and sets them up again).
-function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(), [scriptblock]$Say = { param($s) Write-Host $s }, [string]$Dir = $env:TEMP, [switch]$DryRun, [ValidateSet("", "gus", "sb")][string]$PicoGus = "") {
+function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(), [scriptblock]$Say = { param($s) Write-Host $s }, [string]$Dir = $env:TEMP, [switch]$DryRun, [ValidateSet("", "gus", "sb")][string]$PicoGus = "", [switch]$Scsi) {
     $ErrorActionPreference = "Continue"
     $r = [pscustomobject]@{ Ok = $false; Why = ""; Fresh = $false; Fitted = $null }
-    if ($DryRun) { $null = & $Say "> it8888ctl setup     (only if it did not run in this boot yet)"; $r.Ok = $true; $r.Fresh = $true; return $r }
+    $words = @("setup") + @(if ($Scsi) { "scsi" })      # -Scsi: port 779h in place of the PicoGUS's control port
+    if ($DryRun) { $null = & $Say "> it8888ctl $words     (only if it did not run in this boot yet)"; $r.Ok = $true; $r.Fresh = $true; return $r }
     $off = "Shut down, power off at the wall for 30 s, boot, then run this again."
     $which = $(if ($Card.Slot) { $Card.Slot } else { "$($Card.Number)" })
     # after sleep the boot is the same, but the card setup is gone: the driver knows (0.6)
@@ -259,13 +260,13 @@ function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(),
         if (-not (Select-String -Path $Ctl -SimpleMatch -Quiet "setup [plan] [pgus]")) { $r.Why = "This it8888ctl.exe has no 'setup' command yet: build and install the current driver and tools (install_rebuild_it8888vdma_signed.ps1), then a full power-off."; return $r }
         $r.Fresh = -not $again
         if ($Need -contains "pgus" -and -not (Select-String -Path $Ctl -SimpleMatch -Quiet "PICOGUS PORT: ")) { $r.Why = "This it8888ctl.exe is too old: its setup does not open the PicoGUS's control port. Rebuild the tool (docs\isa8888\testbed.md, 'PicoGUS: GUS or Sound Blaster'). Nothing was sent."; return $r }
-        $null = & $Say "> it8888ctl card=$which setup     ($(if ($again) { 'again, for a DMA channel that is off' } else { 'once per boot, for every card' }))"
+        $null = & $Say "> it8888ctl card=$which $words     ($(if ($again) { 'again, for a DMA channel that is off' } else { 'once per boot, for every card' }))"
         Set-IsaMark $Card $Boot "started"
         $exe = (Resolve-Path $Ctl).Path
         $t = New-Object System.Collections.Generic.List[string]
         Push-Location $Dir
         try {
-            & $exe "card=$which" setup 2>&1 | ForEach-Object {
+            & $exe "card=$which" @words 2>&1 | ForEach-Object {
                 $s = $(if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" })
                 $t.Add($s); $null = & $Say "    $s"
             }

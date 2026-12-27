@@ -70,6 +70,9 @@ bool ISA8888_WindowOpen(const isa8888_backend *be, unsigned port, unsigned len, 
 void ISA8888_FDC_Stop(void);
 void ISA8888_FDC_ShellReady(Section *);
 void ISA8888_FDC_AddConfig(Section_prop *secprop);
+/* isa8888_scsi.cpp: the disk on a SCSI card, a drive letter with ISASCSI.COM */
+void ISA8888_SCSI_Stop(void);
+void ISA8888_SCSI_AddConfig(Section_prop *secprop);
 
 static struct {
     isa8888_bridge *br = NULL;
@@ -1739,6 +1742,7 @@ static void isa8888_gus_close(void) {
 }
 
 static void isa8888_close_bridge(void) {
+    ISA8888_SCSI_Stop(); /* from atexit too: what waits is written now */
     isa8888_irq_close(); /* before the driver's handle goes */
     if (isamem.on) {
         isa8888_vga_flush();
@@ -2026,6 +2030,13 @@ static int cd_wr(void *, uint16_t p, uint8_t v) {
     isa8888_io_write(isa.br, p, v);
     return isa8888_is_dead(isa.br) ? 1 : 0;
 }
+/* one 16-bit cycle, for a port that is 16 bits wide (isa8888_scsi.cpp) */
+static int cd_rd16(void *, uint16_t p, uint16_t *v) {
+    return isa.br && isa8888_port_read16(isa.br, p, v) ? 0 : 1;
+}
+static int cd_wr16(void *, uint16_t p, uint16_t v) {
+    return isa.br && isa8888_port_write16(isa.br, p, v) ? 0 : 1;
+}
 static uint64_t cd_now(void *) { return isa.be.now_us(isa.be.ctx); }
 bool ISA8888_PortCalls(isa8888_backend *be, unsigned first, unsigned last) {
     if (!isa.br || isa8888_is_dead(isa.br)) return false;
@@ -2034,6 +2045,10 @@ bool ISA8888_PortCalls(isa8888_backend *be, unsigned first, unsigned last) {
     memset(be, 0, sizeof(*be));
     be->port_read = cd_rd;
     be->port_write = cd_wr;
+    if (isa.be.port_read16 && isa.be.port_write16) {
+        be->port_read16 = cd_rd16;
+        be->port_write16 = cd_wr16;
+    }
     be->now_us = cd_now;
     return true;
 }
@@ -3157,4 +3172,5 @@ void ISA8888_AddConfigSection(void) {
                       "still sees a 16-bit NE2000. auto = a Realtek RTL8019 is asked, other chips are taken for 16.");
 
     ISA8888_FDC_AddConfig(secprop);
+    ISA8888_SCSI_AddConfig(secprop);
 }

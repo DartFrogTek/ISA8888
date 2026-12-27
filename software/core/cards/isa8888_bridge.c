@@ -4856,6 +4856,28 @@ void isa8888_io_write16(isa8888_bridge *br, uint16_t port, uint16_t val) {
   isa8888_io_write(br, (uint16_t)(port + 1u), (uint8_t)(val >> 8));
 }
 
+int isa8888_port_read16(isa8888_bridge *br, uint16_t port, uint16_t *val) {
+  if (br->dead || !br->be.port_read16 || !map_pair(br, port))
+    return 0;
+  br->guest_io = 1;
+  *val = raw_read16(br, port);
+  br->guest_io = 0;
+  return !br->dead;
+}
+
+int isa8888_port_write16(isa8888_bridge *br, uint16_t port, uint16_t val) {
+  if (br->dead || !br->be.port_write16 || !map_pair(br, port))
+    return 0;
+  if (br->batching)
+    bq_flush(br);
+  if (br->batching)
+    return 0;
+  br->guest_io = 1;
+  raw_write16(br, port, val);
+  br->guest_io = 0;
+  return !br->dead;
+}
+
 void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   if (joy_is(br, port)) {
     br->guest_io = 1;

@@ -655,8 +655,10 @@ void ISA8888_FDC_Start(Section_prop *section, const char *slot, const isa8888_ba
 /* ISAFLOP.COM on Z:\SYSTEM.  Called from Add_VFiles (dosbox-x-fdc.patch), so
    it comes back each time DOSBox-X rebuilds Z: (DOS start, MOUNT, RESCAN):
    a file registered once from here was gone after the next rebuild. */
+void ISA8888_SCSI_AddVFiles(void); /* isa8888_scsi.cpp: ISASCSI.COM */
 void ISA8888_FDC_AddVFiles(void) {
     PROGRAMS_MakeFile("ISAFLOP.COM", ISAFLOP_ProgramStart, "/SYSTEM/");
+    ISA8888_SCSI_AddVFiles();
 }
 
 /* Before AUTOEXEC.BAT: the drive, if fdc automount. */

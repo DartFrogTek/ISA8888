@@ -34,15 +34,29 @@ typedef struct scsi_card {
   uint32_t blocks;
   uint8_t *disk;              /* blocks * 512 bytes that can be written; NULL = a fixed pattern, write-protected */
   int lose;                   /* a write is answered with "good" and thrown away */
+  int refuse;                 /* one write out of this many is answered with 3/0C/02, and lost (0 = never) */
   int greedy;                 /* a write asks for one byte more than it should */
   int asleep;                 /* answers nowhere until it has had its key */
   uint16_t base;              /* where it answers after that */
   int key_at;
+  int wide;                   /* a DTC436: the buffer is 16 bits wide, and a byte access loses the other half */
+  int early_irq;                  /* the 5380 calls a block before the end */
+  int drops;                  /* a transfer that goes wrong takes the chip off the bus until its next key */
+  int torn;                   /* so many looks at the end of every phase see old and new lines mixed */
+  int no_end;                 /* the 5380 gives no sign of the end */
+  int no_buf;                 /* the 128-byte buffer is never ready */
+  int buf_bad;                /* one byte of every so many through it is wrong (0 = never) */
   /* state */
   uint8_t odr, icr, mode, tcr, csr;
   int st, id, attention;
   uint8_t phase, cdb[10], key, msg, sense, asc;
   uint32_t at, n, resets, writes_seen;
+  int dma;                    /* 1 = from the drive, 2 = to it: waits for the block count */
+  int run, irq, end, sent;    /* the buffer has the bus; the 5380's calls */
+  uint8_t left, buf[128];     /* blocks still to come over the bus */
+  int tear;
+  int have;                   /* bytes in the buffer */
+  uint32_t through, touched;  /* bytes through the buffer; accesses that were not allowed */
 } scsi_card;
 
 static uint32_t sc_par(uint8_t v) { int i, k = 0; for (i = 0; i < 8; ++i) k += v >> i & 1; return k & 1 ? 0 : 1ul << 8; }
@@ -103,6 +117,7 @@ static void sc_phase(scsi_card *c, uint8_t ph, uint32_t n) { c->phase = ph; c->n
 static void sc_after(scsi_card *c)                  /* a phase is over */
 {
   uint32_t n;
+  c->tear = c->torn;
   switch (c->phase) {
     case 0x18:
       if (c->again) { sc_phase(c, 0x18, 1); return; }
@@ -112,8 +127,13 @@ static void sc_after(scsi_card *c)                  /* a phase is over */
       if (c->early) { c->st = SC_FREE; return; }
       c->key = 0;
       n = 0;
+      if (c->attention && c->cdb[0] != 0x12 && c->cdb[0] != 3) {   /* "I was reset" */
+        c->attention = 0; c->key = c->sense = 6; c->asc = 0x29;
+        sc_phase(c, 0x0C, 1);
+        return;
+      }
       switch (c->cdb[0]) {
-        case 0x00: if (c->attention) { c->attention = 0; c->key = c->sense = 6; c->asc = 0x29; } break;
+        case 0x00: break;
         case 0x03: n = 18; break;
         case 0x12: n = 36; break;
         case 0x25: n = 8; break;
@@ -127,7 +147,8 @@ static void sc_after(scsi_card *c)                  /* a phase is over */
       }
       if (n) sc_phase(c, 4, n); else sc_phase(c, 0x0C, 1);
       return;
-    case 0x00: case 0x04: sc_phase(c, 0x0C, 1); return;
+    case 0x00: if (c->refuse && c->writes_seen % (uint32_t)c->refuse == 0) { c->key = c->sense = 3; c->asc = 0x0C; } sc_phase(c, 0x0C, 1); return;
+    case 0x04: sc_phase(c, 0x0C, 1); return;
     case 0x0C: sc_phase(c, 0x1C, 1); return;
     default: c->st = SC_FREE; return;
   }
@@ -164,6 +185,43 @@ static void sc_run(scsi_card *c)
       return;
   }
 }
+/* the 53C400's buffer: a block between it and the drive, when it is its turn */
+static void sc_pump(scsi_card *c)
+{
+  int i;
+  if (!c->run || c->no_buf || c->irq) return;
+  if (!c->left) return;
+  if (c->dma == 1 ? c->have : c->have < 128) return;
+  for (i = 0; i < 128; ++i) {
+    uint8_t v;
+    if (c->st != SC_BYTE || c->phase != (c->dma == 1 ? 4 : 0) || (c->tcr & 7) != c->phase >> 2 || (c->hang_at && c->at >= (uint32_t)c->hang_at)) {
+      if (c->st != SC_BYTE || c->phase != (c->dma == 1 ? 4 : 0)) c->irq = 1;   /* another phase */
+      return;
+    }
+    v = c->dma == 1 ? sc_in(c) : c->buf[i];
+    if (c->buf_bad && ++c->through % (uint32_t)c->buf_bad == 0) v ^= 0x20;
+    if (c->dma == 1) c->buf[i] = v;
+    else if (!c->lose && sc_lba(c) + c->at / 512 < c->blocks) c->disk[(size_t)sc_lba(c) * 512u + c->at] = v;
+    if (++c->at >= c->n) sc_after(c);
+  }
+  c->have = c->dma == 1 ? 128 : 0;
+  if (!--c->left && c->dma == 2) { c->end = c->sent = 1; c->run = 0; }
+}
+/* 16 bits at the buffer's port: one access for a wide one, two for another (+8, then +9) */
+static uint8_t sc_read(scsi_card *c, int off);
+static void sc_write(scsi_card *c, int off, uint8_t v);
+static uint16_t sc_read16(scsi_card *c, int off)
+{
+  uint8_t a;
+  if (c->wide && off == 8 && c->have >= 2) { a = c->buf[128 - c->have]; --c->have; return (uint16_t)(a | (uint16_t)sc_read(c, -1) << 8); }
+  a = sc_read(c, off);
+  return (uint16_t)(a | (uint16_t)sc_read(c, off + 1) << 8);
+}
+static void sc_write16(scsi_card *c, int off, uint16_t v)
+{
+  if (c->wide && off == 8) { sc_write(c, -1, (uint8_t)v); sc_write(c, -1, (uint8_t)(v >> 8)); return; }
+  sc_write(c, off, (uint8_t)v); sc_write(c, off + 1, (uint8_t)(v >> 8));
+}
 /* a write anywhere, `port` with the 11 address bits of the card */
 static void sc_key(scsi_card *c, uint16_t port, uint8_t v)
 {
@@ -178,12 +236,26 @@ static void sc_key(scsi_card *c, uint16_t port, uint8_t v)
 static void sc_write(scsi_card *c, int off, uint8_t v)
 {
   int r = c->plain400 ? off - 8 : off;
-  if (off == (c->plain400 ? 0 : 9)) { c->csr = v & 0x7F; return; }
+  if (off == (c->plain400 ? 0 : 9)) { c->csr = v & 0x7F; if ((v & 0x80) && c->run && c->drops) c->asleep = 1; if (v & 0x80) c->run = c->have = c->irq = 0; return; }
+  if (off == (c->plain400 ? 1 : 10)) {
+    c->left = v; c->have = 0;
+    if ((c->mode & 2) && c->dma && (c->dma == 1) == !!(c->csr & 0x40)) c->run = 1; else ++c->touched;
+    return;
+  }
+  if (off == (c->plain400 ? 4 : 8) || off == -1) {
+    if (!c->run || c->dma != 2 || c->have >= 128) ++c->touched; else c->buf[c->have++] = v;
+    if (c->wide && off == 8 && c->have < 128) c->buf[c->have++] = 0xFF;
+    return;
+  }
+  if (r < 0 || r > 7) return;
+  if (c->run) { ++c->touched; return; }
   switch (r) {
     case 0: c->odr = v; break;
     case 1: c->icr = v; break;
-    case 2: c->mode = v; break;
+    case 2: c->mode = v; if (!(v & 2)) c->dma = c->end = c->sent = 0; break;
     case 3: c->tcr = v & 0x0F; break;
+    case 5: if ((c->mode & 2) && (c->icr & 1)) c->dma = 2; return;
+    case 7: if (c->mode & 2) c->dma = 1; return;
     default: return;
   }
   sc_run(c);
@@ -192,18 +264,36 @@ static uint8_t sc_read(scsi_card *c, int off)
 {
   int r = c->plain400 ? off - 8 : off;
   uint32_t b;
-  if (off == (c->plain400 ? 0 : 9)) return c->csr;
+  if (off == (c->plain400 ? 0 : 9)) {
+    uint8_t v = (uint8_t)((c->csr & 0x50) | (c->run ? 0 : 0x80));
+    sc_pump(c);
+    if (!c->run || (c->dma == 1 ? !c->have : c->have >= 128)) v |= 4;
+    if (c->dma == 2 && (c->end || (c->run && c->have < 128))) v &= (uint8_t)~4;
+    return (uint8_t)(v | (c->irq || c->end || (c->early_irq && c->run && c->dma == 1 && c->left <= 1) ? 1 : 0));
+  }
+  if (off == (c->plain400 ? 1 : 10)) return c->left;
+  if (off == (c->plain400 ? 4 : 8) || off == -1) {
+    uint8_t v = 0xFF;
+    if (!c->run || c->dma != 1 || !c->have) { if (c->mode & 2) ++c->touched; return 0; }
+    v = c->buf[128 - c->have];
+    if (c->wide && off == 8 && c->have > 1) --c->have;
+    if (!--c->have && !c->left) { c->run = 0; c->end = 1; }
+    return v;
+  }
+  if (r < 0 || r > 7) return 0;
+  if (c->run) { ++c->touched; return 0xFF; }
   sc_run(c);
   b = sc_bus(c);
+  if (r == 4 && c->tear && !(c->icr & 0x8C)) { --c->tear; return 0x60; }   /* BSY and REQ, in no phase */
   if (r == 4 && c->spikes && ++c->looks % (uint32_t)c->spikes == 0) b |= SC_BSY;
   switch (r) {
     case 0: case 6: return (uint8_t)b;
     case 1: return (uint8_t)((c->icr & 0x9F) | (c->mode & 1 ? 0x40 : 0));
     case 2: return c->mode;
-    case 3: return c->tcr;
+    case 3: return (uint8_t)(c->tcr | (c->sent ? 0x80 : 0));
     case 4: return (uint8_t)((b & SC_RST ? 0x80 : 0) | (b & SC_BSY ? 0x40 : 0) | (b & SC_REQ ? 0x20 : 0) | (b & SC_MSG ? 0x10 : 0) |
                              (b & SC_CD ? 8 : 0) | (b & SC_IO ? 4 : 0) | (b & SC_SEL ? 2 : 0) | (b >> 8 & 1));
-    case 5: return (uint8_t)((b & SC_ATN ? 2 : 0) | (b & SC_ACK ? 1 : 0));
+    case 5: return (uint8_t)((c->end && !c->no_end ? 0x80 : 0) | (b & SC_ATN ? 2 : 0) | (b & SC_ACK ? 1 : 0));
     case 7: return 0;
     default: return 0;
   }

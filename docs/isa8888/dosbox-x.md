@@ -32,6 +32,7 @@ It checks out DOSBox-X at the pinned commit as the submodule `software/emulators
 | `dev_sb.ps1` | the same, with a game of your own | `.\dev_sb.ps1 -Dir C:\GAMES\X -Run X.EXE`; `-Cd` adds [the CD-ROM drive](#the-cd-rom-drive) |
 | `dev_sb.ps1` | Sound Blaster 16 CT2230 ([setup](testbed.md#a-sound-blaster-16-ct2230)) | `.\dev_sb.ps1 -Card sb16-ct2230 -CardOpl` |
 | `dev_sb.ps1` | Sound Blaster 16 CT4170, Plug and Play ([setup](testbed.md#a-plug-and-play-sound-blaster-16-ct4170)) | `.\dev_sb.ps1 -Card sb16-ct4170 -CardOpl` |
+| `dev_scsi.ps1` | the disk on a SCSI card as C: ([more](#a-disk-on-a-scsi-card)) | `.\dev_scsi.ps1 -Format` |
 | `dev_pgus.ps1` | PicoGUS in its other modes ([more](#the-other-parts-of-a-picogus)) | `.\dev_pgus.ps1 adlib -Joy` |
 | `dev_ne2k.ps1` | NE2000 | `.\dev_ne2k.ps1` |
 | `run_test.ps1` | any card and program profile | `.\run_test.ps1 -Program doom -Card sb20-picogus` |
@@ -287,6 +288,28 @@ Added 2026-12-27. The test disc passed on the M93p that day: 4 MB at 165 KB/s, n
 - The `usb` mode has no sound card, so a game's other sound is the PC speaker (`-Speaker`) or MIDI. The `sb` mode has the drive and a Sound Blaster: use `dev_sb.ps1 -Cd` for it. The sound goes on while the disc is read.
 - After a change of discs the next look at the drive shows the new one. DOSBox-X's `DIR` prints the old label once more.
 - In a conf file: `250-253` in `ports`, and `imgmount d ISA8888-CD -t iso`. No CD driver is needed in DOSBox-X's DOS.
+
+## A disk on a SCSI card
+
+Passed on the M93p on 2026-12-27 with a BlueSCSI v2: it made the partition and copied 21 MB to it, all read back and compared, reading at 317 KB/s and writing with the comparison at 113 KB/s. The BlueSCSI refused three writes (3/0C/02, a bad transfer to its own SD card) and took them when they were sent again. If yours refuses many, try another SD card. The disk on a UMAX UDS-IS11 (a BlueSCSI, or a real SCSI hard disk) becomes C: for DOS programs. Test the card first with [`scsi-test`](testbed.md#a-scsi-card).
+
+| Command | What it does |
+| --- | --- |
+| `.\dev_scsi.ps1 -Format` | a blank disk: makes one DOS partition (FAT16, at most 2 GB), then the disk is C: |
+| `.\dev_scsi.ps1` | C: is the disk |
+| `.\dev_scsi.ps1 -Dir C:\GAMES\KEEN -CopyTo KEEN` | copies that folder of this PC to `C:\KEEN` on the disk |
+| `.\dev_scsi.ps1 -Run KEEN\KEEN4E` | starts a program on the disk |
+| `.\dev_scsi.ps1 -ReadOnly` | nothing is written to the disk |
+
+- The script needs a boot with `it8888ctl setup scsi`, and runs that itself after a power-off. In a boot with the normal `setup`, power off first.
+- A disk with anything in its first 64 KB is not formatted.
+- What DOS writes is on the disk within half a second, and is read back and compared. Close the DOSBox-X window before you switch the disk off.
+- A write that the disk refuses is sent again, up to four times. If it is still refused, nothing more is written, and the script says FAIL. A file copy that stopped there leaves the disk's file table incomplete: start again with a blank image (`fsutil file createnew`, see [the test](testbed.md#a-scsi-card)) and `-Format`.
+- The card's fast mode is tried at every start, 16 bits at a time first. For that the card has to be in the ISA8888's own 16-bit slot, not on the backplane. When `scsi-test` says `FAST MODE: none`, the script leaves it out. If a byte is wrong in it, the rest goes by hand, about four times slower. Linux limits writes on this chip because some of them corrupt longer ones, so writes go out 512 bytes at a time here too. `-Slow` does all of it by hand.
+- DOSBox-X waits for the card. A DOS program's interrupts get their time after every 4 KB, so its sound goes on.
+- Sound is DOSBox-X's own Sound Blaster, on Windows' sound output.
+- In DOSBox-X, `ISASCSI /?` has the rest: another disk on the cable, read only, what was read and written.
+- In a conf file: `1340-134f:8340,1379:8379,1779:8779` in `ports`, `scsi port=1340`, `scsi wake=1779`, and `isascsi c`. The card must be awake: `it8888ctl scsi-test` wakes it, once per boot. With `scsi wake`, DOSBox-X wakes it again if it hangs in the fast mode.
 
 ## PicoGUS uploads while the game runs
 

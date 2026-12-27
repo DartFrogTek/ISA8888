@@ -437,8 +437,11 @@ static int fk_multi(uint16_t port, uint8_t *v, int write) {
 /* IT8888_FAKE_SCSI=<ISA port in hex>: a UDS-IS11 (core tests/scsi_card.h).  IT8888_FAKE_SCSI_SLEEPS=1:
    it wants its key at 779h first.  IT8888_FAKE_SCSI_DRIVES=<bits>:
    the IDs with a drive, in hex; IT8888_FAKE_SCSI_SPIKES=<n>: BSY on at one look in n; IT8888_FAKE_SCSI_HELD, _JOINED and _CUT: lines, in hex.
-   IT8888_FAKE_SCSI_DISK=blank: 100 MB that can be written; "used": not blank; "loses": forgets what is written. */
-static int fk_scsi(uint16_t port, uint8_t *v, int write) {
+   IT8888_FAKE_SCSI_DISK=blank: 100 MB that can be written; "used": not blank; "loses": forgets what is written.
+   IT8888_FAKE_SCSI_BUF=none: its fast mode never works; <n>: one byte in n is wrong there.
+   IT8888_FAKE_SCSI_WIDE=1: a DTC436: its buffer is 16 bits wide, and a fault takes it off the bus until its next key.
+   IT8888_FAKE_SCSI_NOEND=1: the chip never says "end of DMA". */
+static int fk_scsi_w(uint16_t port, uint32_t *v, int width, int write) {
   static scsi_card c;
   static int on;
   const char *e = getenv("IT8888_FAKE_SCSI"), *x;
@@ -454,15 +457,20 @@ static int fk_scsi(uint16_t port, uint8_t *v, int write) {
       c.lose = !strcmp(x, "loses");
     }
     if ((x = getenv("IT8888_FAKE_SCSI_DRIVES")) != NULL) c.drives = (uint8_t)strtoul(x, NULL, 16);
+    if (getenv("IT8888_FAKE_SCSI_WIDE")) c.wide = c.early_irq = c.drops = 1;
+    if (getenv("IT8888_FAKE_SCSI_TORN")) c.torn = 1;
+    if ((x = getenv("IT8888_FAKE_SCSI_REFUSE")) != NULL) c.refuse = atoi(x);
+    if (getenv("IT8888_FAKE_SCSI_NOEND")) c.no_end = 1;
+    if ((x = getenv("IT8888_FAKE_SCSI_BUF")) != NULL) { c.no_buf = !strcmp(x, "none"); c.buf_bad = atoi(x); }
     if ((x = getenv("IT8888_FAKE_SCSI_HELD")) != NULL) c.held = (uint32_t)strtoul(x, NULL, 16);
     if ((x = getenv("IT8888_FAKE_SCSI_SPIKES")) != NULL) c.spikes = atoi(x);
     if ((x = getenv("IT8888_FAKE_SCSI_CUT")) != NULL) c.cut = (uint32_t)strtoul(x, NULL, 16);
     if ((x = getenv("IT8888_FAKE_SCSI_JOINED")) != NULL) c.joined = (uint32_t)strtoul(x, NULL, 16);
   }
-  if (write) sc_key(&c, port & 0x7FFu, *v);
+  if (write) sc_key(&c, port & 0x7FFu, (uint8_t)*v);
   if (k > 31 || c.asleep) return 0;
-  if (write) { if (k < 16) sc_write(&c, (int)k, *v); }
-  else *v = k < 16 ? sc_read(&c, (int)k) : 0xFF;
+  if (write) { if (k < 16) { if (width == 2) sc_write16(&c, (int)k, (uint16_t)*v); else sc_write(&c, (int)k, (uint8_t)*v); } }
+  else *v = k < 16 ? width == 2 ? sc_read16(&c, (int)k) : sc_read(&c, (int)k) : 0xFFFF;
   return 1;
 }
 /* IT8888_FAKE_MODEM=<ISA port in hex>: a serial port with a modem that answers AT commands.
@@ -733,7 +741,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       int ide = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); if (!(ide = fk_ide(a.Port, &w, a.Width, 0)) && !fk_multi(a.Port, &v, 0) && !fk_scsi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); if (!(ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0)) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);
@@ -747,7 +755,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       IT8888_PORT_ACCESS a = *(IT8888_PORT_ACCESS *)in;
       double t0 = fk_ms();
       uint8_t v;
-      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_ide(a.Port, &a.Value, a.Width, 1) && !fk_multi(a.Port, &v, 1) && !fk_scsi(a.Port, &v, 1) && !fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pc(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
+      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_ide(a.Port, &a.Value, a.Width, 1) && !fk_multi(a.Port, &v, 1) && !fk_scsi_w(a.Port, &a.Value, a.Width, 1) && !fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pc(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
       fk_acc(t0, IT8888_ACC_PORT_WRITE, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 1);

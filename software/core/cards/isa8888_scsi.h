@@ -13,10 +13,12 @@
  * it.  It has 11 address lines, so its base cannot be where the setup puts
  * 280h-2FFh (680h higher, with A10 on).
  *
- * Port I/O only, a byte at a time by hand: no DMA, no interrupt.  Data goes to a
- * drive through isa8888_scsi_write alone: after isa8888_scsi_cmd a drive that asks
- * for some gets a bus reset.  A read follows every write before a call returns
- * (rule 6).  No allocation, no globals; builds as 16-bit DOS code.
+ * Port I/O only: no DMA, no interrupt.  By hand every byte takes about five
+ * accesses; through the 53C400's own 128-byte buffer (`fast`; Linux calls it
+ * pseudo-DMA) it takes one, or one for two bytes.  Data goes to a drive through isa8888_scsi_write alone:
+ * after isa8888_scsi_cmd a drive that asks for some gets a bus reset.  A read
+ * follows every write before a call returns (rule 6).  No allocation, no globals;
+ * builds as 16-bit DOS code.
  */
 #ifndef ISA8888_SCSI_H
 #define ISA8888_SCSI_H
@@ -37,14 +39,37 @@ const char *isa8888_scsi_line_name(int line);
 /* its pin on the 50-pin connector */
 int isa8888_scsi_line_pin(int line);
 
+#define ISA8888_SCSI_FAST_READ 1
+#define ISA8888_SCSI_FAST_WRITE 2
+/* how the buffer is used: without a bit, 16 bits at a time (if the backend can), as a DTC436 needs */
+#define ISA8888_SCSI_BYTES 1        /* a byte at a time: a 53C400(A), an 8-bit slot */
+#define ISA8888_SCSI_RESET_FIRST 2  /* the buffer's logic starts from its reset each time */
+#define ISA8888_SCSI_SEEN 24
+
 typedef struct isa8888_scsi {
   const isa8888_backend *be;
   uint16_t base;           /* host port of the 5380's registers */
   uint16_t csr;            /* host port of the 53C400's control register */
+  uint16_t count, window;  /* its block counter and its buffer */
   int plain400;            /* 1 = the 53C400's layout */
   int failed;              /* an access failed: nothing more is sent */
   const char *why;         /* what went wrong in the last command */
   unsigned long parity_bad; /* bytes from a drive with the wrong parity */
+  int fast;                /* set it: ISA8888_SCSI_FAST_*, for data of 512 bytes and more.  The command
+                              must be one that moves exactly `len` bytes.  Off after open. */
+  int how;                 /* set it: the bits above */
+  /* the last transfer through the buffer: the status as it changed, the bus status (registers 4
+     and 5) before it, the count and the three registers after it when it failed, and the bytes moved */
+  struct { uint8_t v; uint32_t at_us, times; } seen[ISA8888_SCSI_SEEN];
+  int n_seen;
+  uint8_t before[2], after[4];
+  uint32_t through;
+  int buffer_fault;        /* the last command failed in the buffer, not on the bus */
+  unsigned long unsure;    /* times the bus status differed between two looks in a row, and the first such pair */
+  uint8_t looks[2];
+  uint8_t at_fault[2];     /* the last fault: the bus status after it; 1 = the drive's status was there, 2 = "complete" too */
+  int no_end;              /* signs of the end that the chip did not give: 1 = last byte sent, 2 = end of DMA */
+  uint64_t t0;
   int no_identify;         /* set it: select without ATN, as before SCSI-2: no message goes out */
   /* bytes of each phase in the last command, to say how far it came */
   unsigned n_message_out, n_command, n_status, n_message_in;

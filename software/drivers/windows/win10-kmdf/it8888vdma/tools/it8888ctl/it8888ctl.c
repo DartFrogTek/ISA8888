@@ -9268,8 +9268,116 @@ static void sc_far(const isa8888_scsi *s) {
          s->n_message_out == 1 ? "" : "s", s->n_command, (unsigned long)s->n_data, s->n_status, s->n_message_in);
 }
 static uint32_t sc_be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
-/* one drive: 0 = read well, 1 = not, -1 = stopped */
-static int sc_drive_test(isa8888_scsi *s, int id, const uint8_t *inq) {
+static int ide_rd16(void *c, uint16_t port, uint16_t *v) {
+  IT8888_PORT_ACCESS a;
+  DWORD r;
+  memset(&a, 0, sizeof(a));
+  a.Port = port; a.Width = 2;
+  if (!ioctl((HANDLE)c, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a), &r)) return 1;
+  *v = (uint16_t)a.Value;
+  return 0;
+}
+static int ide_wr16(void *c, uint16_t port, uint16_t v) {
+  IT8888_PORT_ACCESS a;
+  DWORD r;
+  memset(&a, 0, sizeof(a));
+  a.Port = port; a.Width = 2; a.Value = v;
+  return ioctl((HANDLE)c, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r) ? 0 : 1;
+}
+static uint16_t sc_wake_at, sc_379_at, sc_isa, sc_host;   /* for the key, 0 = its port is closed */
+/* a bus reset is the drive's answer to the next command: take it here.  0 = the drive is ready,
+   1 = it is not, -1 = stopped */
+static int sc_after_reset(isa8888_scsi *s, int id) {
+  static const uint8_t tur[6] = {0}, sense[6] = {3, 0, 0, 0, 18, 0};
+  uint8_t st = 0xFF, a[18];
+  uint32_t got;
+  int k, rc = 1;
+  for (k = 0; k < 12; ++k) {
+    if ((rc = isa8888_scsi_cmd(s, id, tur, 6, a, 0, &got, &st)) < 0) return -1;
+    if (!rc && !st) return 0;
+    if (!rc && st == 2 && isa8888_scsi_cmd(s, id, sense, 6, a, 18, &got, &st) < 0) return -1;
+    if (k > 1) Sleep(250);
+  }
+  return 1;
+}
+/* After a fault in the fast mode: is the chip still there?  A DTC436 that hangs is off the bus until
+   it gets its key again.  0 = chip and drive are ready, 1 = not, -1 = stopped */
+static int sc_recover(isa8888_scsi *s, int id) {
+  const isa8888_scsi old = *s;
+  const isa8888_backend *be = s->be;
+  int rc = isa8888_scsi_open(s, be, sc_host), woken = 0;
+  if (rc == 1 && sc_wake_at) {
+    woken = 1;
+    if (isa8888_scsi_wake(be, sc_wake_at, sc_379_at, sc_isa, sc_host) < 0) return -1;
+    rc = isa8888_scsi_open(s, be, sc_host);
+  }
+  if (rc < 0) return -1;
+  s->parity_bad = old.parity_bad; s->blips = old.blips; s->no_identify = old.no_identify; s->how = old.how; s->no_end = old.no_end;
+  if (rc) { puts("    the chip does not answer any more, not after its key either"); return 1; }
+  if (isa8888_scsi_reset(s) != 0) return -1;
+  rc = sc_after_reset(s, id);
+  if (rc < 0) return -1;
+  printf("    after that: the chip %s, the drive %s\n", woken ? "was off the bus and is back after its key" : "still answers", rc ? "is NOT ready" : "is ready");
+  return rc;
+}
+/* what the chip said, for a fast transfer that did not end */
+static void sc_story(const isa8888_scsi *s) {
+  int i;
+  printf("    bus before: %02X/%02X; %lu bytes moved; the chip's status:", s->before[0], s->before[1], (unsigned long)s->through);
+  for (i = 0; i < s->n_seen; ++i) printf(" %02X x%lu (%lu us)", s->seen[i].v, (unsigned long)s->seen[i].times, (unsigned long)s->seen[i].at_us);
+  printf("; bus after: %02X/%d", s->at_fault[0], s->at_fault[1]);
+  printf("; then %02X %02X %02X %02X\n", s->after[0], s->after[1], s->after[2], s->after[3]);
+}
+static const char *sc_fast_name(int fast) {
+  return fast == 3 ? "reading and writing" : fast == ISA8888_SCSI_FAST_READ ? "reading" : fast ? "writing" : "none";
+}
+/* `n` commands for one block each, over the 128 blocks from `lba` that hold `w`: DOS sends many
+   small ones, and what goes wrong at the end of a command does not show in a few big ones.
+   With `out` it writes them, changing `w`.  0 = all right, 1 = not, -1 = stopped */
+static int sc_small_test(isa8888_scsi *s, int id, uint32_t lba, uint8_t *w, int n, int fast, int out) {
+  static const uint8_t sense[6] = {3, 0, 0, 0, 18, 0};
+  uint8_t c[10] = {0}, st, a[512];
+  uint32_t got, i, wrong = 0, faults = 0, refused = 0;   /* refused: the drive said why, and is asked again */
+  uint64_t t = su_now_us(NULL);
+  int k, rc, said = 0;
+  s->unsure = 0;
+  for (k = 0; k < n && faults < 20; ++k) {
+    const uint32_t at = (uint32_t)(k * 37) & 127u;
+    uint8_t *d = w + at * 512u;
+    if (out) for (i = 0; i < 512; ++i) d[i] = (uint8_t)(d[i] * 5 + k * 2 + 1);
+    c[0] = out ? 0x2A : 0x28;
+    c[2] = (uint8_t)((lba + at) >> 24); c[3] = (uint8_t)((lba + at) >> 16); c[4] = (uint8_t)((lba + at) >> 8); c[5] = (uint8_t)(lba + at);
+    c[8] = 1;
+    st = 0xFF; got = 0;
+    s->fast = fast;
+    rc = out ? isa8888_scsi_write(s, id, c, 10, d, 512, &got, &st) : isa8888_scsi_cmd(s, id, c, 10, a, 512, &got, &st);
+    s->fast = 0;
+    if (rc < 0) return -1;
+    if (!rc && !st && got == 512) { if (!out) for (i = 0; i < 512; ++i) wrong += a[i] != d[i]; continue; }
+    ++faults;
+    if (!rc) ++refused;
+    if (said++ < 5) printf("    number %d, block %lu: %s after %lu bytes, status %02X, bus %02X/%d\n", k + 1, (unsigned long)(lba + at),
+                           rc && s->why ? s->why : rc ? "the drive does not answer" : "refused", (unsigned long)got, st, s->at_fault[0], s->at_fault[1]);
+    if (!rc && st == 2) {
+      if ((rc = isa8888_scsi_cmd(s, id, sense, 6, a, 18, &got, &st)) < 0) return -1;
+      if (!rc && !st && got >= 14 && said < 6) printf("    the drive says: sense %X/%02X/%02X\n", a[2] & 15, a[12], a[13]);
+    }
+    if (rc) { const unsigned long u = s->unsure; if ((rc = sc_recover(s, id)) != 0) return rc; s->unsure = u; }
+    if (out) for (i = 0; i < 512; ++i) d[i] = (uint8_t)((d[i] - k * 2 - 1) * 205);
+    --k;                                          /* the same block again, so that `w` is what is there */
+  }
+  t = su_now_us(NULL) - t;
+  printf("  %d small %s, %s: %lu faults, ", k, out ? "writes" : "reads", fast ? "fast" : "by hand", (unsigned long)faults);
+  if (!out) printf("%lu wrong bytes, ", (unsigned long)wrong);
+  printf("%lu.%lu ms each", (unsigned long)(k ? t / 1000u / (unsigned)k : 0), (unsigned long)(k ? t / 100u / (unsigned)k % 10u : 0));
+  if (s->unsure) printf("; %lu looks fell into a change of the bus (%02X, then %02X)", s->unsure, s->looks[0], s->looks[1]);
+  putchar('\n');
+  if (refused) printf("    %lu times the drive refused and took it when asked again: its own memory (an SD card?), not the bus\n", (unsigned long)refused);
+  return faults - refused || wrong || refused > 4;
+}
+/* one drive: 0 = read well, 1 = not, -1 = stopped.  *fast: 0 = the fast mode was
+   tried and does not work, ISA8888_SCSI_FAST_READ = it does */
+static int sc_drive_test(isa8888_scsi *s, int id, const uint8_t *inq, int *fast) {
   static uint8_t a[65536], b[65536];
   static const char *const kind[8] = {"disk", "tape", "printer", "processor", "WORM", "CD-ROM", "scanner", "optical disk"};
   static const uint8_t tur[6] = {0}, sense[6] = {3, 0, 0, 0, 18, 0}, cap[10] = {0x25};
@@ -9319,7 +9427,45 @@ static int sc_drive_test(isa8888_scsi *s, int id, const uint8_t *inq) {
   if (diff) printf("%lu bytes differ\n", (unsigned long)diff);
   else puts(i == n * size ? "all zero (an empty disk)" : a[510] == 0x55 && a[511] == 0xAA ? "it starts with a PC boot sector" :
             a[0] == 'E' && a[1] == 'R' ? "it starts with a Macintosh partition map" : "no known start");
-  return diff != 0;
+  if (diff || n * size < 512) return diff != 0;
+  /* once more through the chip's own buffer; if that does not work, the drive is as good as before */
+  {
+    static const struct { int how; const char *name; } way[4] = {
+      {0, "16 bits at a time"}, {ISA8888_SCSI_RESET_FIRST, "16 bits, from its reset"},
+      {ISA8888_SCSI_BYTES, "a byte at a time"}, {ISA8888_SCSI_BYTES | ISA8888_SCSI_RESET_FIRST, "a byte, from its reset"} };
+    int w;
+    uint32_t m;
+    *fast = 0;
+    for (w = 0; w < 4 && !*fast; ++w)
+      for (m = w ? n : 1u; ; m = n) {               /* one block first, then all of them */
+        memset(b, 0xA5, sizeof(b));
+        rd[7] = (uint8_t)(m >> 8); rd[8] = (uint8_t)m;
+        s->how = way[w].how;
+        s->fast = m * size >= 512 ? ISA8888_SCSI_FAST_READ : 0;
+        t = su_now_us(NULL);
+        rc = isa8888_scsi_cmd(s, id, rd, 10, b, m * size, &got, &st);
+        t = su_now_us(NULL) - t;
+        s->fast = 0;
+        if (rc < 0) return -1;
+        for (i = 0, diff = 0; i < m * size; ++i) diff += a[i] != b[i];
+        printf("  fast reading, %s, %lu block%s: ", way[w].name, (unsigned long)m, m == 1 ? "" : "s");
+        if (rc || st || got != m * size) {
+          printf("%s, status %02X\n", rc && s->why ? s->why : "stopped", st);
+          sc_story(s);
+          if ((rc = sc_recover(s, id)) != 0) return rc;
+          break;
+        }
+        printf("%lu KB/s, %s\n", (unsigned long)(t ? (uint64_t)got * 1000u / t : 0), diff ? "but NOT the same bytes" : "the same bytes");
+        if (diff) {
+          for (i = 0; i < m * size && a[i] == b[i]; ++i) { }
+          printf("    %lu bytes differ, the first at %lu: %02X, by hand %02X\n", (unsigned long)diff, (unsigned long)i, b[i], a[i]);
+          break;
+        }
+        if (m == n) { *fast = ISA8888_SCSI_FAST_READ; break; }
+      }
+    if (!*fast) s->how = 0;
+  }
+  return size == 512 && n == 128 ? sc_small_test(s, id, 0, a, 500, *fast, 0) : 0;
 }
 /* 64 KB there or back: 0 = done, 1 = not (said why), -1 = stopped */
 static int sc_block64(isa8888_scsi *s, int id, uint32_t lba, uint8_t *in, const uint8_t *out, const char *what) {
@@ -9340,14 +9486,48 @@ static int sc_block64(isa8888_scsi *s, int id, uint32_t lba, uint8_t *in, const 
       if ((rc = isa8888_scsi_cmd(s, id, sense, 6, a, 18, &got, &st)) < 0) return -1;
       if (!rc && !st && got >= 14) printf("  the drive says: sense %X/%02X/%02X%s\n", a[2] & 15, a[12], a[13], (a[2] & 15) == 7 ? " (write-protected)" : "");
     }
+    if (rc == 2) {
+      if (s->fast) sc_story(s);
+      if (sc_recover(s, id) < 0) return -1;
+    }
     return 1;
   }
   printf("  %s 64 KB at block %lu: %lu KB/s\n", what, (unsigned long)lba, (unsigned long)(t ? 65536000ull / t : 0));
   return 0;
 }
+/* The same two places through the chip's own buffer, both ways, while the pattern `w` is there.
+   *fast = what works.  0, or -1 = stopped */
+static int sc_fast_test(isa8888_scsi *s, int id, const uint32_t at[2], uint8_t w[2][65536], uint8_t *r, int *fast) {
+  uint32_t i, wrong, total = 0, first = 0;
+  int k, rc, round, ok = 1;
+  for (round = 0; round < 5 && ok; ++round)       /* the first reads what is there, the others write first */
+    for (k = 0; k < 2 && ok; ++k) {
+      if (round) {
+        for (i = 0; i < 65536; ++i) w[k][i] = (uint8_t)(w[k][i] * 5 + round * 2 + 1);
+        s->fast = ISA8888_SCSI_FAST_WRITE;
+        rc = sc_block64(s, id, at[k], NULL, w[k], "fast writing");
+        s->fast = 0;
+        if (rc < 0) return -1;
+        if (rc) { ok = 0; break; }
+      }
+      s->fast = *fast & ISA8888_SCSI_FAST_READ;
+      rc = sc_block64(s, id, at[k], r, NULL, s->fast ? "fast reading" : "reading back");
+      s->fast = 0;
+      if (rc < 0) return -1;
+      if (rc && !round) { *fast = 0; continue; }
+      if (rc) { ok = 0; break; }
+      for (i = 0, wrong = 0; i < 65536; ++i)
+        if (r[i] != w[k][i]) { if (!wrong++) first = i; }
+      if (wrong) printf("  NOT the same: %lu of 65536 bytes, the first at %lu: wrote %02X, read %02X\n", (unsigned long)wrong, (unsigned long)first, w[k][first], r[first]);
+      if (!round) { if (wrong) *fast = 0; }
+      else { total += wrong; if (wrong) ok = 0; }
+    }
+  if (ok && !total) { *fast |= ISA8888_SCSI_FAST_WRITE; puts("  fast writing: 512 KB, all the same as written"); }
+  return 0;
+}
 /* Writes 64 KB in two places of a blank disk, reads both back, and puts the zeros back.
    0 = all right, 1 = a fault, 2 = not started: nothing written, -1 = stopped */
-static int sc_write_test(isa8888_scsi *s, int id) {
+static int sc_write_test(isa8888_scsi *s, int id, int *fast) {
   static uint8_t w[2][65536], r[65536];
   static const uint8_t cap[10] = {0x25};
   uint8_t st = 0xFF;
@@ -9355,7 +9535,8 @@ static int sc_write_test(isa8888_scsi *s, int id) {
   int k, rc, pass, bad = 0;
   if ((rc = isa8888_scsi_cmd(s, id, cap, 10, r, 8, &got, &st)) < 0) return -1;
   last = sc_be32(r);
-  if (rc || st || got < 8 || sc_be32(r + 4) != 512 || last < 4096 || last == 0xFFFFFFFFu) { puts("  no write test: it needs 512-byte blocks and 2 MB or more"); return 2; }
+  if (rc || st || got < 8) { printf("  no write test: the drive does not say its size (%s, status %02X)\n", rc && s->why ? s->why : rc ? "no answer" : "refused", st); return 2; }
+  if (sc_be32(r + 4) != 512 || last < 4096 || last == 0xFFFFFFFFu) { puts("  no write test: it needs 512-byte blocks and 2 MB or more"); return 2; }
   at[0] = 2048; at[1] = last - 127u;
   printf("write test on ID %d, blocks %lu-%lu and %lu-%lu:\n", id, (unsigned long)at[0], (unsigned long)at[0] + 127, (unsigned long)at[1], (unsigned long)last);
   for (k = 0; k < 3; ++k) {                       /* block 0 too: a disk in use has something there */
@@ -9369,7 +9550,16 @@ static int sc_write_test(isa8888_scsi *s, int id) {
       w[k][i] = (uint8_t)(i * 7 + (i >> 8) + lba * 13 + (lba >> 8) * 5 + 1);
     }
   for (pass = 0; pass < 2; ++pass) {              /* the pattern, then the zeros again */
-    if (pass) memset(w, 0, sizeof(w));
+    if (pass) {
+      if (!bad && sc_fast_test(s, id, at, w, r, fast) < 0) return -1;
+      if (!bad) {                                 /* as DOS writes: a sector here, a sector there */
+        if ((rc = sc_small_test(s, id, at[0], w[0], 1000, *fast & ISA8888_SCSI_FAST_WRITE, 1)) < 0) return -1;
+        bad |= rc;
+        if ((rc = sc_small_test(s, id, at[0], w[0], 1000, *fast & ISA8888_SCSI_FAST_READ, 0)) < 0) return -1;
+        bad |= rc;
+      }
+      memset(w, 0, sizeof(w));
+    }
     for (k = 0; k < 2; ++k)
       if ((rc = sc_block64(s, id, at[k], NULL, w[k], pass ? "zeros again," : "writing")) != 0) { if (rc < 0) return -1; bad = 1; }
     for (k = 0; k < 2; ++k) {
@@ -9396,18 +9586,19 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
   long looks, bad;
   int noisy = 0;
   uint8_t d[36], st, v;
-  int i, k, rc = 1, open = 0, found = 0, poor = 0, turn, mute = 0, wid = -1, wrote = -2, usage = 0;
+  int i, k, rc = 1, open = 0, found = 0, poor = 0, turn, mute = 0, wid = -1, wrote = -2, usage = 0, fast = -1, f;
   for (i = 2; i < ac; ++i) {
     if (!strncmp(av[i], "write=", 6) && av[i][6] >= '0' && av[i][6] <= '6' && !av[i][7]) wid = av[i][6] - '0';
     else if (port || (port = u32(av[i])) < 0x200 || port > 0x3E0 || (port & 15)) usage = 1;
   }
   if (usage) {
     puts("scsi-test [port] [write=<ID>]   a SCSI card with an NCR 5380 inside (UMAX UDS-IS11, chip DTCT-436): the chip, each line of its\n"
-         "  SCSI bus, then every drive on the cable: its name, its size, and 64 KB read twice.  Works without a drive too.\n"
+         "  SCSI bus, then every drive on the cable: its name, its size, and 64 KB read twice, then once more in the\n"
+         "  chip's fast mode (through its 128-byte buffer).  Works without a drive too.\n"
          "  A UDS-IS11 sleeps after power-on and is woken through port 779h: needs `setup scsi` in this boot.\n"
          "  port: where it goes, 0x340 (without it) or 0x320.  No interrupt, no DMA, and nothing is written to a drive without write=.\n"
          "  write=1: then also writes to the drive with ID 1, only if it is blank there: 64 KB at block 2048 and in its last\n"
-         "  128 blocks, reads them back and writes the zeros again.  Not for a disk with anything on it that you need.\n"
+         "  128 blocks, reads them back, the same in the fast mode, and writes the zeros again.  Not for a disk with anything on it that you need.\n"
          "  Exit 0 = the card works, and so does each drive found, 1 = a fault, 2 = not started, 3 = a card access failed\n"
          "  (power off at the wall for 30 s)");
     return 2;
@@ -9418,7 +9609,7 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
   memset(&o, 0, sizeof(o)); o.ctx = &x; o.cfg_read = su_rd;
   if (isa8888_setup_state(&o, (uint16_t)alias, &open) != ISA8888_SETUP_READY) { puts("RESULT: NOT STARTED: run `it8888ctl setup` first"); return 2; }
   memset(&be, 0, sizeof(be));
-  be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us;
+  be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us; be.port_read16 = ide_rd16; be.port_write16 = ide_wr16;
   for (turn = 0; turn < 2 && rc == 1; ++turn) {
    if (turn) {
     uint16_t p = port ? (uint16_t)port : at[0];
@@ -9437,6 +9628,11 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
     }
     rc = isa8888_scsi_open(&s, &be, hp);
     if (rc < 0) { puts(""); return sc_stop(); }
+    if (!rc) {
+      sc_host = hp; sc_isa = p;
+      sc_wake_at = open & ISA8888_OPEN_SCSI ? isa8888_setup_scsi_port((uint16_t)alias) : 0;
+      sc_379_at = isa8888_setup_port((uint16_t)alias, 0x379);
+    }
     printf(": %s\n", rc ? "no 5380" : s.plain400 ? "a 5380 at +8 (53C400)" : "a 5380 at +0 (53C400A, DTCT-436)");
    }
   }
@@ -9494,12 +9690,14 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
       mute = 1;
     }
     if ((d[0] & 0xE0) == 0x60) { printf("ID %d: a controller with no disk\n", i); continue; }
-    if ((rc = sc_drive_test(&s, i, d)) < 0) return sc_stop();
+    f = -1;
+    if ((rc = sc_drive_test(&s, i, d, &f)) < 0) return sc_stop();
     if (!rc && i == wid) {
       if ((d[0] & 0x1F) != 0) { puts("  no write test: not a hard disk"); wrote = 2; }
-      else if ((wrote = sc_write_test(&s, i)) < 0) { puts("The write test did not finish: its pattern may still be on the disk"); return sc_stop(); }
+      else if ((wrote = sc_write_test(&s, i, &f)) < 0) { puts("The write test did not finish: its pattern may still be on the disk"); return sc_stop(); }
       if (wrote == 1) rc = 1;
     }
+    if (!rc && f >= 0) fast = fast < 0 ? f : fast & f;
     poor += rc;
   }
   if (s.blips) printf("BSY came on for a moment %lu times while nobody answered: spikes, not a drive\n", s.blips);
@@ -9507,6 +9705,10 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
   if (wrong) printf("%lu bytes had the wrong parity%s\n", (unsigned long)wrong, poor ? "" : " (some drives send none)");
   if (mute) puts("That message is the byte 80h: DB7 (pin 16) alone, with the parity line (pin 18) off. A drive that sees 00h there lets go of the bus.\n"
                  "  So look at pin 16 first: its joint on the header, and the ribbon");
+  if (fast > 0) printf("The fast mode goes %s%s%s%s\n", s.how & ISA8888_SCSI_BYTES ? "a byte at a time" : "16 bits at a time",
+                       s.how & ISA8888_SCSI_RESET_FIRST ? ", from its reset each time" : "",
+                       s.no_end & 1 ? "; this chip does not say \"last byte sent\"" : "", s.no_end & 2 ? "; this chip does not say \"end of DMA\"" : "");
+  if (fast >= 0) printf("FAST MODE: %s%s\n", sc_fast_name(fast), wid >= 0 ? "" : fast ? " (writing is tried with write=<ID>)" : "");
   if (mute && !poor) { puts("RESULT: FAIL: the drive can be read, but it does not get the identify message"); return 1; }
   if (!found && (noisy || s.blips)) {
     puts("RESULT: FAIL: no drive answers, and the bus is not quiet. That is the cable, its ground wires, or a drive without power or termination");
@@ -9523,22 +9725,6 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
 /* ---- ide-test (2026-12-26): the IDE port of a sound card, and what is on it ----
    core isa8888_ide.c: port I/O by hand, no interrupt, no DMA; it only reads.  The data port
    takes 16-bit accesses only (driver: IOCTL_IT8888_PORT_READ/WRITE with Width 2). */
-static int ide_rd16(void *c, uint16_t port, uint16_t *v) {
-  IT8888_PORT_ACCESS a;
-  DWORD r;
-  memset(&a, 0, sizeof(a));
-  a.Port = port; a.Width = 2;
-  if (!ioctl((HANDLE)c, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a), &r)) return 1;
-  *v = (uint16_t)a.Value;
-  return 0;
-}
-static int ide_wr16(void *c, uint16_t port, uint16_t v) {
-  IT8888_PORT_ACCESS a;
-  DWORD r;
-  memset(&a, 0, sizeof(a));
-  a.Port = port; a.Width = 2; a.Value = v;
-  return ioctl((HANDLE)c, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r) ? 0 : 1;
-}
 static void ide_said(const isa8888_ide *s, const char *what) {
   printf("  %s: %s (status %02X, error %02X)\n", what, s->why ? s->why : "no answer", s->status, s->error);
 }
