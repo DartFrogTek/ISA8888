@@ -7,7 +7,8 @@
 #include <string.h>
 
 static int bad;
-#define BOTH (ISA8888_OPEN_PGUS | ISA8888_OPEN_PNP)
+#define SMALL (ISA8888_OPEN_PGUS | ISA8888_OPEN_IDE)   /* what 58h opens */
+#define BOTH (SMALL | ISA8888_OPEN_PNP)
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++bad; } } while (0)
 
 typedef struct hw {
@@ -82,7 +83,7 @@ int main(void)
     CHECK(!strcmp(h.log, "ibmad"));
     CHECK(r.state == ISA8888_SETUP_NONE && r.memory && r.aspm && r.dma);
     CHECK(h.writes == ISA8888_SETUP_WINDOWS && r.open == BOTH);
-    CHECK(h.cfg[0x58 >> 2] == (k ? 0xA20095D0ul : 0xE20085D0ul));
+    CHECK(h.cfg[0x58 >> 2] == (k ? 0xA60095C0ul : 0xE60085C0ul));
     /* again: ready, no write, only the DMA buffer is looked at */
     h.log[0] = 0; h.writes = 0;
     CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_ALREADY);
@@ -121,15 +122,18 @@ int main(void)
   CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK);
   h.cfg[0x58 >> 2] = 0xE4000220ul; h.writes = 0;
   CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && r.open == ISA8888_OPEN_PNP && h.writes == 0);
+  /* and by the setup that opened the PicoGUS's four ports alone */
+  h.cfg[0x58 >> 2] = 0xE20085D0ul;
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && r.open == (ISA8888_OPEN_PGUS | ISA8888_OPEN_PNP) && h.writes == 0);
   /* for a VGA: 102h in place of A79h, known again later; so is a boot by the
      setup from before Plug and Play, which was always so */
   o = power_on(&h, 0x8000);
   o.vga = 1;
-  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK && r.open == (ISA8888_OPEN_PGUS | ISA8888_OPEN_VGA) && h.cfg[0x6C >> 2] == 0xE3008500ul);
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK && r.open == (SMALL | ISA8888_OPEN_VGA) && h.cfg[0x6C >> 2] == 0xE3008500ul);
   o.vga = 0; h.writes = 0;
-  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && r.open == (ISA8888_OPEN_PGUS | ISA8888_OPEN_VGA) && h.writes == 0);
+  CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_ALREADY && r.open == (SMALL | ISA8888_OPEN_VGA) && h.writes == 0);
   /* one of the others missing is a partial setup, whatever 58h has */
-  h.cfg[0x58 >> 2] = 0xE20085D0ul; h.cfg[0x6C >> 2] = 0;
+  h.cfg[0x58 >> 2] = 0xE60085C0ul; h.cfg[0x6C >> 2] = 0;
   CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_REFUSED && r.state == ISA8888_SETUP_PARTIAL && h.writes == 0);
   /* for a SCSI card that is woken through 779h: not the PicoGUS's port; known again later */
   for (k = 0; k < 2; ++k) {

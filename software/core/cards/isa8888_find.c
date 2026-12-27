@@ -18,6 +18,11 @@ unsigned isa8888_pgus_mode_now(const char *fw, unsigned saved)
 {
   if (strstr(fw, "-gus")) return ISA8888_PGUS_MODE_GUS;
   if (strstr(fw, "-sb")) return ISA8888_PGUS_MODE_SB;
+  if (strstr(fw, "-adlib")) return 2;
+  if (strstr(fw, "-mpu")) return 3;
+  if (strstr(fw, "-psg")) return 4;
+  if (strstr(fw, "-usb")) return 6;
+  if (strstr(fw, "-ne2k")) return ISA8888_PGUS_MODE_NE2K;
   return saved;
 }
 

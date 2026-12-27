@@ -83,6 +83,12 @@ void isa8888_pnp_id(uint32_t id, char *out);
  */
 int isa8888_pnp_setup(const isa8888_backend *be, uint16_t alias, isa8888_found *f, isa8888_pnp *p);
 
+/* Right after isa8888_pnp_setup, for a part it left off: on at the host ports base[0..n_io-1],
+   which the caller knows to be free and open, without IRQ and DMA.  A Sound Blaster's IDE
+   port wants IRQ 10 or higher, which the setup cannot give, and works without.  *t gets the
+   new state and what the registers hold.  0 or -1. */
+int isa8888_pnp_switch_on(const isa8888_backend *be, uint16_t alias, const isa8888_pnp *p, isa8888_pnp_part *t, const uint16_t *base, int n_io);
+
 #ifdef __cplusplus
 }
 #endif

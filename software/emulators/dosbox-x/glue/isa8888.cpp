@@ -541,6 +541,28 @@ static Bitu isa8888_port_read(Bitu port, Bitu iolen) {
 }
 
 static void isa8888_pm_command(uint8_t c);
+/* midi irq: the port takes some 60 us to ask for the next event of a chord:
+   look at it every 0.1 ms for 1 ms after the game wrote to it. */
+static struct { int left = 0; bool set = false, unmasked = false; } isamidi;
+static void isa8888_midi_event(Bitu /*val*/) {
+    isamidi.set = false;
+    if (!isa.br || --isamidi.left < 0 || !isa8888_midi_poll(isa.br)) return;
+    isamidi.set = true;
+    PIC_AddEvent(isa8888_midi_event, 0.1);
+}
+static void isa8888_midi_written(bool command) {
+    if (isa.cfg.midi_irq < 0) return;
+    /* the PC's BIOS leaves IRQ 9 open, and games count on that (DOSBox-X's own port does the same) */
+    if (command && !isamidi.unmasked) {
+        isamidi.unmasked = true;
+        PIC_SetIRQMask((unsigned int)isa.cfg.midi_irq, false);
+    }
+    isamidi.left = 10;
+    if (isamidi.set) return;
+    isamidi.set = true;
+    PIC_AddEvent(isa8888_midi_event, 0.1);
+}
+
 static void isa8888_port_write(Bitu port, Bitu val, Bitu iolen) {
     if (!isa.br) return;
     isa8888_irq_used();
@@ -550,6 +572,7 @@ static void isa8888_port_write(Bitu port, Bitu val, Bitu iolen) {
     if (isa.trace_io) { sprintf(m, "IO out %03X w%u = %0*X ...", (unsigned)port, (unsigned)iolen, iolen == 2 ? 4 : 2, (unsigned)val); trace_line(m, false); }
     if (iolen == 2) isa8888_io_write16(isa.br, (uint16_t)port, (uint16_t)val);
     else isa8888_io_write(isa.br, (uint16_t)port, (uint8_t)val);
+    if ((port & ~1u) == 0x330) isa8888_midi_written(port == 0x331);
     if (isapm.on && port == 0x2A0) isa8888_pm_command((uint8_t)val);
 }
 
@@ -1636,6 +1659,8 @@ static void isa8888_stop(void) {
     PIC_RemoveEvents(isa8888_poll_event);
     PIC_RemoveEvents(isa8888_net_poll_event);
     PIC_RemoveEvents(isa8888_gus_poll_event);
+    PIC_RemoveEvents(isa8888_midi_event);
+    isamidi.set = isamidi.unmasked = false;
     isa8888_irq_unhook();
     isanet.rd.Uninstall();
     isanet.wr.Uninstall();
@@ -1987,6 +2012,32 @@ static void isa8888_close_bridge(void) {
    the message box is up the emulator is stopped and the card plays on from the
    ring (old data) until OK is pressed.  A crash or a kill runs no handler:
    dev_sb.ps1 then finds no "SB ring exit" line and writes the card-state marker. */
+static uint64_t host_guest_us(void *) { return (uint64_t)isa8888_guest_us(); }
+
+/* the CD-ROM drive (isa8888_cd.cpp) uses the ports as a program would: through
+   the bridge, so what the card's profile needs around an access is done */
+static int cd_rd(void *, uint16_t p, uint8_t *v) {
+    if (!isa.br || isa8888_is_dead(isa.br)) return 1;
+    *v = isa8888_io_read(isa.br, p);
+    return isa8888_is_dead(isa.br) ? 1 : 0;
+}
+static int cd_wr(void *, uint16_t p, uint8_t v) {
+    if (!isa.br || isa8888_is_dead(isa.br)) return 1;
+    isa8888_io_write(isa.br, p, v);
+    return isa8888_is_dead(isa.br) ? 1 : 0;
+}
+static uint64_t cd_now(void *) { return isa.be.now_us(isa.be.ctx); }
+bool ISA8888_PortCalls(isa8888_backend *be, unsigned first, unsigned last) {
+    if (!isa.br || isa8888_is_dead(isa.br)) return false;
+    for (; first <= last; ++first)
+        if (!isa8888_owns_port(isa.br, (uint16_t)first)) return false;
+    memset(be, 0, sizeof(*be));
+    be->port_read = cd_rd;
+    be->port_write = cd_wr;
+    be->now_us = cd_now;
+    return true;
+}
+
 static bool isa8888_atexit_added = false;
 static void isa8888_atexit(void) {
     if (!isa.br && !isa.backend_open) return;
@@ -2322,6 +2373,9 @@ static void isa8888_start(Section *sec) {
     if (base != 0) isa.cfg.base = (uint16_t)base;
     isa.cfg.irq = section->Get_int("irq");
     isa.cfg.dma = section->Get_int("dma");
+    isa.cfg.midi_irq = section->Get_int("midi irq");
+    if (isa.cfg.midi_irq == 2) isa.cfg.midi_irq = 9; /* the same line on an AT */
+    if (isa.cfg.midi_irq < 3 || isa.cfg.midi_irq > 15) isa.cfg.midi_irq = -1;
     if (kind == ISA8888_CARD_NE2K) isa.cfg.dma = -1; /* PIO only */
     if (kind == ISA8888_CARD_VGA) isa.cfg.irq = isa.cfg.dma = -1;
     isapm.on = card == "picomem";
@@ -2544,10 +2598,13 @@ static void isa8888_start(Section *sec) {
        (cfg60).  The AdLib ports go there too: "388-38b:8220" (the PicoGUS SB
        build decodes OPL at its base +0..3).  The old default 388-38b:8788
        needs a window that has never been probed (2026-12-13). */
+    bool sb_cd = false;
     if (kind == ISA8888_CARD_SB) {
         for (int i = 0; i < isa.cfg.n_ranges; ++i) {
             const isa8888_port_range &r = isa.cfg.ranges[i];
             const unsigned lo = r.host_first, hi = lo + (unsigned)(r.guest_last - r.guest_first);
+            /* 2026-12-27: the PicoGUS's CD-ROM drive, in the same window since the one setup per boot */
+            if (r.guest_first == 0x250 && lo == alias + 0x250u && hi <= alias + 0x253u) { sb_cd = true; continue; }
             if (lo < alias + 0x220u || hi > alias + 0x22Fu) {
                 LOG_MSG("ISA8888: ports %03X-%03X map to real %04X-%04X, outside the proven SB window %04X-%04X. "
                         "For AdLib use 388-38b:%04x. Bridge not started.", r.guest_first, r.guest_last, lo, hi,
@@ -2578,10 +2635,11 @@ static void isa8888_start(Section *sec) {
         /* 2026-12-24: `it8888ctl setup` opens both ranges in larger windows for the other
            cards too, still in cfg5C and cfg60 with cfg58 as it was. */
         const uint16_t b5c = (uint16_t)(alias + 0x340u), b60 = (uint16_t)(alias + 0x220u);
-        if (!rd || c58 == 0xFFFFFFFFu || !isa8888_cfg_pos_covers(c5c, b5c, 8) || !isa8888_cfg_pos_covers(c60, b60, 16) ||
+        if (!rd || c58 == 0xFFFFFFFFu || !isa8888_cfg_pos_covers(c5c, b5c, 8) || !isa8888_cfg_pos_covers(c60, b60, sb_cd ? 0x34 : 16) ||
             ((c58 & ISA8888_POS_IO_ENABLE) && (c58 & ~ISA8888_POS_IO_SPEED_MASK) == isa8888_cfg_pos_decode(b60, 4, 0, 0))) {
             LOG_MSG("ISA8888: %s is not the proven SB layout (cfg5C E3008340, cfg60 E4008220, larger windows with these ports or their slow forms, 8220h not in cfg58). "
-                    "Run dev_sb_setup.ps1 once after a full power-on. Bridge not started: no SB in this session.", msg + 4);
+                    "Run dev_sb_setup.ps1 once after a full power-on. Bridge not started: no SB in this session.%s", msg + 4,
+                    sb_cd ? " The CD-ROM drive (250-253) needs the larger windows of it8888ctl setup." : "");
             trace_line("SB: window layout refused, bridge not started");
             isa8888_win32_close(&isa.be);
             isa.backend_open = false;
@@ -2646,6 +2704,7 @@ static void isa8888_start(Section *sec) {
     host.log = host_log;
     host.job_start = host_job_start;
     host.job_done = host_job_done;
+    host.guest_us = host_guest_us; /* the joystick's timing */
     if (kind == ISA8888_CARD_GUS && isa.cfg.gus_async && isa.cfg.gus_upload_ddma && isa.cfg.dma >= 0) upl_start();
 
     isa8888_backend be = isa.be;
@@ -3074,6 +3133,10 @@ void ISA8888_AddConfigSection(void) {
     Pint = secprop->Add_int("gus irq poll us", Property::Changeable::OnlyAtStart, 0);
     Pint->Set_help("GUS: also read the card's IRQ status every this many us of emulated time (min 50),\n"
                    "so a voice IRQ reaches the game sooner. 0 (default) = only the 'status poll ms' poll.");
+
+    Pint = secprop->Add_int("midi irq", Property::Changeable::OnlyAtStart, 9);
+    Pint->Set_help("The IRQ a game gets from a MIDI port at 330-331 (in 'ports') in its intelligent mode, as old\n"
+                   "Roland games want it. 9 (default) is the IRQ 2 of the real one. -1 = none. UART mode has none.");
 
     Pint = secprop->Add_int("status poll ms", Property::Changeable::OnlyAtStart, 2);
     Pint->Set_help("GUS: read the card's IRQ status port every this many ms of emulated time.\n"

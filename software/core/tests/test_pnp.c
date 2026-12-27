@@ -279,6 +279,28 @@ int main(void)
     memset(&f, 0, sizeof(f));
     CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == -1 && b.n == k);
   }
+
+  /* a sound card's IDE part: left off (IRQ 10 and up), then on by hand without one; a
+     second run finds it on and leaves it; the other parts stay as they were */
+  for (i = 0; i < 2; ++i) {
+    static const uint16_t at[2] = { 0x85E8, 0x87EE };
+    isa8888_pnp_part *t = &p.part[2];
+    be = on(&b, 0x8000);
+    b.p.n = 1; pnp_vibra16(&b.p.c[0], 1); b.p.c[0].len -= 2;
+    pnp_part(&b.p.c[0], "CTL2011", "PNP0600"); pnp_irq(&b.p.c[0], 0x9C00); pnp_io(&b.p.c[0], 0x168, 0x1E8, 8, 8); pnp_io(&b.p.c[0], 0x36E, 0x3EE, 8, 2); pnp_end(&b.p.c[0]);
+    pnp_power_on(&b.p);
+    memset(&f, 0, sizeof(f));
+    CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == 0 && p.n_parts == 3 && t->state == ISA8888_PNP_NO_FIT && t->compat == 0x41D00600u && b.p.activations == 2);
+    if (i) b.p.c[0].stuck = 1;
+    CHECK(isa8888_pnp_switch_on(&be, 0x8000, &p, t, at, 2) == 0 && b.p.c[0].state == PNP_WAIT_KEY);
+    if (i) { CHECK(t->state == ISA8888_PNP_REFUSED && b.p.activations == 2); continue; }
+    CHECK(t->state == ISA8888_PNP_SET && t->base[0] == 0x85E8 && t->io[0] == 0x1E8 && t->io[1] == 0x3EE && b.p.activations == 3 && pnp_at(&b.p, 0, 2, 0, 8, 0x85EF) == 7);
+    CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == 0 && t->state == ISA8888_PNP_ON && t->io[0] == 0x1E8 && t->io[1] == 0x3EE && b.p.activations == 3 && dsp(&b, 0x8220) == 0);
+    all = b.n;
+    CHECK(isa8888_pnp_switch_on(&be, 0x8000, &p, t, at, 2) == 0 && b.n == all);
+    b.left = 20; t->state = ISA8888_PNP_NO_FIT;
+    CHECK(isa8888_pnp_switch_on(&be, 0x8000, &p, t, at, 2) == -1);
+  }
   printf("one card: %ld accesses\n", all);
   printf("test_pnp: %s\n", bad ? "FAIL" : "PASS");
   return bad != 0;

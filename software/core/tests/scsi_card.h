@@ -5,6 +5,7 @@
    Plain data: a caller can keep it in a file. */
 #ifndef SCSI_CARD_H
 #define SCSI_CARD_H
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -31,13 +32,16 @@ typedef struct scsi_card {
   uint32_t looks;
   int again;                  /* the drive wants its message again and again */
   uint32_t blocks;
+  uint8_t *disk;              /* blocks * 512 bytes that can be written; NULL = a fixed pattern, write-protected */
+  int lose;                   /* a write is answered with "good" and thrown away */
+  int greedy;                 /* a write asks for one byte more than it should */
   int asleep;                 /* answers nowhere until it has had its key */
   uint16_t base;              /* where it answers after that */
   int key_at;
   /* state */
   uint8_t odr, icr, mode, tcr, csr;
   int st, id, attention;
-  uint8_t phase, cdb[10], key, msg;
+  uint8_t phase, cdb[10], key, msg, sense, asc;
   uint32_t at, n, resets, writes_seen;
 } scsi_card;
 
@@ -48,6 +52,7 @@ static uint8_t sc_block(uint32_t lba, uint32_t i)   /* a PC boot sector, then a 
   if (!lba && i == 511) return 0xAA;
   return (uint8_t)(i * 7 + lba * 13 + (i >> 8));
 }
+static uint32_t sc_lba(const scsi_card *c) { return (uint32_t)c->cdb[2] << 24 | (uint32_t)c->cdb[3] << 16 | (uint32_t)c->cdb[4] << 8 | c->cdb[5]; }
 static uint8_t sc_in(const scsi_card *c)
 {
   static const char inq[37] = "\0\0\2\2\x1F\0\0\0QUANTUM FIREBALL1       1.0 ";
@@ -55,10 +60,11 @@ static uint8_t sc_in(const scsi_card *c)
   if (c->phase == 0x1C) return 0;
   switch (c->cdb[0]) {
     case 0x12: return c->at < 36 ? (uint8_t)inq[c->at] : 0;
-    case 0x03: return c->at == 0 ? 0x70 : c->at == 2 ? 6 : c->at == 7 ? 10 : c->at == 12 ? 0x29 : 0;
+    case 0x03: return c->at == 0 ? 0x70 : c->at == 2 ? c->sense : c->at == 7 ? 10 : c->at == 12 ? c->asc : 0;
     case 0x25: { uint32_t l = c->blocks - 1; return c->at < 4 ? (uint8_t)(l >> (24 - 8 * c->at)) : c->at == 6 ? 2 : 0; }
     default: {
-      uint32_t lba = (uint32_t)c->cdb[2] << 24 | (uint32_t)c->cdb[3] << 16 | (uint32_t)c->cdb[4] << 8 | c->cdb[5];
+      uint32_t lba = sc_lba(c);
+      if (c->disk) return lba + c->at / 512 < c->blocks ? c->disk[(size_t)lba * 512u + c->at] : 0xEE;
       return sc_block(lba + c->at / 512, c->at % 512);
     }
   }
@@ -107,16 +113,21 @@ static void sc_after(scsi_card *c)                  /* a phase is over */
       c->key = 0;
       n = 0;
       switch (c->cdb[0]) {
-        case 0x00: if (c->attention) { c->attention = 0; c->key = 6; } break;
+        case 0x00: if (c->attention) { c->attention = 0; c->key = c->sense = 6; c->asc = 0x29; } break;
         case 0x03: n = 18; break;
         case 0x12: n = 36; break;
         case 0x25: n = 8; break;
         case 0x28: n = ((uint32_t)c->cdb[7] << 8 | c->cdb[8]) * 512u; break;
-        default: ++c->writes_seen; c->key = 5; break;
+        case 0x2A:
+          ++c->writes_seen;
+          if (!c->disk) { c->key = c->sense = 7; c->asc = 0x27; break; }
+          sc_phase(c, 0, ((uint32_t)c->cdb[7] << 8 | c->cdb[8]) * 512u + (c->greedy ? 1u : 0u));
+          return;
+        default: ++c->writes_seen; c->key = c->sense = 5; c->asc = 0x20; break;
       }
       if (n) sc_phase(c, 4, n); else sc_phase(c, 0x0C, 1);
       return;
-    case 0x04: sc_phase(c, 0x0C, 1); return;
+    case 0x00: case 0x04: sc_phase(c, 0x0C, 1); return;
     case 0x0C: sc_phase(c, 0x1C, 1); return;
     default: c->st = SC_FREE; return;
   }
@@ -139,6 +150,7 @@ static void sc_run(scsi_card *c)
     case SC_BYTE:
       if (!(b & SC_ACK)) return;
       if (c->phase == 0x18) c->msg = (uint8_t)b;
+      if (c->phase == 0 && !c->lose && sc_lba(c) + c->at / 512 < c->blocks) c->disk[(size_t)sc_lba(c) * 512u + c->at] = (uint8_t)b;
       if (c->phase == 8) {
         if (c->at < 10) c->cdb[c->at] = (uint8_t)b;
         if (!c->at) c->n = (b & 0xE0) ? 10 : 6;

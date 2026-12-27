@@ -13,13 +13,13 @@ int isa8888_setup_windows(uint16_t alias, int alt, isa8888_setup_window *out)
     { ISA8888_CFG_POS_IO3, 7, 0x780 },
     { ISA8888_CFG_POS_IO4, 7, 0x680 },
     { ISA8888_CFG_POS_IO5, 3, 0x500 },
-    { ISA8888_CFG_POS_IO0, 2, 0x5D0 }
+    { ISA8888_CFG_POS_IO0, 6, 0x5C0 }
   };
   int i;
   for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i) {
     out[i] = w[i];
     if (!(alt & ISA8888_SETUP_ALT_VGA) && w[i].reg == ISA8888_CFG_POS_IO5) out[i].base = 0xA78;
-    if ((alt & ISA8888_SETUP_ALT_SCSI) && w[i].reg == ISA8888_CFG_POS_IO0) out[i].base = 0x778;
+    if ((alt & ISA8888_SETUP_ALT_SCSI) && w[i].reg == ISA8888_CFG_POS_IO0) { out[i].base = 0x778; out[i].size_log2 = 2; }
     out[i].base = (uint16_t)(out[i].base + su_alias(alias));
   }
   return ISA8888_SETUP_WINDOWS;
@@ -73,8 +73,10 @@ int isa8888_setup_state(const isa8888_setup_ops *ops, uint16_t alias, int *open)
     if (ops->cfg_read(ops->ctx, w[i].reg, &v) != 0 || v == 0xFFFFFFFFul)
       return ISA8888_SETUP_SILENT;
     if (isa8888_cfg_pos_covers(v, w[i].base, 1ul << w[i].size_log2)) {
-      if (w[i].reg == ISA8888_CFG_POS_IO0) *open |= ISA8888_OPEN_PGUS;
+      if (w[i].reg == ISA8888_CFG_POS_IO0) *open |= ISA8888_OPEN_PGUS | ISA8888_OPEN_IDE;
       if (w[i].reg == ISA8888_CFG_POS_IO5) *open |= ISA8888_OPEN_PNP;
+    } else if (w[i].reg == ISA8888_CFG_POS_IO0 && isa8888_cfg_pos_covers(v, su_alias(alias) + 0x5D0ul, 4)) {
+      *open |= ISA8888_OPEN_PGUS;                   /* the setup until late on 2026-12-26 */
     } else if (w[i].reg == ISA8888_CFG_POS_IO5 && isa8888_cfg_pos_covers(v, su_alias(alias) + 0x500ul, 8)) {
       *open |= ISA8888_OPEN_VGA;
     } else if (w[i].reg == ISA8888_CFG_POS_IO0 && isa8888_cfg_pos_covers(v, su_alias(alias) + 0x778ul, 4)) {
@@ -146,7 +148,7 @@ int isa8888_setup_run(const isa8888_setup_ops *ops, uint16_t alias, isa8888_setu
     if (ops->say) ops->say(ops->ctx, step, e != 0);
     if ((ops->stopped && ops->stopped(ops->ctx)) || (e != 0 && !may_fail))
       return ISA8888_SETUP_FAILED;
-    if (step == ISA8888_STEP_WINDOWS) r->open = (ops->scsi ? ISA8888_OPEN_SCSI : ISA8888_OPEN_PGUS) | (ops->vga ? ISA8888_OPEN_VGA : ISA8888_OPEN_PNP);
+    if (step == ISA8888_STEP_WINDOWS) r->open = (ops->scsi ? ISA8888_OPEN_SCSI : ISA8888_OPEN_PGUS | ISA8888_OPEN_IDE) | (ops->vga ? ISA8888_OPEN_VGA : ISA8888_OPEN_PNP);
     if (step == ISA8888_STEP_MEMORY) r->memory = e == 0;
     if (step == ISA8888_STEP_ASPM) r->aspm = e == 0;
     if (step == ISA8888_STEP_DMA) r->dma = e == 0;

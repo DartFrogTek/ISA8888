@@ -288,8 +288,13 @@ function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(),
     }
     $r.Fitted = Get-IsaFitted $Card $Boot
     $other = $(if ($PicoGus -eq "gus") { "sb" } else { "gus" })
-    if ($PicoGus -and $null -ne $r.Fitted -and $r.Fitted -contains $other -and $r.Fitted -notcontains $PicoGus) {
-        $null = & $Say "The sound card is $($IsaCardNames[$other]), and this needs $($IsaCardNames[$PicoGus]): switching the PicoGUS, about 10 s"
+    $is = $(if ($r.Fitted -contains $other) { "$($IsaCardNames[$other])" } else { "" })
+    if ($PicoGus -and $null -ne $r.Fitted -and -not $is -and $r.Fitted -notcontains $PicoGus -and (Test-IsaMark $what "pgus") -and (Select-String -Path $Ctl -SimpleMatch -Quiet "pgus-set [joy")) {
+        # neither: a PicoGUS in one of its other modes says so at its control port
+        $is = "$(@(& $Ctl "card=$which" pgus-set 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match '^PicoGUS: picogus' }) | Select-Object -First 1)" -replace '^PicoGUS: .*, (.*) mode$', 'a PicoGUS in $1 mode'
+    }
+    if ($PicoGus -and $null -ne $r.Fitted -and $is -and $r.Fitted -notcontains $PicoGus) {
+        $null = & $Say "The sound card is $is, and this needs $($IsaCardNames[$PicoGus]): switching the PicoGUS, about 10 s"
         & (Join-Path $PSScriptRoot "..\..\..\..\..\testbed\picogus_mode.ps1") $PicoGus -Slot $(if ($Card.Slot -or $Card.Count -gt 1) { $which } else { '' }) | Out-Null
         if ($LASTEXITCODE -ne 0) { $r.Why = "The PicoGUS was not switched: see the lines above."; return $r }
         $null = & $Say "The PicoGUS is switched"

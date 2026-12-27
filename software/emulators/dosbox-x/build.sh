@@ -79,8 +79,15 @@ else
   git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-legacyboot.patch"
   echo "legacy boot hook applied"
 fi
+# the CD-ROM drive on a PicoGUS (2026-12-27): IMGMOUNT takes ISA8888-CD
+if grep -q isa8888_cd.cpp "$dbx/vs/dosbox-x.vcxproj"; then
+  echo "CD-ROM hooks already applied"
+else
+  git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-cdrom.patch"
+  echo "CD-ROM hooks applied"
+fi
 
-cp "$here/glue/isa8888.cpp" "$here/glue/isa8888_fdc.cpp" "$hw/"
+cp "$here/glue/isa8888.cpp" "$here/glue/isa8888_fdc.cpp" "$here/glue/isa8888_cd.cpp" "$hw/"
 cp "$core/cards/isa8888_bridge.c" "$core/cards/isa8888_bridge.h" "$core/cards/isa8888_gf1.h" "$hw/"
 cp "$core/backends/win32/isa8888_backend_win32.c" "$core/backends/win32/isa8888_backend_win32.h" "$hw/"
 cp "$core/backends/sim/isa8888_backend_sim.c" "$core/backends/sim/isa8888_backend_sim.h" "$hw/"
@@ -91,7 +98,7 @@ cp "$drv/public.h" "$hw/it8888_public.h"
 ic="$hw/isa8888core"
 mkdir -p "$ic/cards" "$ic/fdc" "$ic/hw" "$ic/include/isa8888" "$ic/backends/sim"
 cp "$core/cards/isa8888_floppy.c" "$core/cards/isa8888_floppy.h" "$core/cards/isa8888_bridge.h" "$ic/cards/"
-cp "$core/cards/isa8888_share.c" "$core/cards/isa8888_share.h" "$core/cards/isa8888_pair.c" "$core/cards/isa8888_pair.h" "$core/cards/isa8888_irqline.h" "$core/cards/isa8888_irqwire.h" "$ic/cards/"
+cp "$core/cards/isa8888_share.c" "$core/cards/isa8888_share.h" "$core/cards/isa8888_pair.c" "$core/cards/isa8888_pair.h" "$core/cards/isa8888_mke.c" "$core/cards/isa8888_mke.h" "$core/cards/isa8888_irqline.h" "$core/cards/isa8888_irqwire.h" "$ic/cards/"
 cp "$core/fdc/fdc.c" "$ic/fdc/"
 cp "$core/include/isa8888/fdc.h" "$core/include/isa8888/types.h" "$core/include/isa8888/it8888_cfg.h" "$ic/include/isa8888/"
 cp "$core/hw/it8888_cfg.c" "$ic/hw/"

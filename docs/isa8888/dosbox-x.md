@@ -29,8 +29,10 @@ It checks out DOSBox-X at the pinned commit as the submodule `software/emulators
 | --- | --- | --- |
 | `dev_gus_doom.ps1` | PicoGUS in GUS mode | `.\dev_gus_doom.ps1` (music on; `-NoMusic` for effects only) |
 | `dev_sb.ps1` | PicoGUS in Sound Blaster mode | `.\dev_sb.ps1 -CardOpl` (Doom; without `-CardOpl` there is no music), `.\dev_sb.ps1 -Game duke3d` |
+| `dev_sb.ps1` | the same, with a game of your own | `.\dev_sb.ps1 -Dir C:\GAMES\X -Run X.EXE`; `-Cd` adds [the CD-ROM drive](#the-cd-rom-drive) |
 | `dev_sb.ps1` | Sound Blaster 16 CT2230 ([setup](testbed.md#a-sound-blaster-16-ct2230)) | `.\dev_sb.ps1 -Card sb16-ct2230 -CardOpl` |
 | `dev_sb.ps1` | Sound Blaster 16 CT4170, Plug and Play ([setup](testbed.md#a-plug-and-play-sound-blaster-16-ct4170)) | `.\dev_sb.ps1 -Card sb16-ct4170 -CardOpl` |
+| `dev_pgus.ps1` | PicoGUS in its other modes ([more](#the-other-parts-of-a-picogus)) | `.\dev_pgus.ps1 adlib -Joy` |
 | `dev_ne2k.ps1` | NE2000 | `.\dev_ne2k.ps1` |
 | `run_test.ps1` | any card and program profile | `.\run_test.ps1 -Program doom -Card sb20-picogus` |
 | `dev_floppy.ps1` | the floppy drive on a DTK PII-101 FDC | `.\dev_floppy.ps1` (live A:), `-Snapshot` (whole-disk image first) |
@@ -246,6 +248,45 @@ A video card can join the PicoGUS on a backplane, with or without the NE2000 and
 - That setup passed on the M93p on 2026-12-24 behind the ASM1083 with the other three cards and no video card: `gusflop -Net` made 2099 DMA uploads, read all 80 track sides the same and had 533 of 533 pings answered, with no wrong byte and no slow access (slowest 32 us).
 - Video accesses wait for the end of a PicoGUS upload. While a floppy track comes in they go out in pieces of 16 bytes, at least 20 us apart, so drawing is slower then.
 - In a conf file: `video = true` next to `card = gus`, with the `machine` and `[dos]` settings of `conf\vga-card.conf`.
+
+## The other parts of a PicoGUS
+
+**Passed on the M93p on 2026-12-27:** `dev_gus_doom.ps1 -Midi -Joy`, Doom at 98% speed with effects on the GUS, music on a Roland SC-88 and a steady stick on an Xbox gamepad. Also `dev_pgus.ps1 adlib -Joy` (Doom's music, 2.1 million card accesses, none slow) and `dev_pgus.ps1 psg` (the Tandy and CMS tune). Doom's PC speaker effects passed there too. Quake with its CD music passed too (`dev_pgus.ps1 usb`), and Space Quest III with Tandy, Game Blaster and Roland sound (`-Dir`, `-Run`). The parts themselves [passed on the card](testbed.md#the-rest-of-the-picogus). Rebuild DOSBox-X first (`build.ps1`), or the joystick is not steady.
+
+| Command | What you get |
+| --- | --- |
+| `.\dev_pgus.ps1 psg` | a test program: C E G C on the Tandy chip and the CMS, then the joystick's numbers |
+| `.\dev_pgus.ps1 adlib` | Doom with its music on the AdLib and its effects on the PC speaker; `-Joy` to play it with the gamepad |
+| `.\dev_pgus.ps1 midi` | Doom with its music on a synthesizer at the MIDI jack |
+| `.\dev_pgus.ps1 psg -Dir C:\GAMES\MI -Run MONKEY` | your own game, in any of the modes. `-Machine tandy` for one with Tandy graphics, `-Speaker` for one that uses the PC speaker |
+| `.\dev_pgus.ps1 usb` | [the CD-ROM drive](#the-cd-rom-drive) as D: |
+| `.\dev_gus_doom.ps1 -Midi` | Doom with its effects on the GUS and its music on the synthesizer |
+| `.\dev_gus_doom.ps1 -Joy` | the gamepad in a GUS game |
+
+- Ports: Tandy C0h, 1E0h and 2C0h, CMS 220h, AdLib 388h, MIDI 330h, joystick 201h. The script switches the PicoGUS to the mode first, which takes about 15 s.
+- An AdLib or a MIDI port cannot play recorded sounds, so in those modes Doom's effects are PC speaker beeps, as they were on an AdLib PC. DOSBox-X plays them on Windows' own sound output, not on the PicoGUS's jack. For AdLib music with the recorded effects, use the Sound Blaster mode: `picogus_mode.ps1 sb`, then `dev_sb.ps1 -CardOpl`.
+- The gamepad goes into the PicoGUS's own USB socket. Doom asks you to centre it, then to push it into two corners, each time with button A. In Doom, A fires, B opens doors, hold X to run and Y to move sideways.
+- The bridge measures the sticks in one go and answers the game in the game's own time. A game counts loops to measure a stick, and DOSBox-X runs in bursts, so on the bare port the count would jump.
+- Some old Roland games use the MIDI port in its "intelligent" mode: the card keeps the time and asks for each note with an interrupt. Since 2026-12-27 the game gets it on IRQ 9, the IRQ 2 of an old PC (`midi irq` in a conf file, -1 = off). It needs no interrupt wire: the bridge sees in the port's status when the card asks. The test tune passed on the M93p on 2026-12-27; no game that needs the interrupt has been tried yet. `.\dev_pgus.ps1 midi -Test` plays C E G C, then four chords by interrupt, and says PASS or FAIL.
+- Those games were written for a Roland MT-32. On another synthesizer the notes are right but the instruments may not be.
+- The mouse port is not passed on, because DOSBox-X has the mouse of the PC.
+
+### The CD-ROM drive
+
+Added 2026-12-27. The test disc passed on the M93p that day: 4 MB at 165 KB/s, no error. So did Quake, installed from its CD and played with its CD music. In its `usb` mode the PicoGUS is a Panasonic CD-ROM drive, and its disc is an image on a USB stick: an .iso, or a .cue with its .bin, in the top folder of a FAT32 stick in the card's USB socket. The card takes the first one by name.
+
+| Command | What you get |
+| --- | --- |
+| `.\dev_pgus.ps1 usb` | D: is the disc. With the test disc `PGTEST.ISO` its 4 MB file is copied to C: and compared |
+| `.\dev_pgus.ps1 usb -Run SETUP` | starts a program on the disc. C: is `software\testbed\hdd\cd`, to install to |
+| `.\dev_pgus.ps1 usb -Dir C:\GAMES\X -Run X` | an installed game that wants its CD: C: is that folder, D: the disc |
+| `.\dev_sb.ps1 -Cd -Dir C:\GAMES\QUAKE -Run QUAKE.EXE -Cycles max` | the same, with the card as a Sound Blaster: effects and CD music. Quake passed on the M93p on 2026-12-27: both at a good level, 815,000 card accesses, none slow |
+
+- CD music comes out of the PicoGUS's own jack. It needs an image with music tracks (.cue and .bin).
+- Reading goes at about 165 KB/s, a little more than a 1x drive.
+- The `usb` mode has no sound card, so a game's other sound is the PC speaker (`-Speaker`) or MIDI. The `sb` mode has the drive and a Sound Blaster: use `dev_sb.ps1 -Cd` for it. The sound goes on while the disc is read.
+- After a change of discs the next look at the drive shows the new one. DOSBox-X's `DIR` prints the old label once more.
+- In a conf file: `250-253` in `ports`, and `imgmount d ISA8888-CD -t iso`. No CD driver is needed in DOSBox-X's DOS.
 
 ## PicoGUS uploads while the game runs
 

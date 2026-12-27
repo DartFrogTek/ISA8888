@@ -30,7 +30,9 @@
 #       (checks again, then the two writes)
 #
 # Then shut down and power off at the wall or PSU switch for 30 s.  A run with
-# neither switch does all of it at once.  -BackToGus does the same towards GUS.
+# neither switch does all of it at once.  -BackToGus does the same towards GUS, and
+# -Mode takes any mode of the card: gus, sb, adlib, midi (MPU-401), psg (Tandy and
+# CMS) or usb (CD-ROM, mouse).
 # Until that power-off the card plays on in its old mode, and the other switch
 # takes the change back.  30 s of sleep and then software\testbed\recover.ps1 do as
 # well (M93p, 2026-12-26).  software\testbed\picogus_mode.ps1 does it all while the
@@ -41,6 +43,7 @@
 
 param(
     [switch]$BackToGus,
+    [ValidateSet("", "gus", "sb", "adlib", "midi", "psg", "usb")][string]$Mode = "",
     # -SbType N (2026-12-14): set the SB DSP type (CMD_SBTYPE 31h) on a card that
     # already runs the SB firmware in boot mode 5, then save.  v4.1.1 source
     # (sbdsp.cpp sbdsp_set_type): 1 = SB 1.x (DSP 1.05), 2 = SB Pro (3.00),
@@ -69,11 +72,26 @@ $dry    = $WhatIf -or $CheckLogForTest
 # Firmware strings: "picogus-gus v4.1.1" read on 12-11 08:37; "picogus-sb-dbopl3
 # v4.1.1" read on 12-11 08:44 after the switch (this card's SB firmware is the
 # DBOPL3 build of the multifw bundle).
-$gusFw = "picogus-gus v4.1.1"; $sbFw = "picogus-sb-dbopl3 v4.1.1"
-if ($BackToGus) { $toMode = 1; $toName = "GUS"; $fromMode = 5; $fromFw = $sbFw;  $toFw = $gusFw }
-else            { $toMode = 5; $toName = "SB";  $fromMode = 1; $fromFw = $gusFw; $toFw = $sbFw }
+# The other modes: names from the v4.1.1 source.
+$modes = @{
+    gus   = @{ Number = 1; Name = "GUS";       Fw = "picogus-gus" }
+    adlib = @{ Number = 2; Name = "AdLib";     Fw = "picogus-adlib" }
+    midi  = @{ Number = 3; Name = "MPU-401";   Fw = "picogus-mpu401" }
+    psg   = @{ Number = 4; Name = "Tandy/CMS"; Fw = "picogus-psg" }
+    sb    = @{ Number = 5; Name = "SB";        Fw = "picogus-sb" }
+    usb   = @{ Number = 6; Name = "USB";       Fw = "picogus-usb" }
+}
+if ($Mode -and $BackToGus -and $Mode -ne "gus") { Write-Host "Use -Mode or -BackToGus, not both."; exit 2 }
+if (-not $Mode) { $Mode = $(if ($BackToGus) { "gus" } else { "sb" }) }
+$toMode = $modes[$Mode].Number; $toName = $modes[$Mode].Name
+$sbFw = $modes["sb"].Fw
+# the mode a firmware string runs in, 0 = none of these
+function Get-FwMode([string]$fw) {
+    foreach ($m in $modes.Values) { if ($fw.StartsWith($m.Fw)) { return $m.Number } }
+    return 0
+}
 $sbTypeNames = @{ 1 = "SB 1.x, DSP 1.05"; 2 = "SB Pro, DSP 3.00"; 3 = "SB 2.0, DSP 2.01"; 4 = "SB Pro 2, DSP 3.01"; 5 = "SB Pro 2 MCA, DSP 3.01"; 6 = "SB16, DSP 4.05" }
-if ($SbType -and $BackToGus) { Write-Host "Use -SbType or -BackToGus, not both."; exit 2 }
+if ($SbType -and $Mode -ne "sb") { Write-Host "Use -SbType or another mode, not both."; exit 2 }
 
 # Every line goes to the log file before the step it names runs (Add-Content
 # opens, writes and closes the file each time, so it is on disk).
@@ -171,16 +189,17 @@ if (-not $WhatIf) {
     Log ("card: protocol {0}, firmware '{1}', boot mode {2}, SB port {3}h type {4} IRQ {5} DMA {6}" -f $v.protocol, $v.fwstring, $v.bootmode, $v.sbport, $v.sbtype, $v.sbirq, $v.sbdma)
     if ($v.protocol -ne "4") { Stop-Here "protocol $($v.protocol), expected 4 (PicoGUS v4.1.1)" }
     if ($SbType) {
-        if ($v.fwstring -ne $sbFw -or $v.bootmode -ne "5") { Stop-Here "-SbType needs the card in SB mode ('$sbFw', boot mode 5); it runs '$($v.fwstring)' in mode $($v.bootmode). Switch to SB first (this script without -SbType), power off, then run this in a fresh boot." }
+        if (-not $v.fwstring.StartsWith($sbFw) -or $v.bootmode -ne "5") { Stop-Here "-SbType needs the card in SB mode ('$sbFw', boot mode 5); it runs '$($v.fwstring)' in mode $($v.bootmode). Switch to SB first (this script without -SbType), power off, then run this in a fresh boot." }
         if ($v.sbtype -eq "$SbType") { Stop-Here "SB type is already $SbType ($($sbTypeNames[$SbType])): nothing to write" }
     } else {
-    if ($v.fwstring -eq $toFw -and $v.bootmode -eq "$toMode") { Stop-Here "the card already runs '$toFw' in mode ${toMode}: nothing to do" 3 }
-    if ($v.fwstring -eq $fromFw -and $v.bootmode -eq "$toMode") { Stop-Here "boot mode $toMode is already saved (it takes effect at power-on): nothing to write. Shut down and power off at the wall or PSU switch for 30 s, or run software\testbed\picogus_mode.ps1." 4 }
-    if ($v.fwstring -eq $toFw -and $v.bootmode -eq "$fromMode") { Log "the card runs '$toFw', but mode $fromMode is saved for the next power-on: this takes that back" }
-    elseif ($v.fwstring -ne $fromFw) { Stop-Here "firmware string '$($v.fwstring)', expected '$fromFw'" }
-    elseif ($v.bootmode -ne "$fromMode") { Stop-Here "boot mode $($v.bootmode), expected $fromMode" }
+    $runs = Get-FwMode $v.fwstring
+    if (-not $runs) { Stop-Here "firmware string '$($v.fwstring)' is none that this script knows" }
+    if ($runs -eq $toMode -and $v.bootmode -eq "$toMode") { Stop-Here "the card already runs '$($v.fwstring)' in mode ${toMode}: nothing to do" 3 }
+    if ($v.bootmode -eq "$toMode") { Stop-Here "boot mode $toMode is already saved (it takes effect at power-on): nothing to write. Shut down and power off at the wall or PSU switch for 30 s, or run software\testbed\picogus_mode.ps1." 4 }
+    if ($runs -eq $toMode) { Log "the card runs '$($v.fwstring)', but mode $($v.bootmode) is saved for the next power-on: this takes that back" }
+    elseif ($v.bootmode -ne "$runs") { Log "the card runs '$($v.fwstring)' and mode $($v.bootmode) is saved for the next power-on: mode $toMode takes its place" }
     }
-    if (-not $BackToGus -and ($v.sbport -ne "220" -or $v.sbirq -ne "5" -or $v.sbdma -ne "1")) {
+    if ($Mode -eq "sb" -and ($v.sbport -ne "220" -or $v.sbirq -ne "5" -or $v.sbdma -ne "1")) {
         Stop-Here "SB settings are port $($v.sbport)h IRQ $($v.sbirq) DMA $($v.sbdma), not 220h / 5 / 1. Not changed: decide first."
     }
     Log "check OK"

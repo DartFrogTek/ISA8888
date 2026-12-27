@@ -72,7 +72,7 @@ Since 2026-12-24 every card script uses the same setup, `it8888ctl setup`. The f
 | 280h-2FFh, 46E8h | 8680h-86FFh | PicoMEM, VGA switch-on port |
 | A78h-A7Fh | 8A78h-8A7Fh | Plug and Play cards (A79h) |
 | 100h-107h | 8500h-8507h | VGA 102h, only with `setup vga`, in place of the row above |
-| 1D0h-1D3h | 85D0h-85D3h | PicoGUS control port |
+| 1C0h-1FFh | 85C0h-85FFh | PicoGUS control port (1D0h), IDE on a sound card (1E8h or 1F0h) |
 
 These are all the port windows the IT8888 has: six of the IT8888 (config 58h-6Ch, at most 128 ports each). The last one, 58h, is used since 2026-12-26 and passed on the M93p that day with a whole `regress.ps1` run. Before, the PicoGUS control port took the place of the VGA's 102h and needed a power-on of its own.
 
@@ -102,6 +102,7 @@ The setup asks a PicoGUS for its firmware and mode and lists them. To change the
 ```powershell
 .\picogus_mode.ps1 sb     # Sound Blaster
 .\picogus_mode.ps1 gus    # GUS
+.\picogus_mode.ps1 psg    # also usb, adlib and midi: see "The rest of the PicoGUS" below
 ```
 
 It saves the mode in the card, then resets the slot and the ISA bus as `recover.ps1` does, which restarts the PicoGUS in the new mode while the PC runs. Every card on that ISA8888 is reset with it and set up again. The last line says which mode the card runs in. Passed on the M93p on 2026-12-26 behind the ASM1083: to Sound Blaster and 12 s later back to GUS, about 10 s each, with a floppy controller and an NE2000 on the same bus and no slow access.
@@ -113,6 +114,41 @@ Without the bus reset, `pgus_set_sb_mode_safe.ps1` (and `-BackToGus`) in `softwa
 - The card changes when it starts again: after a power-off at the wall for 30 s, or after at least 30 s of sleep and then `recover.ps1`. Until then it plays on in the old mode, the setup says which mode is waiting, and the other command takes the change back.
 - It needs an `it8888ctl.exe` built on or after 2026-12-26 ([rebuild only the tool](#recovery-without-a-power-off)). A boot that was set up by an older one has to be started again first.
 - Passed on the M93p on 2026-12-26 behind the ASM1083: GUS to Sound Blaster, 5 minutes after a whole `regress.ps1` run in the same boot, then a power-off, and back to GUS with sleep and `recover.ps1`. The setup found `picogus-sb-dbopl3 v4.1.1` with DSP 2.01, then `picogus-gus v4.1.1`.
+
+## The rest of the PicoGUS
+
+**Passed on the M93p on 2026-12-26 and 27, firmware v4.1.1:** Tandy, CMS and AdLib sounded right, the joystick's four axes and four buttons moved with an Xbox gamepad, a USB mouse sent 1196 messages, and the CD-ROM drive read 128 KB twice at 189 KB/s, both the same. The MIDI port played every note on a Roland SC-88. For games see [DOSBox-X](dosbox-x.md#the-other-parts-of-a-picogus).
+
+A PicoGUS is more than a GUS and a Sound Blaster. What it has depends on its mode:
+
+| Mode | Has |
+| --- | --- |
+| `gus` | GUS, MIDI, joystick |
+| `sb` | Sound Blaster, AdLib, CD-ROM, MIDI, joystick |
+| `psg` | Tandy 3-voice, CMS/Game Blaster, MIDI, joystick, mouse |
+| `usb` | CD-ROM, MIDI, joystick, mouse |
+| `adlib` | AdLib, MIDI, joystick, mouse |
+| `midi` | MIDI with its interrupt, joystick |
+
+`it8888ctl pgus-test` tries all that the present mode has. Names after it pick parts: `midi`, `tandy`, `cms`, `adlib`, `cd`, `joy`, `mouse`.
+
+1. Take a real Sound Blaster out first: it has the same ports, and the test leaves those out next to one.
+2. Plug what you want to test into the PicoGUS's own USB socket, not the PC's: an Xbox-type or DualShock 4 gamepad, a mouse, or a stick formatted as FAT32 with an .iso file in its top folder. One at a time, or all on a hub.
+3. Headphones or speakers go on the PicoGUS as usual. MIDI comes out of its 3.5 mm MIDI jack and needs a synthesizer, with an adapter to the 5-pin plug wired as "Type A". On a Roland SC-88, set the COMPUTER switch on the back to MIDI.
+
+From `software\testbed` in an administrator PowerShell:
+
+```powershell
+.\picogus_mode.ps1 psg            # Tandy and CMS
+& ..\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64\it8888ctl.exe pgus-test
+.\picogus_mode.ps1 usb            # CD-ROM
+& ..\drivers\windows\win10-kmdf\it8888vdma\dist\Debug_x64\it8888ctl.exe pgus-test
+.\picogus_mode.ps1 gus            # back
+```
+
+Each sound part plays C E G C. The Tandy chip cannot be read, so for that one your ears are the whole test. The CD-ROM test reads 128 KB twice and compares. For the joystick and the mouse it waits 10 seconds (`seconds=N`) while you move them. The joystick is good only when all four axes and all four buttons moved.
+
+`it8888ctl pgus-set` shows the card's settings. `joy=1`, `mouse=3F8`, `cd=250` and the others change one until the card starts again, or for good with `save`. The test itself puts back what it changes.
 
 ## A Sound Blaster 16 CT2230
 
@@ -211,9 +247,46 @@ The UDS-IS11 answers at no port after power-on. It is woken through port 779h, w
 
 It switches each of 17 bus lines on and off (all but reset) and looks at all of them, which finds a solder bridge on a new header. It cannot see a pin with no contact: the drive part does that. Then it looks for drives at IDs 0 to 6, prints their name and size and reads the first 64 KB twice. Nothing is written to a drive.
 
+`scsi-test write=1` also tests writing, on the drive with ID 1 (not run on the card yet). It writes 64 KB at block 2048 and 64 KB in the last 128 blocks, reads both back, compares, and writes zeros there again. It starts only if those blocks and the first 64 KB read as zeros. That does not prove that the rest of the disk is empty, so use a blank image. If it is stopped halfway, its pattern may stay on the disk.
+
 The UDS-IS11 has holes for a 50-pin header (CON1, pin 1 is the square one). With a header there, a BlueSCSI v2 desktop board goes on a 50-wire ribbon, set to Target and TRM_ON, with a disk image on its SD card. In PowerShell, `fsutil file createnew E:\HD10_512.img 104857600` makes a blank 100 MB disk at ID 1 (`E:` is the SD card). The BlueSCSI also needs its own 5 V supply.
 
 If `scsi-test` finds drives that "left the bus early", at IDs that change from run to run, look at `bluescsi.ini` and `log.txt` on the SD card. A line `InitiatorMode=1`, left from imaging a drive, overrides the jumpers: the BlueSCSI then looks for drives itself. In the quiet second DB0, DB7, DBP and SEL are on. Remove the line, then switch the power off and on.
+
+## IDE on a sound card
+
+**Simulation only so far (2026-12-26).** `it8888ctl ide-test` is for the IDE header of a sound card such as the CT2940. It switches that part of the card on at 1E8h and 3EEh without an interrupt, names the drives on it, and reads the start of each one twice: a hard disk, or a CD drive with a data CD in it. It only reads.
+
+IDE's data port moves 16 bits at a time, so the card needs all 16 data lines: put it straight into the ISA8888's own slot. The [male-to-male connector](#two-cards-on-one-isa8888) carries only the 8-bit part. If it gets the 16-bit part too, IDE needs from that at least SBHE# (C1), SD8 to SD15 (C11 to C18), IOCS16# (D2) and ground (D18).
+
+```powershell
+.\it8888ctl.exe setup             # not `setup scsi`, which closes the IDE ports
+.\it8888ctl.exe ide-test          # must end with RESULT: PASS
+```
+
+With only 8 data lines the test still finds the drive, and then says that the other half of the data does not arrive. A boot set up by an `it8888ctl.exe` from before this change has the IDE ports closed: power off first.
+
+## A multi-I/O card
+
+**Simulation only so far (2026-12-27).** `it8888ctl io-test` checks the parts of a multi-I/O card at the addresses that all these cards share, so it does not matter which chip is on it:
+
+| Part | ISA ports | What it does |
+| --- | --- | --- |
+| Serial | 3F8h, 2F8h, 3E8h, 2E8h | names the chip type, sends 264 bytes round inside the chip, checks the modem lines and the speed |
+| Parallel | 378h, 278h, 3BCh | writes 256 data values and reads them back, tells whether it works both ways |
+| Game port | 201h | times the axes of a joystick; without a joystick it cannot see the port |
+| IDE | 1F0h, 3F6h | names each drive and reads from it, as [`ide-test`](#ide-on-a-sound-card); needs a 16-bit slot and a drive |
+| Floppy controller | 3F0h | says whether it answers; `regress.ps1 -Card fdc` tests it with a drive |
+
+1. Set the jumpers to COM1 and COM2, LPT1 (378h), IDE primary, floppy enabled. Take out any other floppy controller, and a modem that has the same serial port.
+2. Power off at the wall, put the card in, boot.
+
+```powershell
+.\it8888ctl.exe setup             # not `setup scsi`, which closes the IDE ports
+.\it8888ctl.exe io-test           # must end with RESULT: PASS
+```
+
+Nothing leaves the serial ports, a printer gets no strobe, and no drive is written. The test uses no interrupt.
 
 ## Recovery without a power-off
 

@@ -74,6 +74,27 @@ int main(void) {
     CHECK(isa8888_scsi_cmd(&s, 1, rd10, 10, buf, 100, &got, &st) == 0 && got == 100 && buf[100] == 0x99);
     CHECK(isa8888_scsi_cmd(&s, 1, bad_op, 6, buf, 100, &got, &st) == 0 && st == 2 && got == 0);
   }
+  /* writes: to a drive that can be written, that cannot, that wants too much, and none through isa8888_scsi_cmd */
+  {
+    static uint8_t disk[300 * 512], w[128 * 512];
+    uint8_t wr[10] = {0x2A, 0, 0, 0, 0, 100, 0, 0, 128, 0};
+    for (i = 0; i < sizeof(w); ++i) w[i] = (uint8_t)(i * 31 + i / 512 + 1);
+    be = on(&b); b.c.drives = 2; b.c.blocks = 300; b.c.disk = disk;
+    CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 0);
+    all = b.n;
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, sizeof(w), &got, &st) == 0 && st == 0 && got == sizeof(w) && !b.last_write && b.c.st == SC_FREE);
+    printf("64 KB written: %ld accesses\n", b.n - all);
+    CHECK(!memcmp(disk + 100 * 512, w, sizeof(w)) && !disk[100 * 512 - 1] && !disk[228 * 512]);
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, 512, &got, &st) == 2 && s.why && got == 512 && b.c.resets && b.c.st == SC_FREE);
+    b.c.greedy = 1;
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, sizeof(w), &got, &st) == 2 && s.why && got == sizeof(w));
+    b.c.greedy = 0;
+    CHECK(isa8888_scsi_cmd(&s, 1, wr, 10, buf, sizeof(buf), &got, &st) == 2 && s.why && got == 0);
+    CHECK(isa8888_scsi_write(&s, 2, wr, 10, w, sizeof(w), &got, &st) == 1 && got == 0);
+    b.c.disk = NULL;
+    CHECK(isa8888_scsi_write(&s, 1, wr, 10, w, sizeof(w), &got, &st) == 0 && st == 2 && got == 0);
+    CHECK(isa8888_scsi_cmd(&s, 1, sense, 6, buf, 18, &got, &st) == 0 && buf[2] == 7 && buf[12] == 0x27);
+  }
   /* asleep until it gets its key, which only one of the ports 379h takes */
   be = on(&b); b.c.asleep = 1;
   CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 1);

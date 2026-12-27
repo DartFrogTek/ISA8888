@@ -8,7 +8,7 @@
 #   1. upstream\ submodule at the pinned commit (added on first run if missing)
 #   2. apply patches\dosbox-x-hooks.patch (4 small hooks) unless already applied
 #   3. copy the bridge into dosbox-x\src\hardware:
-#        glue\isa8888.cpp, isa8888_fdc.cpp         GPL glue (DOSBox-X side)
+#        glue\isa8888.cpp, _fdc.cpp, _cd.cpp       GPL glue (DOSBox-X side)
 #        software\core\cards, software\core\backends   MIT core and backends
 #        driver public.h -> it8888_public.h        the driver's IOCTL contract
 #   4. build with Visual Studio 2022 (msbuild, x64)
@@ -149,11 +149,23 @@ if (Select-String -Path (Join-Path $dbx "src\ints\bios.cpp") -Pattern "ISA8888_L
     } finally { Pop-Location }
     Say "legacy boot hook applied"
 }
+# the CD-ROM drive on a PicoGUS (2026-12-27): IMGMOUNT takes ISA8888-CD
+if (Select-String -Path $vcx -Pattern "isa8888_cd.cpp" -SimpleMatch -Quiet) {
+    Say "CD-ROM hooks already applied"
+} else {
+    Push-Location $dbx
+    try {
+        git apply --ignore-whitespace (Join-Path $here "patches\dosbox-x-cdrom.patch")
+        if ($LASTEXITCODE -ne 0) { throw "patches\dosbox-x-cdrom.patch did not apply" }
+    } finally { Pop-Location }
+    Say "CD-ROM hooks applied"
+}
 
 # 3. bridge files
 $files = @(
     @{ Src = Join-Path $here "glue\isa8888.cpp";                              Dst = "isa8888.cpp" },
     @{ Src = Join-Path $here "glue\isa8888_fdc.cpp";                          Dst = "isa8888_fdc.cpp" },
+    @{ Src = Join-Path $here "glue\isa8888_cd.cpp";                           Dst = "isa8888_cd.cpp" },
     @{ Src = Join-Path $core "cards\isa8888_bridge.c";                       Dst = "isa8888_bridge.c" },
     @{ Src = Join-Path $core "cards\isa8888_bridge.h";                       Dst = "isa8888_bridge.h" },
     @{ Src = Join-Path $core "cards\isa8888_gf1.h";                          Dst = "isa8888_gf1.h" },
@@ -176,6 +188,8 @@ $files = @(
     @{ Src = Join-Path $core "cards\isa8888_pair.h";                            Dst = "isa8888core\cards\isa8888_pair.h" },
     @{ Src = Join-Path $core "backends\sim\isa8888_pair_sim.c";                 Dst = "isa8888core\backends\sim\isa8888_pair_sim.c" },
     @{ Src = Join-Path $core "backends\sim\isa8888_pair_sim.h";                 Dst = "isa8888core\backends\sim\isa8888_pair_sim.h" },
+    @{ Src = Join-Path $core "cards\isa8888_mke.c";                             Dst = "isa8888core\cards\isa8888_mke.c" },
+    @{ Src = Join-Path $core "cards\isa8888_mke.h";                             Dst = "isa8888core\cards\isa8888_mke.h" },
     @{ Src = Join-Path $core "cards\isa8888_irqline.h";                      Dst = "isa8888core\cards\isa8888_irqline.h" },
     @{ Src = Join-Path $core "cards\isa8888_irqwire.h";                      Dst = "isa8888core\cards\isa8888_irqwire.h" },
     @{ Src = Join-Path $core "fdc\fdc.c";                                    Dst = "isa8888core\fdc\fdc.c" },

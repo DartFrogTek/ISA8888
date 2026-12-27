@@ -56,6 +56,14 @@ ${CC:-cc} $cflags \
 ${CC:-cc} $cflags \
   "$here/test_scsi.c" "$core/cards/isa8888_scsi.c" -o "$out/test_scsi"
 ${CC:-cc} $cflags \
+  "$here/test_ide.c" "$core/cards/isa8888_ide.c" -o "$out/test_ide"
+${CC:-cc} $cflags \
+  "$here/test_multi.c" "$core/cards/isa8888_multi.c" -o "$out/test_multi"
+${CC:-cc} $cflags \
+  "$here/test_pgus.c" "$core/cards/isa8888_pgus.c" "$core/cards/isa8888_mke.c" "$core/cards/isa8888_gf1.c" -o "$out/test_pgus"
+${CC:-cc} $cflags -I"$core/cards" \
+  "$here/test_ports.c" "$core/cards/isa8888_bridge.c" -o "$out/test_ports"
+${CC:-cc} $cflags \
   "$here/test_irq_route.c" "$core/hw/irq_route.c" -o "$out/test_irq_route"
 ${CC:-cc} $cflags \
   "$here/test_irqline.c" -o "$out/test_irqline"
@@ -87,6 +95,10 @@ ${CC:-cc} $cflags \
 "$out/test_find"
 "$out/test_pnp"
 "$out/test_scsi"
+"$out/test_ide"
+"$out/test_multi"
+"$out/test_pgus"
+"$out/test_ports"
 "$out/test_recover"
 "$out/test_irq_route"
 "$out/test_irqline"

@@ -1,0 +1,133 @@
+diff --git a/src/dos/dos_programs.cpp b/src/dos/dos_programs.cpp
+--- a/src/dos/dos_programs.cpp
++++ b/src/dos/dos_programs.cpp
+@@ -6419,8 +6419,9 @@
+ 				if (commandLine.empty())
+ 					continue;
+ 
+-				if (commandLine == "empty") {
+-					/* special name */
++				bool ISA8888_IsCdName(const char *path);
++				if (commandLine == "empty" || ISA8888_IsCdName(commandLine.c_str())) {
++					/* special name; ISA8888-CD is the CD-ROM drive on the real card */
+ 					paths.push_back(commandLine);
+ 					continue;
+ 				}
+diff --git a/src/dos/dos_mscdex.cpp b/src/dos/dos_mscdex.cpp
+--- a/src/dos/dos_mscdex.cpp
++++ b/src/dos/dos_mscdex.cpp
+@@ -432,6 +432,16 @@
+ 	if (*cdrom) (*cdrom)->Release();
+ 	*cdrom = NULL;
+ 
++	// ISA8888: the CD-ROM drive on the real card (isa8888_cd.cpp)
++	CDROM_Interface *ISA8888_NewCdrom(const char *path);
++	if ((*cdrom = ISA8888_NewCdrom(physicalPath)) != NULL) {
++		(*cdrom)->Addref();
++		if ((*cdrom)->SetDevice(physicalPath,forceCD)) return 0;
++		(*cdrom)->Release();
++		*cdrom = NULL;
++		return 3;
++	}
++
+ 	// Get Mounttype and init needed cdrom interface
+ 	switch (CDROM_GetMountType(physicalPath,forceCD)) {
+ 		case 0x00: {	
+diff --git a/src/dos/drive_iso.cpp b/src/dos/drive_iso.cpp
+--- a/src/dos/drive_iso.cpp
++++ b/src/dos/drive_iso.cpp
+@@ -1052,6 +1052,9 @@
+ 	return false;
+ }
+ 
++bool ISA8888_CdAudioOnly(CDROM_Interface *cd); /* isa8888_cd.cpp */
++bool ISA8888_CdOtherDisc(CDROM_Interface *cd);
++
+ bool CDROM_IsAudioOnly(CDROM_Interface *cd) {
+ 	if (cd->class_id == CDROM_Interface::ID_IMAGE) {
+ 		CDROM_Interface_Image *cdimg = (CDROM_Interface_Image*)cd;
+@@ -1059,7 +1062,16 @@
+ 			return true;
+ 	}
+ 
+-	return false;
++	return ISA8888_CdAudioOnly(cd);
++}
++
++/* another disc in the drive on the real card: its directory and label */
++static void ISA8888_CdFresh(isoDrive *drv, CDROM_Interface *cd, uint8_t unit, char *discLabel) {
++	char buffer[32] = { 0 };
++	if (!cd || !ISA8888_CdOtherDisc(cd)) return;
++	drv->EmptyCache();
++	if (!MSCDEX_GetVolumeName(unit, buffer)) strcpy(buffer, "");
++	Set_Label(buffer,discLabel,true);
+ }
+ 
+ isoDrive::isoDrive(char driveLetter, const char* fileName, uint8_t mediaid, int& error, std::vector<std::string>& options) {
+@@ -1196,6 +1208,7 @@
+ }
+ 
+ bool isoDrive::FileOpen(DOS_File **file, const char *name, uint32_t flags) {
++	ISA8888_CdFresh(this,cdrom,subUnit,discLabel);
+ #if !defined(OSFREE)
+ 	FileStat_Block file_stat;
+ 	bool success;
+@@ -1266,6 +1279,7 @@
+ }
+ 
+ bool isoDrive::TestDir(const char *dir) {
++	ISA8888_CdFresh(this,cdrom,subUnit,discLabel);
+ #if !defined(OSFREE)
+ 	if (is_udf) {
+ 		UDFFileIdentifierDescriptor fid;
+@@ -1283,6 +1297,7 @@
+ }
+ 
+ bool isoDrive::FindFirst(const char *dir, DOS_DTA &dta, bool fcb_findfirst) {
++	ISA8888_CdFresh(this,cdrom,subUnit,discLabel);
+ #if !defined(OSFREE)
+ 	if (is_udf) {
+ 		UDFFileIdentifierDescriptor fid;
+@@ -1455,6 +1470,7 @@
+ }
+ 
+ bool isoDrive::GetFileAttr(const char *name, uint16_t *attr) {
++	ISA8888_CdFresh(this,cdrom,subUnit,discLabel);
+ 	*attr = 0;
+ 
+ #if !defined(OSFREE)
+@@ -1512,6 +1528,7 @@
+ }
+ 
+ bool isoDrive::FileExists(const char *name) {
++	ISA8888_CdFresh(this,cdrom,subUnit,discLabel);
+ #if !defined(OSFREE)
+ 	if (is_udf) {
+ 		UDFFileIdentifierDescriptor fid;
+diff --git a/src/hardware/Makefile.am b/src/hardware/Makefile.am
+--- a/src/hardware/Makefile.am
++++ b/src/hardware/Makefile.am
+@@ -8,7 +8,7 @@
+ noinst_LIBRARIES = libhardware.a
+ 
+ libhardware_a_SOURCES = isa8888.cpp isa8888_bridge.c isa8888_backend_win32.c isa8888_backend_sim.c \
+-			isa8888_fdc.cpp isa8888core/cards/isa8888_floppy.c isa8888core/fdc/fdc.c isa8888core/backends/sim/isa8888_fdc_sim.c isa8888core/hw/it8888_cfg.c isa8888core/cards/isa8888_share.c isa8888core/cards/isa8888_pair.c isa8888core/backends/sim/isa8888_pair_sim.c adlib.cpp dma.cpp gameblaster.cpp hardware.cpp imfc.cpp iohandler.cpp joystick.cpp keyboard.cpp \
++			isa8888_fdc.cpp isa8888core/cards/isa8888_floppy.c isa8888core/fdc/fdc.c isa8888core/backends/sim/isa8888_fdc_sim.c isa8888core/hw/it8888_cfg.c isa8888core/cards/isa8888_share.c isa8888core/cards/isa8888_pair.c isa8888core/backends/sim/isa8888_pair_sim.c isa8888_cd.cpp isa8888core/cards/isa8888_mke.c adlib.cpp dma.cpp gameblaster.cpp hardware.cpp imfc.cpp iohandler.cpp joystick.cpp keyboard.cpp \
+ 			memory.cpp mixer.cpp pcspeaker.cpp pci_bus.cpp pic.cpp sblaster.cpp tandy_sound.cpp timer.cpp \
+ 			vga.cpp vga_attr.cpp vga_crtc.cpp vga_dac.cpp vga_draw.cpp vga_gfx.cpp vga_other.cpp \
+ 			vga_memory.cpp vga_misc.cpp vga_seq.cpp vga_xga.cpp vga_s3.cpp vga_s3d.cpp vga_tseng.cpp vga_paradise.cpp \
+diff --git a/vs/dosbox-x.vcxproj b/vs/dosbox-x.vcxproj
+--- a/vs/dosbox-x.vcxproj
++++ b/vs/dosbox-x.vcxproj
+@@ -1568,6 +1568,11 @@
+       <CompileAs>CompileAsC</CompileAs>
+       <PrecompiledHeader>NotUsing</PrecompiledHeader>
+     </ClCompile>
++    <ClCompile Include="..\src\hardware\isa8888_cd.cpp" />
++    <ClCompile Include="..\src\hardware\isa8888core\cards\isa8888_mke.c">
++      <CompileAs>CompileAsC</CompileAs>
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
+     <ClCompile Include="..\src\hardware\esfmu\esfm.c" />
+     <ClCompile Include="..\src\hardware\esfmu\esfm_registers.c" />
+     <ClCompile Include="..\src\hardware\floppy.cpp" />

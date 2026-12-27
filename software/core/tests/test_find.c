@@ -200,6 +200,7 @@ int main(void)
   /* its saved mode is not what it plays until the next power-on */
   CHECK(run(&b, C_PGUS | C_GUS, 5, 0x8000, &f, -1) == 0 && f.pgus && f.gus && !f.sb && f.pgus_mode == 5);
   CHECK(isa8888_pgus_mode_now("picogus-gus v4.1.1", 5) == 1 && isa8888_pgus_mode_now("picogus-sb-dbopl3 v4.1.1", 1) == 5);
+  CHECK(isa8888_pgus_mode_now("picogus-usb v4.1.1", 1) == 6 && isa8888_pgus_mode_now("picogus-psg v4.2.0", 1) == 4 && isa8888_pgus_mode_now("picogus-mpu401 v4.1.1", 1) == 3 && isa8888_pgus_mode_now("picogus-adlib-dbopl3 v4.1.1", 1) == 2);
   CHECK(isa8888_pgus_mode_now(fw, 7) == 7);
   /* next to a VGA that is off: both are found in one boot */
   CHECK(run(&b, C_PGUS | C_GUS | C_VGA_OFF, 1, 0x8000, &f, -1) == 0 && f.pgus && f.gus && f.video_woken);

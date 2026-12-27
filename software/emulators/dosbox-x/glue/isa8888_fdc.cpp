@@ -42,6 +42,7 @@
 #include "logging.h"
 #include "setup.h"
 #include "control.h"
+#include "pic.h"
 #include "timer.h"
 #include "mem.h"
 #include "regs.h"
@@ -221,6 +222,14 @@ struct fdc_in_dos {
     fdc_in_dos() : flag(PhysMake(DOS_SDA_SEG, DOS_SDA_OFS + 1)) { mem_writeb(flag, (uint8_t)(mem_readb(flag) + 1u)); }
     ~fdc_in_dos() { mem_writeb(flag, (uint8_t)(mem_readb(flag) - 1u)); }
 };
+
+/* For isa8888_cd.cpp, which reads in the emulator's thread: after a piece of a read the
+   guest's interrupts (sound, timer) run until DOSBox-X's clock is at `until` (PIC_FullIndex). */
+bool ISA8888_GuestCanRun(void) { return fdc_guest_can_run(); }
+void ISA8888_GuestCatchUp(double until) {
+    fdc_in_dos in_dos;
+    while ((double)PIC_FullIndex() < until) fdc_guest_step();
+}
 
 /* One sector, for the emulator's thread. */
 static int fdc_read(uint32_t lba, uint8_t *out) {

@@ -72,6 +72,7 @@ typedef struct isa8888_config {
   uint16_t base; /* guest base port of the card (0x240 GUS, 0x220 SB) */
   int irq;       /* guest IRQ to raise, -1 = none */
   int dma;       /* guest/real 8-bit DMA channel (1 or 3), -1 = none */
+  int midi_irq;  /* guest IRQ of a MIDI port at 330h/331h in its intelligent mode, -1 (default) = none */
 
   isa8888_port_range ranges[ISA8888_MAX_RANGES];
   int n_ranges;
@@ -405,6 +406,11 @@ typedef struct isa8888_host {
      has returned; with wait, returns only then. */
   int (*job_start)(void *ctx, void (*fn)(void *arg), void *arg);
   int (*job_done)(void *ctx, int wait);
+  /* Optional: the guest's own time in us.  With it, a game reads the joystick
+     (port 201h) as the bridge measured it: a game counts loops to measure a
+     stick, and the emulator runs in bursts, so on the real port the count
+     would depend on when the emulator rests. */
+  uint64_t (*guest_us)(void *ctx);
 } isa8888_host;
 
 typedef struct isa8888_stats {
@@ -506,6 +512,12 @@ typedef struct isa8888_stats {
   uint32_t sb_guard_blocks; /* rule 6: guard read failed or slow: DDMA calls stopped */
   uint64_t sb_guard_wait_us; /* rule 6: off-bus waits after the guard reads */
   uint32_t gus_guard_reads;  /* GUS rule 6 (gus_rule6_read): reads of base+6 before a DDMA arm or at exit */
+  uint32_t joy_samples;      /* joystick: times the bridge measured the sticks */
+  uint32_t joy_reused;       /* joystick: game measurements answered from one a few ms old */
+  uint32_t joy_max_us;       /* joystick: longest measurement */
+  uint64_t joy_us;           /* joystick: time in them */
+  uint32_t midi_irqs;        /* MIDI port: interrupts raised to the guest */
+  uint32_t midi_looks;       /* MIDI port: status reads by the bridge for them */
   /* NE2000 (card = ne2k) */
   uint64_t ne_word_reads, ne_word_writes; /* 16-bit data port accesses sent as one 16-bit cycle */
   uint32_t ne_isr_polls;     /* ISR reads by the bridge (tick polls and after a guest IMR/ISR write) */
@@ -551,6 +563,11 @@ void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked);
 
 /* Call about once per emulated millisecond. */
 void isa8888_tick(isa8888_bridge *br);
+/* midi_irq: call it every 0.1 ms or so of guest time after the guest wrote to
+   330h, until it returns 0.  The port takes a moment to ask for the next event,
+   and events of one chord come one by one: at one look a tick a chord would
+   come apart.  1 = nothing yet, look again. */
+int isa8888_midi_poll(isa8888_bridge *br);
 /* GUS: one extra card IRQ status poll (call it between ticks for a faster
    wave IRQ; the host decides how often). */
 void isa8888_poll_irq(isa8888_bridge *br);

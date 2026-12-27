@@ -15,6 +15,8 @@
 !apps/st3/c/ST3.SET
 !apps/gusflop/c/GUSFLOP.ASM
 !apps/gusflop/c/GUSFLOP.COM
+!apps/pgplay/c/PGPLAY.ASM
+!apps/pgplay/c/PGPLAY.COM
 !doom/DEFAULT.CFG
 !doom/DOOMGUS.CFG
 !doom/DOOMGUSM.CFG

@@ -29,6 +29,10 @@
 #include "../../../../../../core/cards/isa8888_find.c"
 #include "../../../../../../core/cards/isa8888_pnp.c"
 #include "../../../../../../core/cards/isa8888_scsi.c"
+#include "../../../../../../core/cards/isa8888_ide.c"
+#include "../../../../../../core/cards/isa8888_multi.c"
+#include "../../../../../../core/cards/isa8888_mke.c"
+#include "../../../../../../core/cards/isa8888_pgus.c"
 /* 8xxx = the selected card's port block (several cards) */
 #include "card_ports.h"
 
@@ -9030,9 +9034,9 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
     puts("setup [plan] [pgus] [vga] [scsi]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
          "  Once per boot, before any card access.  Run again in the same boot it writes nothing and lists the cards again.\n"
          "  plan: print the windows, touch nothing.\n"
-         "  pgus: accepted, no effect: the PicoGUS control port (1D0h, at 85D0h) is always opened.\n"
+         "  pgus: accepted, no effect: the PicoGUS control port (1D0h, at 85D0h) is always opened, except with scsi.\n"
          "  vga: opens port 102h, which some VGA cards need to switch on, in place of the one for Plug and Play cards (A79h).\n"
-         "  scsi: opens port 779h, which wakes a UMAX UDS-IS11 SCSI card (`scsi-test`), in place of the PicoGUS control port.\n"
+         "  scsi: opens port 779h, which wakes a UMAX UDS-IS11 SCSI card (`scsi-test`), in place of the PicoGUS control port and IDE.\n"
          "  Exit 0 = ready, 2 = refused (nothing written), 3 = failed (power off at the wall for 30 s)");
     return 2;
   }
@@ -9242,7 +9246,8 @@ static int cmd_modem_test(HANDLE h, int ac, char **av) {
 }
 
 /* ---- scsi-test (2026-12-26): a SCSI card with an NCR 5380 inside, and what is on its cable ----
-   core isa8888_scsi.c: port I/O by hand, no interrupt, no DMA.  It only reads from drives. */
+   core isa8888_scsi.c: port I/O by hand, no interrupt, no DMA.  It only reads
+   from drives, unless `write=<ID>` names one whose test blocks are all zero. */
 static int sc_stop(void) {
   puts("RESULT: STOPPED: a card access was refused or slow. Power off at the wall for 30 s before anything else");
   return 3;
@@ -9316,6 +9321,69 @@ static int sc_drive_test(isa8888_scsi *s, int id, const uint8_t *inq) {
             a[0] == 'E' && a[1] == 'R' ? "it starts with a Macintosh partition map" : "no known start");
   return diff != 0;
 }
+/* 64 KB there or back: 0 = done, 1 = not (said why), -1 = stopped */
+static int sc_block64(isa8888_scsi *s, int id, uint32_t lba, uint8_t *in, const uint8_t *out, const char *what) {
+  static const uint8_t sense[6] = {3, 0, 0, 0, 18, 0};
+  uint8_t c[10] = {0}, st = 0xFF, a[18];
+  uint32_t got = 0;
+  uint64_t t = su_now_us(NULL);
+  int rc;
+  c[0] = out ? 0x2A : 0x28;
+  c[2] = (uint8_t)(lba >> 24); c[3] = (uint8_t)(lba >> 16); c[4] = (uint8_t)(lba >> 8); c[5] = (uint8_t)lba;
+  c[8] = 128;
+  rc = out ? isa8888_scsi_write(s, id, c, 10, out, 65536, &got, &st) : isa8888_scsi_cmd(s, id, c, 10, in, 65536, &got, &st);
+  t = su_now_us(NULL) - t;
+  if (rc < 0) return -1;
+  if (rc || st || got != 65536) {
+    printf("  %s at block %lu: %s after %lu bytes, status %02X\n", what, (unsigned long)lba, rc && s->why ? s->why : rc ? "the drive does not answer" : "refused", (unsigned long)got, st);
+    if (!rc && st == 2) {
+      if ((rc = isa8888_scsi_cmd(s, id, sense, 6, a, 18, &got, &st)) < 0) return -1;
+      if (!rc && !st && got >= 14) printf("  the drive says: sense %X/%02X/%02X%s\n", a[2] & 15, a[12], a[13], (a[2] & 15) == 7 ? " (write-protected)" : "");
+    }
+    return 1;
+  }
+  printf("  %s 64 KB at block %lu: %lu KB/s\n", what, (unsigned long)lba, (unsigned long)(t ? 65536000ull / t : 0));
+  return 0;
+}
+/* Writes 64 KB in two places of a blank disk, reads both back, and puts the zeros back.
+   0 = all right, 1 = a fault, 2 = not started: nothing written, -1 = stopped */
+static int sc_write_test(isa8888_scsi *s, int id) {
+  static uint8_t w[2][65536], r[65536];
+  static const uint8_t cap[10] = {0x25};
+  uint8_t st = 0xFF;
+  uint32_t at[2], got, last, i, wrong, first = 0;
+  int k, rc, pass, bad = 0;
+  if ((rc = isa8888_scsi_cmd(s, id, cap, 10, r, 8, &got, &st)) < 0) return -1;
+  last = sc_be32(r);
+  if (rc || st || got < 8 || sc_be32(r + 4) != 512 || last < 4096 || last == 0xFFFFFFFFu) { puts("  no write test: it needs 512-byte blocks and 2 MB or more"); return 2; }
+  at[0] = 2048; at[1] = last - 127u;
+  printf("write test on ID %d, blocks %lu-%lu and %lu-%lu:\n", id, (unsigned long)at[0], (unsigned long)at[0] + 127, (unsigned long)at[1], (unsigned long)last);
+  for (k = 0; k < 3; ++k) {                       /* block 0 too: a disk in use has something there */
+    if ((rc = sc_block64(s, id, k < 2 ? at[k] : 0, r, NULL, "looking at")) != 0) return rc < 0 ? -1 : 2;
+    for (i = 0; i < 65536 && !r[i]; ++i) { }
+    if (i < 65536) { printf("  not blank: byte %lu there is %02X. Nothing was written\n", (unsigned long)i, r[i]); return 2; }
+  }
+  for (k = 0; k < 2; ++k)
+    for (i = 0; i < 65536; ++i) {
+      uint32_t lba = at[k] + i / 512;             /* every block different, so one in the wrong place shows */
+      w[k][i] = (uint8_t)(i * 7 + (i >> 8) + lba * 13 + (lba >> 8) * 5 + 1);
+    }
+  for (pass = 0; pass < 2; ++pass) {              /* the pattern, then the zeros again */
+    if (pass) memset(w, 0, sizeof(w));
+    for (k = 0; k < 2; ++k)
+      if ((rc = sc_block64(s, id, at[k], NULL, w[k], pass ? "zeros again," : "writing")) != 0) { if (rc < 0) return -1; bad = 1; }
+    for (k = 0; k < 2; ++k) {
+      if ((rc = sc_block64(s, id, at[k], r, NULL, "reading back")) != 0) { if (rc < 0) return -1; bad = 1; continue; }
+      for (i = 0, wrong = 0; i < 65536; ++i)
+        if (r[i] != w[k][i]) { if (!wrong++) first = i; }
+      if (wrong) {
+        printf("  WRONG: %lu of 65536 bytes, the first at %lu: wrote %02X, read %02X\n", (unsigned long)wrong, (unsigned long)first, w[k][first], r[first]);
+        bad = 1;
+      } else puts(pass ? "  zero again" : "  the same as written");
+    }
+  }
+  return bad;
+}
 static int cmd_scsi_test(HANDLE h, int ac, char **av) {
   static const uint16_t at[2] = {0x340, 0x320};
   static const uint8_t inq[6] = {0x12, 0, 0, 0, 36, 0};
@@ -9328,12 +9396,18 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
   long looks, bad;
   int noisy = 0;
   uint8_t d[36], st, v;
-  int i, k, rc = 1, open = 0, found = 0, poor = 0, turn, mute = 0;
-  if (ac > 3 || (ac == 3 && ((port = u32(av[2])) < 0x200 || port > 0x3E0 || (port & 15)))) {
-    puts("scsi-test [port]   a SCSI card with an NCR 5380 inside (UMAX UDS-IS11, chip DTCT-436): the chip, each line of its\n"
+  int i, k, rc = 1, open = 0, found = 0, poor = 0, turn, mute = 0, wid = -1, wrote = -2, usage = 0;
+  for (i = 2; i < ac; ++i) {
+    if (!strncmp(av[i], "write=", 6) && av[i][6] >= '0' && av[i][6] <= '6' && !av[i][7]) wid = av[i][6] - '0';
+    else if (port || (port = u32(av[i])) < 0x200 || port > 0x3E0 || (port & 15)) usage = 1;
+  }
+  if (usage) {
+    puts("scsi-test [port] [write=<ID>]   a SCSI card with an NCR 5380 inside (UMAX UDS-IS11, chip DTCT-436): the chip, each line of its\n"
          "  SCSI bus, then every drive on the cable: its name, its size, and 64 KB read twice.  Works without a drive too.\n"
          "  A UDS-IS11 sleeps after power-on and is woken through port 779h: needs `setup scsi` in this boot.\n"
-         "  port: where it goes, 0x340 (without it) or 0x320.  No interrupt, no DMA, and nothing is written to a drive.\n"
+         "  port: where it goes, 0x340 (without it) or 0x320.  No interrupt, no DMA, and nothing is written to a drive without write=.\n"
+         "  write=1: then also writes to the drive with ID 1, only if it is blank there: 64 KB at block 2048 and in its last\n"
+         "  128 blocks, reads them back and writes the zeros again.  Not for a disk with anything on it that you need.\n"
          "  Exit 0 = the card works, and so does each drive found, 1 = a fault, 2 = not started, 3 = a card access failed\n"
          "  (power off at the wall for 30 s)");
     return 2;
@@ -9421,6 +9495,11 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
     }
     if ((d[0] & 0xE0) == 0x60) { printf("ID %d: a controller with no disk\n", i); continue; }
     if ((rc = sc_drive_test(&s, i, d)) < 0) return sc_stop();
+    if (!rc && i == wid) {
+      if ((d[0] & 0x1F) != 0) { puts("  no write test: not a hard disk"); wrote = 2; }
+      else if ((wrote = sc_write_test(&s, i)) < 0) { puts("The write test did not finish: its pattern may still be on the disk"); return sc_stop(); }
+      if (wrote == 1) rc = 1;
+    }
     poor += rc;
   }
   if (s.blips) printf("BSY came on for a moment %lu times while nobody answered: spikes, not a drive\n", s.blips);
@@ -9433,10 +9512,556 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
     puts("RESULT: FAIL: no drive answers, and the bus is not quiet. That is the cable, its ground wires, or a drive without power or termination");
     return 1;
   }
+  if (!found && wid >= 0) { puts("RESULT: FAIL: the card works, but no drive answers (IDs 0 to 6): nothing was written"); return 1; }
   if (!found) puts("RESULT: PASS: the card works. No drive answers (IDs 0 to 6). If one is connected: its power, its jumpers, the disk image on its card, the ribbon's direction");
   else if (poor) printf("RESULT: FAIL: %d of %d drives had a problem\n", poor, found);
-  else printf("RESULT: PASS: the card works, and %d drive%s\n", found, found == 1 ? " too" : "s too");
+  else if (wid >= 0 && wrote) { printf("RESULT: FAIL: reading works, but nothing was written to ID %d (%s)\n", wid, wrote == 2 ? "see above" : "no such drive"); return 1; }
+  else printf("RESULT: PASS: the card works, and %d drive%s%s\n", found, found == 1 ? " too" : "s too", wid >= 0 ? "; writing works" : "");
   return poor ? 1 : 0;
+}
+
+/* ---- ide-test (2026-12-26): the IDE port of a sound card, and what is on it ----
+   core isa8888_ide.c: port I/O by hand, no interrupt, no DMA; it only reads.  The data port
+   takes 16-bit accesses only (driver: IOCTL_IT8888_PORT_READ/WRITE with Width 2). */
+static int ide_rd16(void *c, uint16_t port, uint16_t *v) {
+  IT8888_PORT_ACCESS a;
+  DWORD r;
+  memset(&a, 0, sizeof(a));
+  a.Port = port; a.Width = 2;
+  if (!ioctl((HANDLE)c, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a), &r)) return 1;
+  *v = (uint16_t)a.Value;
+  return 0;
+}
+static int ide_wr16(void *c, uint16_t port, uint16_t v) {
+  IT8888_PORT_ACCESS a;
+  DWORD r;
+  memset(&a, 0, sizeof(a));
+  a.Port = port; a.Width = 2; a.Value = v;
+  return ioctl((HANDLE)c, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r) ? 0 : 1;
+}
+static void ide_said(const isa8888_ide *s, const char *what) {
+  printf("  %s: %s (status %02X, error %02X)\n", what, s->why ? s->why : "no answer", s->status, s->error);
+}
+/* 0 = read well, 1 = not, -1 = stopped */
+static int ide_same(const uint8_t *a, const uint8_t *b, uint32_t n) {
+  uint32_t i, diff = 0;
+  for (i = 0; i < n; ++i) diff += a[i] != b[i];
+  for (i = 0; i < n && !a[i]; ++i) { }
+  if (diff) printf("  both readings DIFFER in %lu bytes\n", (unsigned long)diff);
+  else printf("  both readings are the same; %s\n", i == n ? "all zero" : a[510] == 0x55 && a[511] == 0xAA ? "it starts with a PC boot sector" :
+              n >= 32768 && !memcmp(a + 1, "CD001", 5) ? "a CD with files (ISO 9660)" : "no known start");
+  return diff != 0;
+}
+static int ide_drive_test(isa8888_ide *s, int unit, const isa8888_ide_drive *d) {
+  static uint8_t a[65536], b[65536];
+  static const uint8_t tur[12] = {0}, sense[12] = {3, 0, 0, 0, 18}, cap[12] = {0x25};
+  uint8_t rd[12] = {0x28};
+  uint32_t got = 0, n = 65536;
+  uint64_t t;
+  int k, rc = 0;
+  if (!d->packet) {
+    printf("  %lu sectors = %lu MB, by %s\n", (unsigned long)d->sectors, (unsigned long)((uint64_t)d->sectors * 512u / 1000000u), d->lba ? "sector number (LBA)" : "cylinder, head and sector");
+    if (d->sectors < 128) { puts("  no size this test can use"); return 1; }
+  } else {
+    if (d->kind != 5) { puts("  not a CD drive: nothing read from it"); return 0; }
+    for (k = 0; k < 40; ++k) {                       /* "I was reset", then a disc that starts to turn */
+      if ((rc = isa8888_ide_packet(s, unit, tur, NULL, 0, &got)) <= 0) break;
+      if ((rc = isa8888_ide_packet(s, unit, sense, a, 18, &got)) < 0) return -1;
+      if (rc || got < 14) { ide_said(s, "asking for its state"); return 1; }
+      if (a[12] == 0x3A) { puts("  no disc in it: put a data CD in to read from it"); return 0; }
+      if ((a[2] & 15) != 6 && a[12] != 4) { printf("  not ready: sense %X/%02X/%02X\n", a[2] & 15, a[12], a[13]); return 1; }
+      Sleep(500);
+      rc = 1;
+    }
+    if (rc < 0) return -1;
+    if (rc) { puts("  not ready after 20 s"); return 1; }
+    if ((rc = isa8888_ide_packet(s, unit, cap, a, 8, &got)) < 0) return -1;
+    if (rc || got < 8) { ide_said(s, "its size"); return 1; }
+    printf("  %lu blocks of %lu bytes = %lu MB\n", (unsigned long)sc_be32(a) + 1ul, (unsigned long)sc_be32(a + 4), (unsigned long)(((uint64_t)sc_be32(a) + 1u) * sc_be32(a + 4) / 1000000u));
+    if (sc_be32(a + 4) != 2048 || sc_be32(a) < 32) { puts("  not a data CD: nothing read from it"); return 0; }
+    rd[5] = 16; rd[8] = 16;                          /* 32 KB from block 16, where an ISO 9660 disc says what it is */
+    n = 32768;
+  }
+  for (k = 0; k < 2; ++k) {
+    t = su_now_us(NULL);
+    if (d->packet) { rc = isa8888_ide_packet(s, unit, rd, k ? b : a, n, &got); if (!rc && got != n) { s->why = "it stopped early"; rc = 1; } }
+    else rc = isa8888_ide_read(s, unit, d, 0, 128, k ? b : a);
+    t = su_now_us(NULL) - t;
+    if (rc < 0) return -1;
+    if (rc) { ide_said(s, "reading"); return 1; }
+    printf("  read %lu bytes in %lu ms, %lu KB/s\n", (unsigned long)n, (unsigned long)(t / 1000u), (unsigned long)(t ? (uint64_t)n * 1000u / t : 0));
+  }
+  return ide_same(a, b, n);
+}
+/* both drives of an open IDE port.  0 = done, 8 = only 8 data lines, -1 = stopped */
+static int ide_units(isa8888_ide *s, int *found, int *poor) {
+  isa8888_ide_drive d;
+  int i, rc;
+  for (i = 0; i < 2; ++i) {
+    if ((rc = isa8888_ide_identify(s, i, &d)) < 0) return -1;
+    if (rc == ISA8888_IDE_NONE) continue;
+    ++*found;
+    printf("%s: ", i ? "slave" : "master");
+    if (rc == ISA8888_IDE_8BIT) { puts("a drive answers, but only 8 of the 16 data lines arrive (the high byte is the same every time)."); return 8; }
+    if (rc) { puts("a drive answers, but does not say what it is"); ide_said(s, "asking it"); ++*poor; continue; }
+    printf("%s, firmware %s (%s)\n", d.model[0] ? d.model : "no name", d.firmware, !d.packet ? "hard disk" : d.kind == 5 ? "CD drive" : "ATAPI, not a CD drive");
+    if ((rc = ide_drive_test(s, i, &d)) < 0) return -1;
+    *poor += rc;
+  }
+  return 0;
+}
+static int cmd_ide_test(HANDLE h, int ac, char **av) {
+  static isa8888_found f;
+  static isa8888_pnp pnp;
+  static const uint16_t at[2][2] = {{0x1E8, 0x3EE}, {0x1F0, 0x3F6}};
+  isa8888_setup_ops o;
+  su_ctx x;
+  isa8888_backend be;
+  isa8888_ide s;
+  uint32_t alias = 0x8000, port = 0;
+  uint16_t cmd = 0, ctl = 0;
+  int i, rc = ISA8888_IDE_NONE, open = 0, found = 0, poor = 0;
+  if (ac > 3 || (ac == 3 && (port = u32(av[2])) != 0x1E8 && port != 0x1F0)) {
+    puts("ide-test [0x1E8|0x1F0]   the IDE port of a sound card: switches it on if the card is Plug and Play (at 1E8h, without\n"
+         "  an interrupt), then names each drive on it and reads its start twice: a hard disk, or a CD drive with a data CD.\n"
+         "  The card must be in a 16-bit slot, or behind a connector with all 16 data lines.  Needs `setup` in this boot, not `setup scsi`.\n"
+         "  Nothing is written to a drive.  A card with jumpers: give its port, or both are tried.\n"
+         "  Exit 0 = every drive found reads well, 1 = a fault or no drive, 2 = not started, 3 = a card access failed\n"
+         "  (power off at the wall for 30 s)");
+    return 2;
+  }
+  setvbuf(stdout, NULL, _IONBF, 0);
+  (void)alias_get(h, &alias);
+  memset(&x, 0, sizeof(x)); x.h = h;
+  memset(&o, 0, sizeof(o)); o.ctx = &x; o.cfg_read = su_rd;
+  if (isa8888_setup_state(&o, (uint16_t)alias, &open) != ISA8888_SETUP_READY) { puts("RESULT: NOT STARTED: run `it8888ctl setup` first"); return 2; }
+  if (!(open & ISA8888_OPEN_IDE)) {
+    printf("RESULT: NOT STARTED: the IDE ports are closed in this boot (it was set up %s).\n"
+           "  Power off at the wall for 30 s, then `it8888ctl setup` and this test again\n", open & ISA8888_OPEN_SCSI ? "with `setup scsi`" : "by an older it8888ctl");
+    return 2;
+  }
+  memset(&be, 0, sizeof(be));
+  be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us; be.port_read16 = ide_rd16; be.port_write16 = ide_wr16;
+  if (open & ISA8888_OPEN_PNP) {
+    if (isa8888_find_cards(&be, (uint16_t)alias, open, &f) != 0 || isa8888_pnp_setup(&be, (uint16_t)alias, &f, &pnp) != 0) return sc_stop();
+    for (i = 0; i < pnp.n_parts && !cmd; ++i) {
+      isa8888_pnp_part *t = &pnp.part[i];
+      uint16_t want[2];
+      char id[8];
+      if (t->id != 0x41D00600ul && t->compat != 0x41D00600ul) continue;     /* PNP0600: IDE */
+      isa8888_pnp_id(t->id, id);
+      want[0] = isa8888_setup_port((uint16_t)alias, at[0][0]);
+      want[1] = isa8888_setup_port((uint16_t)alias, at[0][1]);
+      if (isa8888_pnp_switch_on(&be, (uint16_t)alias, &pnp, t, want, 2) != 0) return sc_stop();
+      printf("IDE part %s of \"%s\": %s, ports %Xh and %Xh [registers %04X %04X; wanted %04X %04X]\n", id, pnp.card[t->card].name,
+             t->state == ISA8888_PNP_SET ? "switched on now" : t->state == ISA8888_PNP_ON ? "on already" : "it did NOT take the values",
+             t->io[0], t->io[1], t->base[0], t->base[1], want[0], want[1]);
+      if (t->state != ISA8888_PNP_SET && t->state != ISA8888_PNP_ON) {
+        puts("RESULT: FAIL: the card keeps its IDE port off. Please send this output");
+        return 1;
+      }
+      cmd = isa8888_setup_port((uint16_t)alias, t->io[0]);
+      ctl = isa8888_setup_port((uint16_t)alias, t->io[1]);
+    }
+  }
+  if (cmd) {
+    if ((rc = isa8888_ide_open(&s, &be, cmd, ctl)) < 0) return sc_stop();
+    printf("IDE at %04X: %s\n", cmd, rc ? "no drive answers" : "a drive answers");
+  } else {
+    puts("no Plug and Play card with an IDE port");
+    for (i = 0; i < 2 && rc; ++i) {
+      if (port && port != at[i][0]) continue;
+      cmd = isa8888_setup_port((uint16_t)alias, at[i][0]);
+      ctl = isa8888_setup_port((uint16_t)alias, at[i][1]);
+      if ((rc = isa8888_ide_open(&s, &be, cmd, ctl)) < 0) return sc_stop();
+      printf("IDE at %Xh (%04X): %s\n", at[i][0], cmd, rc ? "nothing answers" : "a drive answers");
+    }
+  }
+  if (rc) {
+    puts("RESULT: FAIL: no drive found. If one is connected: its power, the ribbon's direction, its master or slave jumper");
+    return 1;
+  }
+  if ((rc = ide_units(&s, &found, &poor)) < 0) return sc_stop();
+  if (rc) { puts("RESULT: FAIL: the card is in an 8-bit slot, or its connector has only the 8-bit part. IDE needs all 16 data lines"); return 1; }
+  if (!found) { puts("RESULT: FAIL: something answers, but no drive says what it is"); return 1; }
+  if (poor) printf("RESULT: FAIL: %d of %d drives had a problem\n", poor, found);
+  else printf("RESULT: PASS: 16-bit port access works, and %d drive%s\n", found, found == 1 ? " too" : "s too");
+  return poor ? 1 : 0;
+}
+
+/* ---- io-test (2026-12-27): what is on a multi-I/O card ----
+   core isa8888_multi.c and isa8888_ide.c, at the standard ports; it does not ask which chip it is. */
+static int cmd_io_test(HANDLE h, int ac, char **av) {
+  static isa8888_found f;
+  static const uint16_t com[4] = {0x3F8, 0x2F8, 0x3E8, 0x2E8}, lpt[3] = {0x378, 0x278, 0x3BC};
+  isa8888_setup_ops o;
+  su_ctx x;
+  isa8888_backend be;
+  isa8888_ide ide;
+  isa8888_uart u;
+  isa8888_lpt l;
+  isa8888_game g;
+  uint32_t alias = 0x8000;
+  int i, rc, open = 0, n = 0, poor = 0, drives = 0, eight = 0;
+  (void)av;
+  if (ac > 2) {
+    puts("io-test   a multi-I/O card, whatever its chip: serial ports (3F8h, 2F8h, 3E8h, 2E8h), parallel ports (378h, 278h, 3BCh),\n"
+         "  game port (201h), IDE (1F0h, reads the drives on it) and whether a floppy controller answers (3F0h).\n"
+         "  The serial test goes round inside the chip and the printer gets no strobe: devices may stay connected.\n"
+         "  Needs `setup` in this boot.  Sound cards and modems have some of these ports too, and show up here.\n"
+         "  Exit 0 = every part found works, 1 = a fault or nothing found, 2 = not started, 3 = a card access failed\n"
+         "  (power off at the wall for 30 s)");
+    return 2;
+  }
+  setvbuf(stdout, NULL, _IONBF, 0);
+  (void)alias_get(h, &alias);
+  memset(&x, 0, sizeof(x)); x.h = h;
+  memset(&o, 0, sizeof(o)); o.ctx = &x; o.cfg_read = su_rd;
+  if (isa8888_setup_state(&o, (uint16_t)alias, &open) != ISA8888_SETUP_READY) { puts("RESULT: NOT STARTED: run `it8888ctl setup` first"); return 2; }
+  memset(&be, 0, sizeof(be));
+  be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us; be.port_read16 = ide_rd16; be.port_write16 = ide_wr16;
+  if (isa8888_find_cards(&be, (uint16_t)alias, open, &f) != 0) return sc_stop();
+  for (i = 0; i < 4; ++i) {
+    int bad;
+    if (com[i] == 0x2E8 && f.video) { puts("serial port at 2E8h: not looked for next to a video card, which may use it"); continue; }
+    if ((rc = isa8888_uart_test(&be, isa8888_setup_port((uint16_t)alias, com[i]), &u)) < 0) return sc_stop();
+    if (rc) { printf("serial port at %Xh: none\n", com[i]); continue; }
+    ++n;
+    bad = u.lines_bad || u.wrong || u.byte_us < 940 || u.byte_us > 1250;
+    printf("serial port at %Xh: %s, %u of %u bytes came back round the loop, modem lines %s, a byte at 9600 bit/s takes %lu us%s: %s\n", com[i],
+           isa8888_uart_name(u.kind), u.sent - u.wrong, u.sent, u.lines_bad ? "WRONG" : "right", (unsigned long)u.byte_us,
+           u.byte_us && (u.byte_us < 940 || u.byte_us > 1250) ? " (1042 is right)" : "", bad ? "FAULT" : "good");
+    poor += bad;
+  }
+  for (i = 0; i < 3; ++i) {
+    if (lpt[i] == 0x3BC && f.video) { puts("parallel port at 3BCh: not looked for next to a video card, which may use it"); continue; }
+    if ((rc = isa8888_lpt_test(&be, isa8888_setup_port((uint16_t)alias, lpt[i]), &l)) < 0) return sc_stop();
+    if (rc) { printf("parallel port at %Xh: none\n", lpt[i]); continue; }
+    ++n;
+    printf("parallel port at %Xh: %u of 256 data values came back, %s, status %02X: %s\n", lpt[i], 256u - l.wrong, l.bidir ? "works both ways" : "output only", l.status, l.wrong ? "FAULT" : "good");
+    poor += l.wrong != 0;
+  }
+  if ((rc = isa8888_game_test(&be, isa8888_setup_port((uint16_t)alias, 0x201), &g)) < 0) return sc_stop();
+  if (rc) printf("game port at 201h: no joystick answers (%02X, then %02X). Without a joystick the port cannot be told from none\n", g.before, g.after);
+  else {
+    ++n;
+    printf("game port at 201h: a joystick answers, axes");
+    for (i = 0; i < 4; ++i) if (g.us[i]) printf(" %d: %lu us", i + 1, (unsigned long)g.us[i]);
+    printf(", buttons down:%s%s%s%s%s: good\n", g.before & 0x10 ? "" : " 1", g.before & 0x20 ? "" : " 2", g.before & 0x40 ? "" : " 3", g.before & 0x80 ? "" : " 4",
+           (g.before & 0xF0) == 0xF0 ? " none" : "");
+  }
+  if (!(open & ISA8888_OPEN_IDE)) puts("IDE at 1F0h: not looked for, its ports are closed in this boot (`setup scsi`, or an older it8888ctl)");
+  else {
+    if ((rc = isa8888_ide_open(&ide, &be, isa8888_setup_port((uint16_t)alias, 0x1F0), isa8888_setup_port((uint16_t)alias, 0x3F6))) < 0) return sc_stop();
+    printf("IDE at 1F0h: %s\n", rc ? "no drive answers. Without a drive the port cannot be told from none" : "a drive answers");
+    if (!rc) {
+      if ((rc = ide_units(&ide, &drives, &poor)) < 0) return sc_stop();
+      eight = rc == 8;
+      ++n;
+      if (eight) puts("  IDE needs a 16-bit slot; the other ports do not");
+    }
+  }
+  if (f.fdc) { ++n; printf("floppy controller at 3F0h: answers (status %02X). To test it with a drive: regress.ps1 -Card fdc\n", f.fdc_msr); }
+  else puts("floppy controller at 3F0h: none");
+  if (!n) { puts("RESULT: FAIL: nothing found. Are the card's parts enabled by its jumpers, at the usual addresses?"); return 1; }
+  if (poor) printf("RESULT: FAIL: %d part%s of %d found had a fault\n", poor, poor == 1 ? "" : "s", n);
+  else if (eight) puts("RESULT: PASS, but the IDE drive could not be read: only 8 data lines arrive");
+  else printf("RESULT: PASS: %d part%s found, all good\n", n, n == 1 ? "" : "s");
+  return poor ? 1 : 0;
+}
+
+/* ---- pgus-test, pgus-set (2026-12-27): the PicoGUS besides GUS and Sound Blaster ----
+   core isa8888_pgus.c: port I/O by hand, no interrupt, no DMA. */
+static const struct { const char *name, *what; unsigned bit; const char *modes; } PGT[] = {
+  {"midi", "MIDI (MPU-401)", ISA8888_PGUS_MPU, "every mode"},
+  {"tandy", "Tandy sound", ISA8888_PGUS_TANDY, "psg"},
+  {"cms", "CMS / Game Blaster", ISA8888_PGUS_CMS, "psg"},
+  {"adlib", "AdLib", ISA8888_PGUS_OPL, "adlib or sb"},
+  {"cd", "CD-ROM drive", ISA8888_PGUS_CD, "usb or sb"},
+  {"joy", "joystick", ISA8888_PGUS_JOY, "every mode"},
+  {"mouse", "serial mouse", ISA8888_PGUS_MOUSE, "usb, psg or adlib"}};
+#define PGT_N (int)(sizeof(PGT) / sizeof(PGT[0]))
+typedef struct pgt { isa8888_backend be; uint16_t alias, ctrl; isa8888_found f; unsigned mode; } pgt;
+#define PGT_FAULT 1
+#define PGT_ABSENT 2
+static uint16_t pgt_port(const pgt *t, uint16_t p) { return isa8888_setup_port(t->alias, p); }
+/* 0 = a PicoGUS is there; else the exit code */
+static int pgt_begin(HANDLE h, pgt *t, su_ctx *x) {
+  isa8888_setup_ops o;
+  uint32_t alias = 0x8000;
+  int open = 0;
+  setvbuf(stdout, NULL, _IONBF, 0);
+  (void)alias_get(h, &alias);
+  memset(t, 0, sizeof(*t));
+  memset(x, 0, sizeof(*x)); x->h = h;
+  memset(&o, 0, sizeof(o)); o.ctx = x; o.cfg_read = su_rd;
+  if (isa8888_setup_state(&o, (uint16_t)alias, &open) != ISA8888_SETUP_READY) { puts("RESULT: NOT STARTED: run `it8888ctl setup` first"); return 2; }
+  if (!(open & ISA8888_OPEN_PGUS)) { puts("RESULT: NOT STARTED: the PicoGUS control port is closed in this boot (`setup scsi`, or an older it8888ctl)"); return 2; }
+  t->alias = (uint16_t)alias;
+  t->ctrl = isa8888_setup_port(t->alias, 0x1D0);
+  t->be.ctx = h; t->be.port_read = gb_rd; t->be.port_write = gb_wr; t->be.now_us = su_now_us;
+  if (isa8888_find_cards(&t->be, t->alias, open, &t->f) != 0) return sc_stop();
+  if (!t->f.pgus) { puts("RESULT: FAIL: no PicoGUS answers"); return 1; }
+  t->mode = isa8888_pgus_mode_now(t->f.pgus_fw, t->f.pgus_mode);
+  printf("PicoGUS: %s, %s mode\n", t->f.pgus_fw, isa8888_pgus_mode_name(t->mode));
+  return 0;
+}
+static int pgt_midi(pgt *t) {
+  static const uint8_t note[5] = {60, 64, 67, 72, 60}, prog[2] = {0xC0, 0};
+  isa8888_mpu m;
+  uint16_t p;
+  uint8_t b[3];
+  int rc, i;
+  if (isa8888_pgus_get(&t->be, t->ctrl, ISA8888_PGUS_SET_MPUPORT, &p) != 0) return -1;
+  if (!p) { puts("  switched off in the card (`pgus-set midi=330` switches it on)"); return PGT_ABSENT; }
+  if ((rc = isa8888_mpu_open(&t->be, pgt_port(t, p), &m)) < 0) return -1;
+  if (rc) { printf("  port %Xh: no answer to a reset: FAULT\n", p); return PGT_FAULT; }
+  printf("  port %Xh: answers", p);
+  if (m.smart) printf(", version %X.%X, tempo %u, intelligent mode there", m.version >> 4, m.version & 15, m.tempo);
+  puts(", UART mode on");
+  puts("  playing C E G C on MIDI channel 1 (to hear it, a synthesizer on its MIDI jack)");
+  rc = isa8888_mpu_send(&t->be, pgt_port(t, p), prog, 2);
+  for (i = 0; i < 4 && !rc; ++i) {
+    b[0] = 0x90; b[1] = note[i]; b[2] = 100;
+    rc = isa8888_mpu_send(&t->be, pgt_port(t, p), b, 3);
+    Sleep(400);
+    b[2] = 0;
+    if (!rc) rc = isa8888_mpu_send(&t->be, pgt_port(t, p), b, 3);
+  }
+  if (rc < 0 || isa8888_mpu_close(&t->be, pgt_port(t, p)) < 0) return -1;
+  if (rc) { puts("  it stopped taking notes: FAULT"); return PGT_FAULT; }
+  puts("  every byte taken: good");
+  return 0;
+}
+static int pgt_tones(pgt *t, int which) {
+  static const unsigned hz[4] = {262, 330, 392, 523};
+  static const uint8_t set[3] = {ISA8888_PGUS_SET_TANDYPORT, ISA8888_PGUS_SET_CMSPORT, ISA8888_PGUS_SET_OPLPORT};
+  static const char *const say[3] = {"", " (left, right, left, right)", ""};
+  uint16_t p, host;
+  int i, rc = 0;
+  if (isa8888_pgus_get(&t->be, t->ctrl, set[which], &p) != 0) return -1;
+  if (!p) { puts("  switched off in the card"); return PGT_ABSENT; }
+  host = pgt_port(t, p);
+  if (which == 1) rc = isa8888_cms_find(&t->be, host);
+  if (which == 2) rc = isa8888_opl_find(&t->be, host);
+  if (rc < 0) return -1;
+  if (rc) { printf("  port %Xh: %s: FAULT\n", p, which == 1 ? "its detection register does not keep a value" : "its timers do not run"); return PGT_FAULT; }
+  printf("  port %Xh%s: playing C E G C%s\n", p, which ? ": answers" : " (this chip cannot be read)", say[which]);
+  for (i = 0; i < 4 && !rc; ++i) {
+    if (which == 0) rc = isa8888_tandy_tone(&t->be, host, t->ctrl, i % 3, hz[i]);
+    if (which == 1) rc = isa8888_cms_tone(&t->be, host, (i & 1) + (i & 2) * 3, hz[i]);
+    if (which == 2) rc = isa8888_opl_tone(&t->be, host, hz[i]);
+    Sleep(400);
+    if (rc) break;
+    if (which == 0) rc = isa8888_tandy_tone(&t->be, host, t->ctrl, i % 3, 0);
+    if (which == 1) rc = isa8888_cms_tone(&t->be, host, (i & 1) + (i & 2) * 3, 0);
+    if (which == 2) rc = isa8888_opl_tone(&t->be, host, 0);
+  }
+  return rc ? -1 : 0;
+}
+static int pgt_joy(pgt *t, int secs) {
+  isa8888_game g;
+  uint32_t lo[4], hi[4];
+  uint8_t was, down = 0;
+  uint64_t end;
+  int i, rc, n = 0, part = 0;
+  if (isa8888_pgus_get8(&t->be, t->ctrl, ISA8888_PGUS_SET_JOY, &was) != 0) return -1;
+  if (was != 1 && isa8888_pgus_set8(&t->be, t->ctrl, ISA8888_PGUS_SET_JOY, 1) != 0) return -1;
+  Sleep(50);
+  if ((rc = isa8888_game_test(&t->be, pgt_port(t, 0x201), &g)) < 0) return -1;
+  if (rc) puts("  no gamepad reports. The PicoGUS takes Xbox-type and DualShock 4 gamepads in its USB socket");
+  else {
+    for (i = 0; i < 4; ++i) lo[i] = hi[i] = g.us[i];
+    printf("  a gamepad answers. Move both sticks all the way round and press A, B, X and Y: %d seconds\n", secs);
+    end = su_now_us(NULL) + (uint64_t)secs * 1000000u;
+    while (su_now_us(NULL) < end) {
+      if (isa8888_game_test(&t->be, pgt_port(t, 0x201), &g) < 0) return -1;
+      for (i = 0; i < 4; ++i) { if (g.us[i] && g.us[i] < lo[i]) lo[i] = g.us[i]; if (g.us[i] > hi[i]) hi[i] = g.us[i]; }
+      down |= (uint8_t)(~g.before >> 4 & 15);
+      Sleep(20);
+    }
+    for (i = 0; i < 4; ++i) { printf("  axis %d: %lu to %lu us%s\n", i + 1, (unsigned long)lo[i], (unsigned long)hi[i], hi[i] > lo[i] + 400 ? "" : " (did not move)"); n += hi[i] > lo[i] + 400; }
+    printf("  buttons seen:%s%s%s%s%s\n", down & 1 ? " 1" : "", down & 2 ? " 2" : "", down & 4 ? " 3" : "", down & 8 ? " 4" : "", down ? "" : " none");
+    if (n == 4 && down == 15) puts("  4 of 4 axes moved, 4 of 4 buttons: good");
+    else { printf("  %d of 4 axes moved, %d of 4 buttons: it answers, but that is not all of it. Run it again and move everything\n", n, (down & 1) + (down >> 1 & 1) + (down >> 2 & 1) + (down >> 3)); part = 1; }
+  }
+  if (was != 1 && isa8888_pgus_set8(&t->be, t->ctrl, ISA8888_PGUS_SET_JOY, 0) != 0) return -1;
+  return rc || part ? PGT_ABSENT : 0;
+}
+static int pgt_mouse(pgt *t, int secs) {
+  static const uint16_t com[2] = {0x3F8, 0x2F8};
+  isa8888_mouse m;
+  isa8888_uart u;
+  uint16_t was, p = 0;
+  uint64_t end;
+  int i, rc;
+  if (isa8888_pgus_get(&t->be, t->ctrl, ISA8888_PGUS_SET_MOUSEPORT, &was) != 0) return -1;
+  if (was) p = was;
+  for (i = 0; i < 2 && !p; ++i) {          /* a COM port that no other card has */
+    if ((rc = isa8888_uart_test(&t->be, pgt_port(t, com[i]), &u)) < 0) return -1;
+    if (rc) p = com[i];
+  }
+  if (!p) { puts("  other cards have COM1 and COM2: not tested"); return PGT_ABSENT; }
+  if (!was && isa8888_pgus_set(&t->be, t->ctrl, ISA8888_PGUS_SET_MOUSEPORT, p) != 0) return -1;
+  if ((rc = isa8888_mouse_open(&t->be, pgt_port(t, p), &m)) < 0) return -1;
+  if (rc) printf("  port %Xh: it does not say that it is a mouse: FAULT\n", p);
+  else {
+    printf("  port %Xh: says \"%s\", a serial mouse. Move the USB mouse and click: %d seconds\n", p, m.id, secs);
+    end = su_now_us(NULL) + (uint64_t)secs * 1000000u;
+    while (su_now_us(NULL) < end)
+      if (isa8888_mouse_poll(&t->be, pgt_port(t, p), &m) < 0) return -1;
+    if (m.packets) printf("  %u messages, moved %ld across and %ld down, buttons:%s%s%s: good\n", m.packets, m.x, m.y, m.buttons & 2 ? " left" : "", m.buttons & 1 ? " right" : "", m.buttons ? "" : " none");
+    else puts("  no movement came: no USB mouse in its socket?");
+  }
+  if (isa8888_mouse_close(&t->be, pgt_port(t, p)) < 0) return -1;
+  if (!was && isa8888_pgus_set(&t->be, t->ctrl, ISA8888_PGUS_SET_MOUSEPORT, 0) != 0) return -1;
+  return rc ? PGT_FAULT : m.packets ? 0 : PGT_ABSENT;
+}
+/* a text setting of the card */
+static int pgt_text(pgt *t, uint8_t cmd, char *s, int size) {
+  uint8_t v = 0;
+  int n = 0;
+  if (isa8888_pgus_select(&t->be, t->ctrl, cmd) != 0) return -1;
+  while (n < size - 1) {
+    if (t->be.port_read(t->be.ctx, (uint16_t)(t->ctrl + 2u), &v) != 0) return -1;
+    if (!v || v == 0xFF) break;
+    s[n++] = (char)(v >= 32 && v < 127 ? v : '?');
+  }
+  s[n] = 0;
+  return 0;
+}
+static int pgt_cd(pgt *t) {
+  static uint8_t a[64 * 2048], b[64 * 2048];
+  char ver[13], name[128];
+  uint16_t p, host;
+  uint8_t st = 0, first, last;
+  uint32_t total = 0, n, i, bad = 0;
+  uint64_t t0;
+  int rc, k;
+  if (isa8888_pgus_get(&t->be, t->ctrl, ISA8888_PGUS_SET_CDPORT, &p) != 0) return -1;
+  if (!p) { puts("  switched off in the card (`pgus-set cd=250` switches it on)"); return PGT_ABSENT; }
+  host = pgt_port(t, p);
+  if ((rc = isa8888_mke_open(&t->be, host, ver)) < 0) return -1;
+  if (rc) { printf("  port %Xh: no drive answers: FAULT\n", p); return PGT_FAULT; }
+  printf("  port %Xh: a Panasonic drive answers, %s\n", p, ver);
+  for (k = 0; k < 20; ++k) {               /* the USB stick needs a few seconds after a start */
+    if ((rc = isa8888_mke_status(&t->be, host, &st)) < 0) return -1;
+    if (rc || (st & ISA8888_MKE_DISC)) break;
+    Sleep(250);
+  }
+  if (rc) { puts("  it stopped answering: FAULT"); return PGT_FAULT; }
+  if (!(st & ISA8888_MKE_DISC)) { puts("  no disc image. Put an .iso file on a FAT32 USB stick, in its top folder, and the stick into the PicoGUS's USB socket"); return PGT_ABSENT; }
+  if (pgt_text(t, 0x65, name, sizeof(name)) != 0) return -1;
+  if ((rc = isa8888_mke_info(&t->be, host, &first, &last, &total)) < 0) return -1;
+  if (rc) { puts("  it does not say what is on the disc: FAULT"); return PGT_FAULT; }
+  printf("  disc image \"%s\": tracks %u to %u, %lu sectors = %lu MB\n", name, first, last, (unsigned long)total, (unsigned long)(total / 512u));
+  n = total > 16u + 64u ? 64u : total > 17u ? total - 17u : 1u;
+  for (k = 0; k < 2; ++k) {
+    t0 = su_now_us(NULL);
+    if ((rc = isa8888_mke_read(&t->be, host, 16, n, k ? b : a)) < 0) return -1;
+    if (rc) { puts("  a read did not finish: FAULT"); return PGT_FAULT; }
+    t0 = su_now_us(NULL) - t0;
+    printf("  read %lu bytes in %lu ms, %lu KB/s\n", (unsigned long)(n * 2048u), (unsigned long)(t0 / 1000u), (unsigned long)((uint64_t)n * 2048u * 1000000u / 1024u / (t0 ? t0 : 1u)));
+  }
+  for (i = 0; i < n * 2048u; ++i) bad += a[i] != b[i];
+  if (bad) { printf("  the two readings differ in %lu bytes: FAULT\n", (unsigned long)bad); return PGT_FAULT; }
+  if (!memcmp(a + 1, "CD001", 5)) { printf("  both readings are the same; a data CD, its name: "); sc_text(a + 40, 32); puts(""); }
+  else puts("  both readings are the same; not a data CD");
+  return 0;
+}
+static int cmd_pgus_test(HANDLE h, int ac, char **av) {
+  static pgt t;
+  su_ctx x;
+  unsigned ask = 0, has, seen = 0;
+  int i, k, rc, secs = 10, good = 0, poor = 0, none = 0;
+  for (i = 2; i < ac; ++i) {
+    for (k = 0; k < PGT_N; ++k) if (!strcmp(av[i], PGT[k].name)) { ask |= PGT[k].bit; break; }
+    if (k < PGT_N) continue;
+    if (!strncmp(av[i], "seconds=", 8) && (secs = atoi(av[i] + 8)) > 0 && secs <= 300) continue;
+    puts("pgus-test [midi] [tandy] [cms] [adlib] [cd] [joy] [mouse] [seconds=N]\n"
+         "  what a PicoGUS has besides GUS and Sound Blaster.  With no name: all that its mode has.  The modes, switched with\n"
+         "  software\\testbed\\picogus_mode.ps1 while the PC runs:\n"
+         "    midi  MIDI, joystick                          psg  Tandy, CMS, MIDI, joystick, mouse\n"
+         "    adlib AdLib, MIDI, joystick, mouse            usb  CD-ROM, MIDI, joystick, mouse\n"
+         "    sb    also AdLib, CD-ROM, MIDI, joystick      gus  also MIDI, joystick\n"
+         "  Joystick, mouse and the CD's memory stick go into the PicoGUS's own USB socket.  seconds= is the time to move them (10).\n"
+         "  Needs `setup` in this boot.  A setting it changes gets its old value back.\n"
+         "  Exit 0 = all found parts work, 1 = a fault, or a named part is not there, 2 = not started, 3 = a card access failed\n"
+         "  (power off at the wall for 30 s)");
+    return 2;
+  }
+  if ((rc = pgt_begin(h, &t, &x)) != 0) return rc;
+  has = isa8888_pgus_has(t.mode);
+  for (k = 0; k < PGT_N; ++k) {
+    if (ask ? !(ask & PGT[k].bit) : !(has & PGT[k].bit)) continue;
+    printf("%s:\n", PGT[k].what);
+    if (!(has & PGT[k].bit)) { printf("  not in this mode; it is in: %s\n", PGT[k].modes); ++none; continue; }
+    if (t.f.sb && t.mode != ISA8888_PGUS_MODE_SB && (PGT[k].bit & (ISA8888_PGUS_MPU | ISA8888_PGUS_CMS | ISA8888_PGUS_OPL))) {
+      puts("  not tested: the Sound Blaster next to it has the same ports"); ++none; continue;
+    }
+    switch (PGT[k].bit) {
+    case ISA8888_PGUS_MPU: rc = pgt_midi(&t); break;
+    case ISA8888_PGUS_TANDY: rc = pgt_tones(&t, 0); break;
+    case ISA8888_PGUS_CMS: rc = pgt_tones(&t, 1); break;
+    case ISA8888_PGUS_OPL: rc = pgt_tones(&t, 2); break;
+    case ISA8888_PGUS_CD: rc = pgt_cd(&t); break;
+    case ISA8888_PGUS_JOY: rc = pgt_joy(&t, secs); break;
+    default: rc = pgt_mouse(&t, secs); break;
+    }
+    if (rc < 0 || su_stopped(&x)) return sc_stop();
+    if (rc == PGT_FAULT) ++poor; else if (rc == PGT_ABSENT) ++none; else { ++good; seen |= PGT[k].bit; }
+  }
+  if (poor) printf("RESULT: FAIL: %d fault%s, %d good, %d not tested\n", poor, poor == 1 ? "" : "s", good, none);
+  else if ((ask && none) || !good) printf("RESULT: NOT COMPLETE: %d good, %d not tested (see above)\n", good, none);
+  else printf("RESULT: PASS: %d good%s%s\n", good, none ? ", the rest not tested (see above)" : "",
+              seen & (ISA8888_PGUS_TANDY | ISA8888_PGUS_CMS | ISA8888_PGUS_OPL) ? ". Only you can tell whether the notes sounded right" : "");
+  return poor || (ask && none) || !good ? 1 : 0;
+}
+static int cmd_pgus_set(HANDLE h, int ac, char **av) {
+  static const struct { const char *name; uint8_t cmd; int bits; } s[] = {
+    {"joy", ISA8888_PGUS_SET_JOY, 8}, {"midi", ISA8888_PGUS_SET_MPUPORT, 16}, {"mouse", ISA8888_PGUS_SET_MOUSEPORT, 16}, {"cd", ISA8888_PGUS_SET_CDPORT, 16},
+    {"cms", ISA8888_PGUS_SET_CMSPORT, 16}, {"tandy", ISA8888_PGUS_SET_TANDYPORT, 16}, {"adlib", ISA8888_PGUS_SET_OPLPORT, 16}, {"image", 0x64, 8}};
+  static pgt t;
+  su_ctx x;
+  int i, k, rc, save = 0, wrong = 0, n = (int)(sizeof(s) / sizeof(s[0]));
+  unsigned long v[8];
+  int have[8] = {0};
+  for (i = 2; i < ac; ++i) {
+    char *e = strchr(av[i], '=');
+    if (!strcmp(av[i], "save")) { save = 1; continue; }
+    for (k = 0; k < n && e; ++k) if ((size_t)(e - av[i]) == strlen(s[k].name) && !strncmp(av[i], s[k].name, (size_t)(e - av[i]))) break;
+    if (e && k < n) {
+      v[k] = strtoul(e + 1, &e, s[k].bits == 16 ? 16 : 10);
+      if (!*e && v[k] <= (s[k].bits == 16 ? 0x3FFul : k ? 100ul : 1ul)) { have[k] = 1; continue; }
+    }
+    wrong = 1;
+  }
+  if (wrong) {
+    puts("pgus-set [joy=0|1] [midi=330] [mouse=3F8] [cd=250] [cms=220] [tandy=2C0] [adlib=388] [image=N] [save]\n"
+         "  settings of a PicoGUS; with none it shows them.  Ports are ISA ports in hex, 0 = off.  image=N loads the Nth disc image of\n"
+         "  its USB stick, by name, 0 = none.  They hold until the card starts again, or for good with `save`.");
+    return 2;
+  }
+  if ((rc = pgt_begin(h, &t, &x)) != 0) return rc;
+  for (k = 0; k < n; ++k)
+    if (have[k] && (s[k].bits == 16 ? isa8888_pgus_set(&t.be, t.ctrl, s[k].cmd, (uint16_t)v[k]) : isa8888_pgus_set8(&t.be, t.ctrl, s[k].cmd, (uint8_t)v[k])) != 0) return sc_stop();
+  if (have[7]) Sleep(1500);
+  for (k = 0; k < n; ++k) {
+    uint16_t w = 0; uint8_t c = 0;
+    if (k == 7 && !(isa8888_pgus_has(t.mode) & ISA8888_PGUS_CD)) { if (have[k]) { puts("image: this mode has no CD-ROM drive"); wrong = 1; } continue; }
+    if ((s[k].bits == 16 ? isa8888_pgus_get(&t.be, t.ctrl, s[k].cmd, &w) : isa8888_pgus_get8(&t.be, t.ctrl, s[k].cmd, &c)) != 0) return sc_stop();
+    if (s[k].bits == 16) printf(w ? "%s: %Xh" : "%s: off", s[k].name, w); else { printf("%s: %u", s[k].name, c); w = c; }
+    if (have[k] && w != v[k]) { printf(", NOT the wanted %lX", v[k]); wrong = 1; }
+    puts("");
+  }
+  if (save && !wrong) {
+    if (isa8888_pgus_select(&t.be, t.ctrl, 0xE1) != 0 || t.be.port_write(t.be.ctx, (uint16_t)(t.ctrl + 2u), 0xFF) != 0) return sc_stop();
+    Sleep(2000);                             /* it writes its flash */
+    { uint8_t c; if (t.be.port_read(t.be.ctx, t.ctrl, &c) != 0) return sc_stop(); }
+    puts("saved in the card");
+  }
+  puts(wrong ? "RESULT: FAIL: a setting was not taken" : "RESULT: OK");
+  return wrong;
 }
 
 /* ---- modem-sound (2026-12-26): the speaker and microphone jacks of a voice modem ----
@@ -11544,7 +12169,11 @@ static void usage(void) {
        " alias (print, auto or set the alias block)  bridge-reset (ASM1083: bus reset, gets config access back)\n"
        " mem-open (memory on the ISA bus, for VGA cards and the PicoMEM; once per boot)  mem-scan  mem-read  mem-test\n"
        " modem-test (a serial port or modem on the ISA bus: asks it who it is, never dials)\n"
-       " scsi-test (a SCSI card with an NCR 5380 inside, and the drives on its cable: only reads)\n"
+       " scsi-test (a SCSI card with an NCR 5380 inside, and the drives on its cable: only reads, without write=<ID>)\n"
+       " ide-test (the IDE port of a sound card and the drives on it: only reads; needs a 16-bit slot)\n"
+       " io-test (a multi-I/O card: its serial, parallel, game, IDE and floppy ports; nothing is sent out or written)\n"
+       " pgus-test (all a PicoGUS has in its mode besides GUS and Sound Blaster: MIDI, joystick, Tandy, CMS, AdLib, mouse, CD-ROM)\n"
+       " pgus-set (its settings: joystick, mouse port, MIDI port, disc image)\n"
        " modem-sound (a voice modem's speaker and microphone jacks: a beep, notes, a recording; never dials)\n"
        "other:\n"
        " info alive aspm (show, off, restore, auto) ddma-precheck ddma-step-test sb-step-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
@@ -12008,7 +12637,7 @@ static int cmd_irq(HANDLE h, int ac, char **av) {
 #endif
 /* commands that show the driver's answers as they are; every other one compares with 8xxx values */
 static int is_raw_cmd(const char *c) {
-  static const char *const raw[] = {"info", "setup", "modem-test", "modem-sound", "scsi-test", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
+  static const char *const raw[] = {"info", "setup", "modem-test", "modem-sound", "scsi-test", "ide-test", "io-test", "pgus-test", "pgus-set", "dumpcfg", "cfgread", "cfgwrite", "window", "in", "out", "init", "alias", "aspm", "alive",
     "bridge-path", "bridge-open", "bridge-iowin", "bridge-reset", "recover", "ddma-precheck", "pci-dumpcfg", "pci-cfgread", "pci-cfgwrite",
     "ddma-arm", "ddma-start", "ddma-poll", "ddma-status", "ddma-finish", "ddma-r8", "ddma-w8", "ddma-clear", "trace", "trace-clear",
     "channels", "irq", "irq-status", "irq-ack", "wait-irq", "panic-reset", "clear-errors", "version", "state", "safety"};
@@ -12079,6 +12708,14 @@ int main(int ac, char **av) {
     rc = cmd_channels(h, ac, av);
   else if (IS("setup"))
     rc = cmd_setup(h, ac, av);
+  else if (IS("pgus-test"))
+    rc = cmd_pgus_test(h, ac, av);
+  else if (IS("pgus-set"))
+    rc = cmd_pgus_set(h, ac, av);
+  else if (IS("io-test"))
+    rc = cmd_io_test(h, ac, av);
+  else if (IS("ide-test"))
+    rc = cmd_ide_test(h, ac, av);
   else if (IS("scsi-test"))
     rc = cmd_scsi_test(h, ac, av);
   else if (IS("modem-test"))

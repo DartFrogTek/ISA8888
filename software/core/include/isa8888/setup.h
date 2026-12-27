@@ -15,7 +15,7 @@
  *   280h-2FFh, 46E8h   8680h-86FFh (10-bit alias)   PicoMEM 2A0h, VGA enable
  *   A78h-A7Fh          8A78h-8A7Fh                  Plug and Play cards (A79h), or in its place
  *   100h-107h          8500h-8507h (10-bit alias)   VGA 102h, when the caller asks for it (`vga`)
- *   1D0h-1D3h          85D0h-85D3h (10-bit alias)   PicoGUS control, or in its place
+ *   1C0h-1FFh          85C0h-85FFh (10-bit alias)   PicoGUS control 1D0h, IDE 1E8h and 1F0h, or in its place
  *   778h-77Bh          8778h-877Bh                  wake-up of a DTCT-436 SCSI card (779h), when asked for (`scsi`)
  *
  * A window has at most 128 ports (data sheet, cfg 58h-6Ch bits 26:24), so this
@@ -52,7 +52,7 @@ typedef struct isa8888_setup_window {
    1 = 102h, which some VGA cards want before they switch on, in place of A79h,
        which ISA Plug and Play cards are set up through (isa8888_pnp.h);
    2 = 779h, which a DTCT-436 SCSI card is woken through (isa8888_scsi.h), in place
-       of the PicoGUS's control port. */
+       of the PicoGUS's control port and IDE. */
 #define ISA8888_SETUP_ALT_VGA  1
 #define ISA8888_SETUP_ALT_SCSI 2
 int isa8888_setup_windows(uint16_t alias, int alt, isa8888_setup_window *out);
@@ -66,6 +66,7 @@ uint16_t isa8888_setup_scsi_port(uint16_t alias);
 #define ISA8888_OPEN_PNP  2   /* A79h */
 #define ISA8888_OPEN_VGA  4   /* 102h */
 #define ISA8888_OPEN_SCSI 8   /* 779h, and not the PicoGUS's port */
+#define ISA8888_OPEN_IDE  16  /* 1E0h-1FFh: IDE at 1E8h or 1F0h (isa8888_ide.h) */
 
 /* Host port of an ISA port (0-3FFh) with these windows, alias 0 = 8000h. */
 uint16_t isa8888_setup_port(uint16_t alias, uint16_t isa_port);
@@ -120,7 +121,7 @@ typedef struct isa8888_setup_report {
 } isa8888_setup_report;
 
 /* *open: ISA8888_OPEN_.. bits.  A boot set up by an older tool is READY without
-   PGUS or PNP, one set up for a VGA without PNP, for a SCSI card without PGUS: every other card works, and
+   PGUS, IDE or PNP, one set up for a VGA without PNP, for a SCSI card without PGUS and IDE: every other card works, and
    nothing is opened later. */
 int isa8888_setup_state(const isa8888_setup_ops *ops, uint16_t alias, int *open);
 /* The whole setup.  Memory, ASPM and the DMA buffer may fail without ending

@@ -10,6 +10,9 @@
 #include "it8888_fake.h"
 #include "../../../../../../../core/tests/pnp_card.h"
 #include "../../../../../../../core/tests/scsi_card.h"
+#include "../../../../../../../core/tests/ide_card.h"
+#include "../../../../../../../core/tests/multi_card.h"
+#include "../../../../../../../core/tests/pgus_card.h"
 #undef DeviceIoControl
 
 static isa8888_backend g_be;
@@ -217,12 +220,15 @@ static uint32_t fk_channels(const uint32_t *set) {
 static int g_pg[3], g_pg_reg = -1, g_pg_knock, g_pg_n;
 static int fk_pgus(int save) {
   const char *fn = getenv("IT8888_FAKE_PGUS");
+  static int have;
   FILE *f;
   if (!fn || !*fn) return 0;
+  if (!save && have) return 1;
   if ((f = fopen(fn, save ? "w" : "r")) == NULL) return 0;
   if (save) fprintf(f, "%d %d %d\n", g_pg[0], g_pg[1], g_pg[2]);
   else if (fscanf(f, "%d %d %d", &g_pg[0], &g_pg[1], &g_pg[2]) != 3) { fclose(f); return 0; }
   fclose(f);
+  have = 1;
   return 1;
 }
 /* is `port` inside a window the setup opened?  Only then does the card see it */
@@ -236,23 +242,57 @@ static int fk_open(uint16_t port) {
   }
   return 0;
 }
+static const char *const g_pg_name[8] = {"picogus", "picogus-gus", "picogus-adlib-dbopl3", "picogus-mpu401", "picogus-psg", "picogus-sb-dbopl3", "picogus-usb", "picogus-ne2k"};
+/* its other parts (pgus_card.h).  IT8888_FAKE_PGUS_USB=<letters>: j a gamepad (J: it moves), m a mouse, d a stick with a
+   disc image; faults: x no MIDI answers, b the disc reads differently every time. */
+static pgus_card g_pc;
+static uint8_t g_pc_lo;
+static int fk_pc(uint16_t port, uint8_t *v, int write) {
+  static const uint8_t has[8] = {0, 0x03, 0x33, 0x03, 0x2F, 0x53, 0x63, 0};
+  const char *e = getenv("IT8888_FAKE_PGUS_USB");
+  uint64_t us = (uint64_t)(fk_ms() * 1000.0);
+  if (!fk_pgus(0) || !fk_open(port)) return 0;
+  if (!g_pc.has) {
+    g_pc.mpu = 0x330; g_pc.tandy = 0x2C0; g_pc.cms = 0x220; g_pc.opl = 0x388; g_pc.cd = 0x250;
+    if (e) { g_pc.pad = (uint8_t)(strchr(e, 'J') ? 2 : strchr(e, 'j') != NULL); g_pc.stick = strchr(e, 'm') != NULL; g_pc.disc = strchr(e, 'd') != NULL; g_pc.mpu_dead = strchr(e, 'x') != NULL; g_pc.cd_bad = strchr(e, 'b') != NULL; }
+  }
+  g_pc.has = has[g_pg[0] & 7];
+  if (write == 2) return 0;                /* only the start values */
+  return write ? pc_wr(&g_pc, port & 0x3FFu, *v, us) : pc_rd(&g_pc, port & 0x3FFu, v, us);
+}
+static uint16_t *fk_pc_set(void) {
+  switch (g_pg_reg) {
+  case 0x05: return &g_pc.opl;
+  case 0x07: return &g_pc.mpu;
+  case 0x08: return &g_pc.tandy;
+  case 0x09: return &g_pc.cms;
+  case 0x40: return &g_pc.mouse;
+  case 0x60: return &g_pc.cd;
+  default: return NULL;
+  }
+}
 static int fk_pgus_read(uint16_t port, uint8_t *v) {
-  static const char *fw;
+  static char fw[48];
   uint16_t p = port & 0x3FFu;
   if (!fk_pgus(0)) return 0;
   if (!fk_open(port)) { *v = 0xFF; return 1; }
-  if (g_pg[0] == 1 && p >= 0x220 && p <= 0x22F && getenv("IT8888_FAKE_SB16") && *getenv("IT8888_FAKE_SB16")) return 0;   /* a CT2230 next to it */
-  if (g_pg[0] == 1 && p >= 0x220 && p <= 0x22F) { *v = 0xFF; return 1; }   /* no DSP in the GUS firmware */
+  if (g_pg[0] != 5 && p >= 0x220 && p <= 0x22F && getenv("IT8888_FAKE_SB16") && *getenv("IT8888_FAKE_SB16")) return 0;   /* a CT2230 next to it */
+  if (g_pg[0] != 5 && p >= 0x220 && p <= 0x22F) { *v = 0xFF; return 1; }   /* no DSP in the GUS firmware */
   if (g_pg[0] == 1 && p == 0x246) { *v = 0; return 1; }
   if (p != 0x1D1 && p != 0x1D2) return 0;
   *v = 0xFF;
-  fw = g_pg[0] == 1 ? "picogus-gus v4.1.1" : "picogus-sb-dbopl3 v4.1.1";
+  snprintf(fw, sizeof(fw), "%s v4.1.1", g_pg_name[g_pg[0] & 7]);
+  { uint8_t z; (void)fk_pc(0x8330, &z, 2); }
+  if (fk_pc_set()) { *v = (uint8_t)(p == 0x1D1 ? *fk_pc_set() : *fk_pc_set() >> 8); return 1; }
   if (p == 0x1D1) { if (g_pg_reg == 6) *v = 0x20; return 1; }
   switch (g_pg_reg) {
   case 0x01: *v = 4; break;
   case 0x02: *v = (uint8_t)(g_pg_n <= (int)strlen(fw) ? fw[g_pg_n++] : 0); break;
   case 0x03: *v = (uint8_t)g_pg[1]; break;
   case 0x06: *v = 2; break;
+  case 0x0F: *v = g_pc.joy; break;
+  case 0x64: *v = g_pc.disc; break;
+  case 0x65: { static const char nm[] = "TEST.ISO"; *v = (uint8_t)(g_pg_n <= 8 ? nm[g_pg_n++] : 0); break; }
   case 0x31: *v = 6; break;
   case 0x32: *v = 5; break;
   case 0x33: *v = 1; break;
@@ -262,13 +302,16 @@ static int fk_pgus_read(uint16_t port, uint8_t *v) {
 }
 static int fk_pgus_write(uint16_t port, uint8_t v) {
   uint16_t p = port & 0x3FFu;
-  if ((p != 0x1D0 && p != 0x1D2) || !fk_pgus(0)) return 0;
+  if ((p != 0x1D0 && p != 0x1D1 && p != 0x1D2) || !fk_pgus(0)) return 0;
   if (!fk_open(port)) return 1;
   if (p == 0x1D0) {
     if (v == 0xCC) g_pg_knock = 1;
     else if (g_pg_knock) { g_pg_knock = 0; g_pg_reg = v; g_pg_n = 0; }
     return 1;
   }
+  if (p == 0x1D1) { g_pc_lo = v; return 1; }
+  if (fk_pc_set()) *fk_pc_set() = (uint16_t)(g_pc_lo | v << 8);
+  if (g_pg_reg == 0x0F) g_pc.joy = v;
   if (g_pg_reg == 0x03) { g_pg[1] = v; (void)fk_pgus(1); }
   if (g_pg_reg == 0xE1 && v == 0xFF) { g_pg[2] = g_pg[1]; (void)fk_pgus(1); }
   return 1;
@@ -325,7 +368,16 @@ static int fk_pnp(pnp_bus *b, int save) {
     return 1;
   }
   if ((f = fopen(fn, "rb")) != NULL) { ok = fread(b, sizeof(*b), 1, f) == 1; fclose(f); }
-  if (!ok) { memset(b, 0, sizeof(*b)); b->n = 1; pnp_vibra16(&b->c[0], 1); pnp_power_on(b); }
+  if (!ok) {
+    memset(b, 0, sizeof(*b)); b->n = 1; pnp_vibra16(&b->c[0], 1);
+    if (getenv("IT8888_FAKE_IDE")) {        /* and an IDE part, as on a CT2940 */
+      b->c[0].len -= 2;
+      pnp_part(&b->c[0], "CTL2011", "PNP0600");
+      pnp_irq(&b->c[0], 1u << 10 | 1u << 11 | 1u << 12 | 1u << 15); pnp_io(&b->c[0], 0x168, 0x1E8, 8, 8); pnp_io(&b->c[0], 0x36E, 0x3EE, 8, 2);
+      pnp_end(&b->c[0]);
+    }
+    pnp_power_on(b);
+  }
   return 1;
 }
 static pnp_bus g_pnp;
@@ -346,9 +398,46 @@ static int fk_pnp_port(uint16_t port, uint8_t *v, int write) {
   if (!write) *v = 0xFF;
   return 1;
 }
+/* IT8888_FAKE_IDE=<master><slave>: drives as ide_card.h numbers them ("10", "31"), on the Plug and Play
+   card if there is one (IT8888_FAKE_PNP), else at 1F0h.  IT8888_FAKE_IDE_8BIT=1: an 8-bit slot. */
+static int fk_ide(uint16_t port, uint32_t *v, int width, int write) {
+  static ide_card c;
+  static int on;
+  const char *e = getenv("IT8888_FAKE_IDE");
+  int reg = -1;
+  if (!e || strlen(e) != 2 || !fk_open(port)) return 0;
+  if (!on) { on = 1; c.kind[0] = e[0] - '0'; c.kind[1] = e[1] - '0'; c.lines8 = getenv("IT8888_FAKE_IDE_8BIT") != NULL; c.spin = 3; c.status = 0x50; }
+  if (getenv("IT8888_FAKE_PNP")) {
+    if (g_pnp_have <= 0) return 0;
+    if ((reg = pnp_at(&g_pnp, 0, 2, 0, 8, port)) < 0 && pnp_at(&g_pnp, 0, 2, 1, 1, port) == 0) reg = 8;
+  } else if ((port & 0x3FFu) >= 0x1F0 && (port & 0x3FFu) <= 0x1F7) reg = (port & 0x3FF) - 0x1F0;
+  else if ((port & 0x3FFu) == 0x3F6) reg = 8;
+  if (reg < 0) return 0;
+  if (width == 2 && reg == 0) { if (write) ide_wr16(&c, (uint16_t)*v); else *v = ide_rd16(&c); }
+  else if (write) ide_wr(&c, reg, (uint8_t)*v);
+  else *v = ide_rd(&c, reg);
+  return 1;
+}
+/* IT8888_FAKE_MULTI=<letters>: a multi-I/O card with 16550A ports at 3F8h and 2F8h, a parallel port at 378h and a
+   game port; with j a joystick, f a serial clock 8 times too fast, l serial bytes that get lost, d a dead data line. */
+static int fk_multi(uint16_t port, uint8_t *v, int write) {
+  static multi_card c;
+  static int on;
+  const char *e = getenv("IT8888_FAKE_MULTI");
+  uint64_t us = (uint64_t)(fk_ms() * 1000.0);
+  if (!e || !fk_open(port)) return 0;
+  if (!on) {
+    on = 1;
+    c.u[0].base = 0x3F8; c.u[1].base = 0x2F8; c.u[0].kind = c.u[1].kind = 3; c.lpt = 0x378; c.game = 1;
+    c.stick = strchr(e, 'j') ? 3 : 0; c.fast = strchr(e, 'f') ? 8 : 0; c.no_loop = strchr(e, 'l') != NULL; c.bidir = 1;
+    if (strchr(e, 'd')) c.cut = 0x40;
+  }
+  return write ? mc_wr(&c, port & 0x3FFu, *v, us) : mc_rd(&c, port & 0x3FFu, v, us);
+}
 /* IT8888_FAKE_SCSI=<ISA port in hex>: a UDS-IS11 (core tests/scsi_card.h).  IT8888_FAKE_SCSI_SLEEPS=1:
    it wants its key at 779h first.  IT8888_FAKE_SCSI_DRIVES=<bits>:
-   the IDs with a drive, in hex; IT8888_FAKE_SCSI_SPIKES=<n>: BSY on at one look in n; IT8888_FAKE_SCSI_HELD, _JOINED and _CUT: lines, in hex. */
+   the IDs with a drive, in hex; IT8888_FAKE_SCSI_SPIKES=<n>: BSY on at one look in n; IT8888_FAKE_SCSI_HELD, _JOINED and _CUT: lines, in hex.
+   IT8888_FAKE_SCSI_DISK=blank: 100 MB that can be written; "used": not blank; "loses": forgets what is written. */
 static int fk_scsi(uint16_t port, uint8_t *v, int write) {
   static scsi_card c;
   static int on;
@@ -359,6 +448,11 @@ static int fk_scsi(uint16_t port, uint8_t *v, int write) {
     on = 1;
     c.asleep = getenv("IT8888_FAKE_SCSI_SLEEPS") != NULL;
     c.blocks = 204800;
+    if ((x = getenv("IT8888_FAKE_SCSI_DISK")) != NULL) {
+      c.disk = (uint8_t *)calloc(c.blocks, 512);
+      if (c.disk && !strcmp(x, "used")) c.disk[5] = 1;
+      c.lose = !strcmp(x, "loses");
+    }
     if ((x = getenv("IT8888_FAKE_SCSI_DRIVES")) != NULL) c.drives = (uint8_t)strtoul(x, NULL, 16);
     if ((x = getenv("IT8888_FAKE_SCSI_HELD")) != NULL) c.held = (uint32_t)strtoul(x, NULL, 16);
     if ((x = getenv("IT8888_FAKE_SCSI_SPIKES")) != NULL) c.spikes = atoi(x);
@@ -635,13 +729,15 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     if (in && inb >= sizeof(IT8888_PORT_ACCESS) && outb >= sizeof(IT8888_PORT_ACCESS)) {
       IT8888_PORT_ACCESS a = *(IT8888_PORT_ACCESS *)in;
       uint8_t v = 0;
+      uint32_t w = 0;
+      int ide = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); if (!fk_scsi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); if (!(ide = fk_ide(a.Port, &w, a.Width, 0)) && !fk_multi(a.Port, &v, 0) && !fk_scsi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);
-      a.Value = v;
+      a.Value = ide ? w : v;
       *(IT8888_PORT_ACCESS *)out = a;
       n = sizeof(a);
     }
@@ -651,7 +747,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       IT8888_PORT_ACCESS a = *(IT8888_PORT_ACCESS *)in;
       double t0 = fk_ms();
       uint8_t v;
-      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_scsi(a.Port, &v, 1) && !fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
+      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_ide(a.Port, &a.Value, a.Width, 1) && !fk_multi(a.Port, &v, 1) && !fk_scsi(a.Port, &v, 1) && !fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pc(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
       fk_acc(t0, IT8888_ACC_PORT_WRITE, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 1);

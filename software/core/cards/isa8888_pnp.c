@@ -581,4 +581,23 @@ int isa8888_pnp_setup(const isa8888_backend *be, uint16_t alias, isa8888_found *
   return 0;
 }
 
+int isa8888_pnp_switch_on(const isa8888_backend *be, uint16_t alias, const isa8888_pnp *p, isa8888_pnp_part *t, const uint16_t *base, int n_io)
+{
+  pnp_ctx c;
+  int i;
+  if (!p->n_cards || t->state == ISA8888_PNP_ON || t->state == ISA8888_PNP_SET || n_io < 1 || n_io > ISA8888_PNP_IO) return 0;
+  c.be = be;
+  c.alias = alias;
+  c.rd = isa8888_setup_port(alias, p->read_port);
+  t->irq = t->dma = 0;
+  t->n_io = (uint8_t)n_io;
+  for (i = 0; i < n_io; ++i) { t->base[i] = base[i]; t->io[i] = (uint16_t)(base[i] & 0x3FFu); }
+  t->state = ISA8888_PNP_SET;
+  T(key(&c));
+  T(put(&c, R_WAKE, (uint8_t)(t->card + 1)));
+  wait_us(&c, 250);
+  T(part_write(&c, t));
+  return wait_for_key(&c);
+}
+
 #undef T   /* it8888ctl and it8dos include this file */

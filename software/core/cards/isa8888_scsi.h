@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * isa8888_scsi - a SCSI card with an NCR 5380 inside, behind the IT8888: is it
- * there, are its bus lines in order, and commands that read from a drive.
+ * there, are its bus lines in order, and commands to a drive.
  *
  * Made for the UMAX UDS-IS11 (chip DTCT-436, a 53C400A look-alike): Linux's
  * g_NCR5380.c runs that chip with the 5380's registers at base+0..7 and its own
@@ -13,9 +13,9 @@
  * it.  It has 11 address lines, so its base cannot be where the setup puts
  * 280h-2FFh (680h higher, with A10 on).
  *
- * Port I/O only, a byte at a time by hand: no DMA, no interrupt.  There is no
- * data to a drive (a drive that asks for some gets a bus reset), so nothing
- * here can write to one.  A read follows every write before a call returns
+ * Port I/O only, a byte at a time by hand: no DMA, no interrupt.  Data goes to a
+ * drive through isa8888_scsi_write alone: after isa8888_scsi_cmd a drive that asks
+ * for some gets a bus reset.  A read follows every write before a call returns
  * (rule 6).  No allocation, no globals; builds as 16-bit DOS code.
  */
 #ifndef ISA8888_SCSI_H
@@ -84,6 +84,8 @@ int isa8888_scsi_reset(isa8888_scsi *s);
    0 = done (*status: 0 = good, 2 = ask for the sense data), 1 = no such drive,
    2 = it went wrong (s->why; the bus has been reset), -1 = an access failed. */
 int isa8888_scsi_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *buf, uint32_t len, uint32_t *got, uint8_t *status);
+/* The same for a command that takes exactly `len` bytes: *put = how many the drive took. */
+int isa8888_scsi_write(isa8888_scsi *s, int id, const uint8_t *cdb, int n, const uint8_t *data, uint32_t len, uint32_t *put, uint8_t *status);
 
 #ifdef __cplusplus
 }

@@ -18,6 +18,11 @@
 #                                #   default sb20-picogus): ports, IRQ/DMA, BLASTER, bridge options,
 #                                #   the program's config, commands and steps from the profiles;
 #                                #   pass checks at the end of the report.  run_test.ps1 calls this.
+#   .\dev_sb.ps1 -Dir D:\GAMES\X -Run X.EXE   # your own game: C: is that folder (2026-12-27).  In its
+#                                #   setup choose Sound Blaster (220h, IRQ 5, DMA 1) and AdLib
+#   .\dev_sb.ps1 -Cd -Dir D:\GAMES\QUAKE -Run QUAKE.EXE -Cycles max   # and D: is the disc on the USB
+#                                #   stick in the PicoGUS, with CD music; without -Dir, -Run is a program
+#                                #   on the disc and C: is software\testbed\hdd\cd
 #   .\dev_sb.ps1 -Segments       # the older segments (sb ring=false) instead of the session ring
 #   .\dev_sb.ps1 -ArmViaDriver   # session ring armed with the driver's auto-init flag (feature 08h,
 #                                #   isa8888 sb arm via driver=true): UNPROVEN on the card; default
@@ -54,6 +59,9 @@
 param(
     [ValidateSet("doom", "duke3d", "rott")][string]$Game = "doom",
     [string]$Program = "",  # a program profile (testbed\programs); -Game X is -Program X
+    [string]$Dir = "",      # your own game: this folder is C:
+    [string]$Run = "",      # what to type there (with -Cd and no -Dir: on the disc); without it you get the prompt
+    [switch]$Cd,            # the PicoGUS's CD-ROM drive as D:
     [string]$Card = "sb20-picogus",  # a card profile (testbed\cards) of kind sb
     [string]$Cycles = "30000",
     [switch]$Music,         # music on DOSBox-X's emulated OPL (snd_musicdevice 2, AdLib)
@@ -88,11 +96,25 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if ($Program -and $PSBoundParameters.ContainsKey('Game')) { Write-Host "-Game or -Program, not both." -ForegroundColor Red; exit 2 }
+$own = [bool]($Dir -or $Cd -or $Run)   # your own game, not a program profile
+if ($own) {
+    if ($Program -or $PSBoundParameters.ContainsKey('Game')) { Write-Host "-Dir, -Run and -Cd are for your own game: not with -Program or -Game." -ForegroundColor Red; exit 2 }
+    if ($Run -and -not $Dir -and -not $Cd) { Write-Host "-Run needs -Dir, the folder the game is in, or -Cd." -ForegroundColor Red; exit 2 }
+    if ($Run -match '"') { Write-Host "-Run: no quotation marks." -ForegroundColor Red; exit 2 }
+    if ($Emulated -or $NoDoom) { Write-Host "-Emulated and -NoDoom: not with your own game." -ForegroundColor Red; exit 2 }
+    if ($Cd -and $Card -notlike "*picogus*") { Write-Host "-Cd is the CD-ROM drive of a PicoGUS in Sound Blaster mode, not of card $Card." -ForegroundColor Red; exit 2 }
+    if ($Dir) {
+        if (-not (Test-Path $Dir -PathType Container)) { Write-Host "No folder $Dir" -ForegroundColor Red; exit 2 }
+        $Dir = (Resolve-Path $Dir).Path
+        if ($Dir -match '^[A-Za-z]:\\?$') { Write-Host "-Dir: name a folder, not a whole drive." -ForegroundColor Red; exit 2 }
+    }
+    $Program = "yours"
+}
 if (-not $Program) { $Program = $Game }
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..\..\..\testbed\testkit.ps1")
 $cardP = Get-TestCard $Card
 if ($cardP.Kind -ne "sb") { Write-Host "dev_sb.ps1 runs Sound Blaster cards; card $Card is '$($cardP.Kind)' (run_test.ps1 picks the runner)." -ForegroundColor Red; exit 2 }
-$progP = Get-TestProgram $Program
+$progP = $(if ($own) { @{ Name = 'yours'; Title = $(if ($Run) { ($Run -split ' ')[0] } else { 'your program' }); Devices = @{ sb = @{ ExpectDsp = @() } }; Dosbox = @{}; Cycles = '' } } else { Get-TestProgram $Program })
 if ($Program -ne "doom" -and -not $PSBoundParameters.ContainsKey('Cycles') -and $progP.Cycles) { $Cycles = $progP.Cycles }
 # Other programs: the card's OPL is mapped (emulated OPL with -Emulated).
 if ($Program -ne "doom") {
@@ -317,7 +339,13 @@ if (-not $DryRun -and $Program -eq "doom") {
         -replace '^(snd_sbirq\s+)\d+', "`${1}$(if ($Emulated) { 5 } else { $cardP.Irq })" `
         -replace '^(snd_sbdma\s+)\d+', "`${1}$(if ($Emulated) { 1 } else { $cardP.Dma })" | Set-Content -Encoding ascii $cfgPath
 }
-$tk = Start-TestProgram -Program $progP -Card $cardP -Tests $t -DryRun:$DryRun -Levels $(if ($gameLevels) { $gameLevels } else { @{} }) -Vars $(if ($Rate) { @{ Rate = [string]$Rate } } else { @{} })
+if ($own) {
+    if (-not $Dir) { $Dir = Join-Path $t "cd"; if (-not $DryRun) { $null = New-Item -ItemType Directory -Force $Dir }; $first = "d:" } else { $first = "c:" }
+    $cmds = @("set BLASTER=$($cardP.Blaster)", "z:", "mount -u c", "mount c `"$Dir`"") + $(if ($Cd) { "imgmount d ISA8888-CD -t iso" }) + @($first) + $(if ($Run) { $Run })
+    $tk = [pscustomobject]@{ Program = $progP; Card = $cardP; Native = ''; Commands = @($cmds); What = "C: is $Dir$(if ($Cd) { ', D: is the disc in the PicoGUS' })$(if ($Run) { ", running $Run" })"
+                             Steps = @("in the game's setup choose Sound Blaster at 220h, IRQ $($cardP.Irq), DMA $($cardP.Dma), and AdLib for music. A game that reads BLASTER finds it itself."); Restore = $null; Dosbox = @{}; Cycles = ''; ExpectDsp = @(); Music = 'adlib' }
+}
+else { $tk = Start-TestProgram -Program $progP -Card $cardP -Tests $t -DryRun:$DryRun -Levels $(if ($gameLevels) { $gameLevels } else { @{} }) -Vars $(if ($Rate) { @{ Rate = [string]$Rate } } else { @{} }) }
 if ($Program -ne "doom") {
     if ($tk.Native) { Say "$gameName on a '$($cardP.Kind)' card has no setup in its profile."; Finish }
     Say "$($tk.What)."
@@ -355,7 +383,7 @@ $dbArgs = @("-conf", $conf,
             "-set", "log logfile=$log",
             "-set", "cpu cycles=$(if ($Cycles -match '^\d+$') { "fixed $Cycles" } else { $Cycles })",
             "-set", "isa8888 trace file=$trace",
-            "-set", "isa8888 ports=$(if ($CardOpl) { $cardP.Ports } else { ($cardP.Ports -split ',')[0] })",
+            "-set", "isa8888 ports=$(if ($CardOpl) { $cardP.Ports } else { ($cardP.Ports -split ',')[0] })$(if ($Cd) { ',250-253' })",
             "-set", "isa8888 sb opl log=$(if ($CardOpl) { $OplLog } else { 0 })",
             "-set", "isa8888 sb dsp log=$DspLog",
             "-set", "isa8888 sb opl all writes=$(if ($OplAllWrites) { 'true' } else { 'false' })",
@@ -404,7 +432,7 @@ if ($tk) { foreach ($k in @($tk.Dosbox.Keys)) { $dbArgs += @("-set", "$k=$($tk.D
 if ($DoomArgs -notmatch '^[A-Za-z0-9 _.-]*$') { Write-Host "-DoomArgs: letters, digits, spaces, - _ . only" -ForegroundColor Red; exit 2 }
 if ($Program -ne "doom") { foreach ($c in $tk.Commands) { $dbArgs += @("-c", $c) } }
 elseif (-not $NoDoom) { $dbArgs += @("-c", ("doom -config $($cfgName.ToLower()) " + $DoomArgs).Trim()) }
-$quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$_`"" } else { $_ } }
+$quoted = $dbArgs | ForEach-Object { if ($_ -match '[\s=]') { "`"$($_ -replace '"', '\"')`"" } else { $_ } }
 Say ""
 if (-not $Emulated) { Say "DOSBox-X's own audio is OFF for this card run (mixer nosound=true, pcspeaker=false): any sound you hear comes from the card.$(if ($Music) { ' The emulated OPL music is muted too.' })" }
 Say "> dosbox-x $($quoted -join ' ')"
@@ -439,6 +467,11 @@ if (-not $Emulated) { try {
         Set-Content -Encoding ascii $cardMark
     Say "THE POST-RUN CARD-STATE CHECK FAILED ($($_.Exception.Message)): card-state marker written ($cardMark) to be safe. Report this to Claude."
 } }
+if ($Cd) {
+    $cdl = @($(if (Test-Path $log) { Select-String -Path $log -SimpleMatch -Pattern 'ISA8888: CD-ROM: ' | ForEach-Object { $_.Line } }))
+    if (-not $cdl.Count) { Say "NO CD-ROM DRIVE: this DOSBox-X is older than the script. Rebuild it with software\emulators\dosbox-x\build.ps1." }
+    elseif (-not ($cdl -match 'CD-ROM: drive ')) { Say "NO CD-ROM DRIVE: $("$($cdl[0])" -replace '^.*CD-ROM: ', '')" }
+}
 try { $rs = Stop-TestProgram $tk; if ($rs) { Say $rs } } catch { Say "putting the program's configs back failed: $($_.Exception.Message)" }
 try { Write-Report } catch { Say "the run report failed: $($_.Exception.Message)" }
 Finish

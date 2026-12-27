@@ -279,6 +279,28 @@ struct isa8888_bridge {
   uint32_t sb_mix_logged; /* game mixer data writes logged (with sb_dsp_log) */
   int sb_card_mix_idx;   /* the index last written to the card's 2x4 by anyone, -1 = unknown */
   uint8_t guest_io;      /* inside isa8888_io_read/write: the access is the guest's */
+
+  /* joystick port 201h (host.guest_us) */
+  uint32_t joy_axis[4];  /* us each one-shot stays high, JOY_NEVER = no gamepad there */
+  uint64_t joy_t;        /* host us of the last measurement */
+  uint64_t joy_btn_t;    /* ... and of the last look at the buttons */
+  uint64_t joy_g0;       /* guest us of the game's last write to the port */
+  uint8_t joy_known, joy_fired, joy_btn;
+
+  /* What a game left playing on parts with nothing of their own at exit */
+  uint8_t snd_last_w;    /* generic card: the last access was a write */
+  uint16_t snd_psg;      /* the guest port of its Tandy chip, 0 = not used */
+  uint16_t snd_cms;      /* the guest base of its CMS chips, 0 = not used */
+  uint8_t snd_midi;      /* it sent MIDI data */
+
+  /* MIDI port 330h/331h (cfg.midi_irq): the interrupt of its intelligent mode */
+  uint64_t midi_t;       /* host us of the guest's last access to it */
+  uint8_t midi_uart;     /* the guest switched it to UART mode: no interrupts */
+  uint8_t midi_run;      /* it asks by itself: 1 = it plays, 2 = clock to host */
+  uint8_t midi_two;      /* the last command is answered with two bytes */
+  uint8_t midi_line;     /* the interrupt line, as the guest has it */
+  uint8_t snd_opl_reg[2], snd_opl_used;
+  uint8_t snd_opl_key[2][10]; /* B0h-B8h, and BDh, as written */
   /* Trace ring (2026-12-13, after the 189 s slow access): the last
      ISA8888_TRACE_N card accesses and bridge events, dumped to the log when
      the bridge stops on a slow access. */
@@ -335,6 +357,14 @@ static int map_port(const isa8888_bridge *br, uint16_t port, uint16_t *hostp) {
 }
 
 static void ddma_finish(isa8888_bridge *br);
+static void snd_silence(isa8888_bridge *br);
+static uint8_t joy_read(isa8888_bridge *br);
+static void joy_write(isa8888_bridge *br);
+static int joy_is(const isa8888_bridge *br, uint16_t port);
+static void snd_note(isa8888_bridge *br, uint16_t port, uint8_t val);
+static void midi_note(isa8888_bridge *br, uint16_t port, uint8_t val);
+static void midi_after(isa8888_bridge *br, uint16_t port, int write, uint8_t val);
+static void midi_tick(isa8888_bridge *br);
 static void sb_card_stop(isa8888_bridge *br, const char *why);
 
 /* kinds: R/W guest port read/write, r/w the bridge's own, g rule 6 guard
@@ -513,6 +543,7 @@ static uint8_t raw_read(isa8888_bridge *br, uint16_t guest_port) {
   if (rc == 0) {
     br->r6_wpend = 0;
     br->rw_pend = 0;
+    br->snd_last_w = 0;
   }
   tr_add(br, br->guest_io ? 'R' : 'r', guest_port, rc == 0 ? v : 0xFFu, t0, br->be.now_us(br->be.ctx) - t0);
   io_time(br, t0);
@@ -535,6 +566,7 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   }
   t0 = br->be.now_us(br->be.ctx);
   rc = br->be.port_write(br->be.ctx, hp, val);
+  br->snd_last_w = 1;
   if (r6_track(br))
     br->r6_wpend = 1; /* set even when the call failed: the cycle may have run */
   tr_add(br, br->guest_io ? 'W' : 'w', guest_port, val, t0, br->be.now_us(br->be.ctx) - t0);
@@ -4124,6 +4156,7 @@ void isa8888_config_defaults(isa8888_config *cfg, int card) {
   memset(cfg, 0, sizeof(*cfg));
   cfg->card = card;
   cfg->irq = -1;
+  cfg->midi_irq = -1;
   cfg->dma = -1;
   if (card == ISA8888_CARD_GUS) {
     cfg->base = 0x240;
@@ -4430,6 +4463,7 @@ void isa8888_destroy(isa8888_bridge *br) {
     return;
   isa8888_quiesce(br);
   gus_skip_flush(br);
+  snd_silence(br);
   if (br->cfg.card == ISA8888_CARD_GUS) {
     gus_silence(br);
     /* gus_rule6_read: the GF1 reset is a card write; end on a read so the
@@ -4464,6 +4498,12 @@ int isa8888_owns_port(const isa8888_bridge *br, uint16_t port) {
 
 uint8_t isa8888_io_read(isa8888_bridge *br, uint16_t port) {
   uint8_t v;
+  if (joy_is(br, port)) {
+    br->guest_io = 1;
+    v = joy_read(br);
+    br->guest_io = 0;
+    return v;
+  }
   gus_async_busy(br, 1);
   if (br->df_on && gus_needs_upload(br, port, 0, 0))
     gus_uploads_done(br);
@@ -4479,7 +4519,291 @@ uint8_t isa8888_io_read(isa8888_bridge *br, uint16_t port) {
   else
     v = raw_read(br, port);
   br->guest_io = 0;
+  midi_after(br, port, 0, v);
   return v;
+}
+
+/* ------------------------------------------------------------- joystick */
+
+#define JOY_PORT 0x201u
+#define JOY_NEVER 0xFFFFFFFFu
+#define JOY_WAIT_US 1600u  /* the longest a stick takes is about 1.1 ms */
+#define JOY_FRESH_US 6000u /* a measurement this young is good for the next one too */
+#define JOY_GAP_US 60u     /* Windows paused the bridge between two reads for longer: that axis is not known */
+
+static int joy_is(const isa8888_bridge *br, uint16_t port) {
+  return port == JOY_PORT && br->host.guest_us && !br->dead && map_port(br, JOY_PORT, NULL);
+}
+
+static void joy_measure(isa8888_bridge *br) {
+  uint64_t t0, t = 0, last;
+  uint32_t us[4] = {JOY_NEVER, JOY_NEVER, JOY_NEVER, JOY_NEVER};
+  unsigned i;
+  uint8_t v = 0x0F, was = 0x0F;
+  raw_write(br, JOY_PORT, 0);
+  t0 = last = br->be.now_us(br->be.ctx);
+  do {
+    v = raw_read(br, JOY_PORT);
+    t = br->be.now_us(br->be.ctx);
+    for (i = 0; i < 4; ++i)
+      if ((was & ~v) & (1u << i)) {
+        us[i] = (uint32_t)((t + last) / 2u - t0);
+        if (t - last > JOY_GAP_US && br->joy_known && br->joy_axis[i] != JOY_NEVER)
+          us[i] = br->joy_axis[i];
+      }
+    was &= v;
+    last = t;
+  } while (was && !br->dead && t - t0 < JOY_WAIT_US);
+  if (br->dead)
+    return;
+  memcpy(br->joy_axis, us, sizeof(us));
+  br->joy_btn = (uint8_t)(v & 0xF0u);
+  br->joy_t = br->joy_btn_t = t;
+  br->joy_known = 1;
+  br->stats.joy_samples++;
+  br->stats.joy_us += t - t0;
+  if (t - t0 > br->stats.joy_max_us)
+    br->stats.joy_max_us = (uint32_t)(t - t0);
+}
+
+static void joy_write(isa8888_bridge *br) {
+  uint64_t age = br->be.now_us(br->be.ctx) - br->joy_t;
+  int none = br->joy_axis[0] == JOY_NEVER && br->joy_axis[1] == JOY_NEVER && br->joy_axis[2] == JOY_NEVER && br->joy_axis[3] == JOY_NEVER;
+  /* no gamepad: each look takes the whole wait, so look twice a second.  An
+     upload that runs has the card for itself. */
+  if (br->joy_known && (age < (none ? 500000u : JOY_FRESH_US) || gus_async_busy(br, 0)))
+    br->stats.joy_reused++;
+  else {
+    gus_async_busy(br, 1);
+    joy_measure(br);
+  }
+  br->joy_g0 = br->host.guest_us(br->host.ctx);
+  br->joy_fired = 1;
+}
+
+static uint8_t joy_read(isa8888_bridge *br) {
+  uint8_t v = 0;
+  unsigned i;
+  if (br->joy_fired) {
+    uint64_t e = br->host.guest_us(br->host.ctx) - br->joy_g0;
+    for (i = 0; i < 4; ++i)
+      if (br->joy_axis[i] == JOY_NEVER || e < br->joy_axis[i])
+        v |= (uint8_t)(1u << i);
+  }
+  /* the buttons of the last look serve a game that counts; else ask the card */
+  if ((!br->joy_known || br->be.now_us(br->be.ctx) - br->joy_btn_t > 2000u) && !gus_async_busy(br, 0)) {
+    br->joy_btn = (uint8_t)(raw_read(br, JOY_PORT) & 0xF0u);
+    br->joy_btn_t = br->be.now_us(br->be.ctx);
+    if (br->dead)
+      return 0xFF;
+  }
+  return (uint8_t)(v | br->joy_btn);
+}
+
+/* ------------------------- sound left playing on a card without a profile */
+
+/* A generic card is ports only, and a MIDI port can sit next to a GUS: a
+   program that is closed in the middle of a tune would leave its last notes
+   on.  Keep what is needed to end them. */
+static void snd_note(isa8888_bridge *br, uint16_t port, uint8_t val) {
+  if (port == 0x330 && val < 0xF8)
+    br->snd_midi = 1;
+  if (br->cfg.card != ISA8888_CARD_GENERIC)
+    return;
+  if ((port >= 0xC0 && port <= 0xC7) || (port >= 0x1E0 && port <= 0x1E7) || (port >= 0x2C0 && port <= 0x2C7))
+    br->snd_psg = port;
+  else if (port >= 0x210 && port <= 0x26F && (port & 15u) < 4u)
+    br->snd_cms = (uint16_t)(port & 0x3F0u);
+  else if (port == 0x388 || port == 0x38A)
+    br->snd_opl_reg[port == 0x38A] = val;
+  else if (port == 0x389 || port == 0x38B) {
+    unsigned b = port == 0x38B, r = br->snd_opl_reg[b];
+    br->snd_opl_used = 1;
+    if (r >= 0xB0 && r <= 0xB8)
+      br->snd_opl_key[b][r - 0xB0] = val;
+    else if (r == 0xBD)
+      br->snd_opl_key[b][9] = val;
+  }
+}
+
+static void midi_out(isa8888_bridge *br, uint8_t v) {
+  uint64_t t0 = br->be.now_us(br->be.ctx);
+  while (raw_read(br, 0x331) & 0x40)
+    if (br->dead || br->be.now_us(br->be.ctx) - t0 > 20000u) {
+      br->snd_midi = 0; /* it takes no more */
+      return;
+    }
+  raw_write(br, 0x330, v);
+}
+
+/* reset, then UART mode; what the port answers is thrown away */
+static void midi_to_uart(isa8888_bridge *br) {
+  static const uint8_t cmd[2] = {0xFF, 0x3F};
+  unsigned i, k;
+  for (i = 0; i < 2; ++i) {
+    uint64_t t0 = br->be.now_us(br->be.ctx);
+    raw_write(br, 0x331, cmd[i]);
+    while (raw_read(br, 0x331) & 0x40) /* a reset takes 14 ms */
+      if (br->dead || br->be.now_us(br->be.ctx) - t0 > 50000u) {
+        br->snd_midi = 0;
+        return;
+      }
+    for (k = 0; k < 64 && !br->dead && !(raw_read(br, 0x331) & 0x80); ++k)
+      (void)raw_read(br, 0x330);
+  }
+}
+
+static void snd_silence(isa8888_bridge *br) {
+  unsigned i, b, w, n = 0;
+  if (br->dead)
+    return;
+  br->guest_io = 0;
+  if (br->snd_midi && map_port(br, 0x331, NULL)) {
+    int smart = !br->midi_uart;
+    n |= 1;
+    if (smart) /* the intelligent mode takes no plain MIDI bytes */
+      midi_to_uart(br);
+    for (i = 0; i < 16 && br->snd_midi; ++i) { /* sustain off, all notes off */
+      static const uint8_t off[4] = {0x40, 0, 0x7B, 0};
+      midi_out(br, (uint8_t)(0xB0u | i));
+      for (b = 0; b < 4 && br->snd_midi; ++b)
+        midi_out(br, off[b]);
+    }
+    if (smart && br->snd_midi)
+      raw_write(br, 0x331, 0xFF);
+  }
+  if (br->cfg.card == ISA8888_CARD_GENERIC) {
+    if (br->snd_psg)
+      for (n |= 2, i = 0; i < 4; ++i)
+        raw_write(br, br->snd_psg, (uint8_t)(0x9Fu | (i << 5)));
+    if (br->snd_cms)
+      for (n |= 4, i = 0; i < 2; ++i) { /* each SAA1099: register 1Ch, sound off */
+        raw_write(br, (uint16_t)(br->snd_cms + 2u * i + 1u), 0x1C);
+        raw_write(br, (uint16_t)(br->snd_cms + 2u * i), 0);
+      }
+    if (br->snd_opl_used)
+      for (b = 0; b < 2; ++b)
+        for (i = 0; i < 10; ++i) {
+          uint8_t k = br->snd_opl_key[b][i];
+          if (!(i < 9 ? k & 0x20u : k & 0x1Fu))
+            continue;
+          n |= 8;
+          raw_write(br, (uint16_t)(0x388u + 2u * b), (uint8_t)(i < 9 ? 0xB0u + i : 0xBDu));
+          (void)raw_read(br, 0x388); /* the chip needs a moment */
+          raw_write(br, (uint16_t)(0x389u + 2u * b), (uint8_t)(i < 9 ? k & ~0x20u : k & 0xE0u));
+          for (w = 0; w < 6; ++w)
+            (void)raw_read(br, 0x388);
+        }
+    /* end on a card read: a config access may follow (rule 6) */
+    if (br->snd_last_w && br->cfg.n_ranges)
+      (void)raw_read(br, br->cfg.ranges[0].guest_first);
+    br->snd_last_w = 0;
+  }
+  if (n)
+    logf_(br, ISA8888_LOG_INFO, "exit: sound parts silenced:%s%s%s%s", n & 1 ? " MIDI" : "", n & 2 ? " Tandy" : "",
+          n & 4 ? " CMS" : "", n & 8 ? " AdLib" : "");
+  if (br->stats.midi_irqs)
+    logf_(br, ISA8888_LOG_INFO, "MIDI port: %u interrupts to the game (IRQ %d), %u looks at the port for them",
+          (unsigned)br->stats.midi_irqs, br->cfg.midi_irq, (unsigned)br->stats.midi_looks);
+  if (br->stats.joy_samples)
+    logf_(br, ISA8888_LOG_INFO, "joystick: measured %u times, %u us on average, %u us at most; %u more answered from the last one",
+          (unsigned)br->stats.joy_samples, (unsigned)(br->stats.joy_us / br->stats.joy_samples),
+          (unsigned)br->stats.joy_max_us, (unsigned)br->stats.joy_reused);
+}
+
+/* ------------------------------------ the MIDI port's interrupt (midi_irq)
+
+   In the MPU-401's intelligent mode the port keeps the time: it interrupts the
+   game when it wants the next event of a track.  Its interrupt line is on while
+   a byte waits for the game, and the status port says the same (331h bit 7 =
+   0), so the bridge reads that and needs no wire: a PicoGUS drives the line in
+   its MIDI mode only, but has the port in every mode.
+
+   A game gets one interrupt for each change to on.  When it takes a byte the
+   port may put the next one there at once: off and on again, too short to see.
+   So a byte that still waits after a read counts as a new one, unless the last
+   command is one with a two-byte answer. */
+
+#define MIDI_AWAKE_US 100000u /* a port that does not play is looked at for so long after the last access */
+
+static int midi_has(const isa8888_bridge *br) {
+  return br->cfg.midi_irq >= 0 && br->host.raise_irq && !br->dead && (!br->midi_uart || br->midi_line) && map_port(br, 0x331, NULL);
+}
+
+static void midi_set(isa8888_bridge *br, int waits, int fresh) {
+  if (br->midi_line && (!waits || fresh)) {
+    br->midi_line = 0;
+    if (br->host.lower_irq)
+      br->host.lower_irq(br->host.ctx, (unsigned)br->cfg.midi_irq);
+  }
+  if (waits && !br->midi_line) {
+    br->midi_line = 1;
+    br->stats.midi_irqs++;
+    br->host.raise_irq(br->host.ctx, (unsigned)br->cfg.midi_irq);
+  }
+}
+
+static void midi_look(isa8888_bridge *br, int fresh) {
+  uint8_t v;
+  if (gus_async_busy(br, 0) || br->dead)
+    return; /* the card is the upload's; the tick looks again */
+  v = raw_read(br, 0x331);
+  br->stats.midi_looks++;
+  if (!br->dead)
+    midi_set(br, !(v & 0x80), fresh);
+}
+
+/* a guest write, also one that is held until an upload's end */
+static void midi_note(isa8888_bridge *br, uint16_t port, uint8_t val) {
+  if (port != 0x331)
+    return;
+  if (br->midi_uart && val != 0xFF)
+    return; /* it takes no other command there */
+  br->midi_two = (val >= 0xA0 && val <= 0xA7) || (val >= 0xAB && val <= 0xAF);
+  if (val == 0xFF)
+    br->midi_uart = br->midi_run = 0;
+  else if (val == 0x3F)
+    br->midi_uart = 1, br->midi_run = 0;
+  else if (val <= 0x2F && (val & 0x0C) == 0x08)
+    br->midi_run |= 1;
+  else if (val <= 0x2F && (val & 0x0C) == 0x04)
+    br->midi_run &= (uint8_t)~1u;
+  else if (val == 0x95)
+    br->midi_run |= 2;
+  else if (val == 0x94)
+    br->midi_run &= (uint8_t)~2u;
+}
+
+static void midi_after(isa8888_bridge *br, uint16_t port, int write, uint8_t val) {
+  int fresh = 0;
+  if (port != 0x330 && port != 0x331)
+    return;
+  /* the answer to the UART command itself still comes with an interrupt */
+  if (!midi_has(br) && !(write && port == 0x331 && val == 0x3F && br->cfg.midi_irq >= 0 && br->host.raise_irq && !br->dead && map_port(br, 0x331, NULL)))
+    return;
+  br->midi_t = br->be.now_us(br->be.ctx);
+  if (!write && port == 0x331) {
+    midi_set(br, !(val & 0x80), 0);
+    return;
+  }
+  if (!write) {
+    fresh = !br->midi_two;
+    br->midi_two = 0;
+  } else if (port == 0x331) /* these empty its queue first */
+    fresh = val == 0xFF || (val <= 0x2F && (val & 0x0C) == 0x08);
+  midi_look(br, fresh);
+}
+
+static void midi_tick(isa8888_bridge *br) {
+  if (midi_has(br) && br->midi_t && (br->midi_run || br->be.now_us(br->be.ctx) - br->midi_t < MIDI_AWAKE_US))
+    midi_look(br, 0);
+}
+
+int isa8888_midi_poll(isa8888_bridge *br) {
+  if (!midi_has(br) || !br->midi_run || br->midi_line)
+    return 0;
+  midi_look(br, 0);
+  return !br->midi_line;
 }
 
 /* An even port whose neighbour is next to it on the real bus too. */
@@ -4533,6 +4857,14 @@ void isa8888_io_write16(isa8888_bridge *br, uint16_t port, uint16_t val) {
 }
 
 void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
+  if (joy_is(br, port)) {
+    br->guest_io = 1;
+    joy_write(br);
+    br->guest_io = 0;
+    return;
+  }
+  snd_note(br, port, val);
+  midi_note(br, port, val);
   if (gus_async_hold(br, port, val))
     return;
   if (br->dead)
@@ -4548,6 +4880,7 @@ void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
     raw_write(br, port, val);
   if (!br->xf_run) /* a kick can leave the bridge to the upload */
     br->guest_io = 0;
+  midi_after(br, port, 1, val);
 }
 
 void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked) {
@@ -4646,6 +4979,7 @@ void isa8888_tick(isa8888_bridge *br) {
     sb_service(br);
     ses_service(br);
   }
+  midi_tick(br);
 }
 
 void isa8888_quiesce(isa8888_bridge *br) {

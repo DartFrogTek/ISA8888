@@ -17,6 +17,7 @@ What has been run, on which board revision and software version. Unless the Note
 | NE2000 (Edimax EN-2000PXA, Realtek RTL8019 type) | network, 8-bit slot | isa8888-rev0 | 0.4.0 | yes (PROM read) | yes: mTCP DHCP, ping, telnet | behind an ASM1083, on a backplane with a floppy controller and a PicoGUS; see [testbed](testbed.md#two-cards-on-one-isa8888) |
 | Sound Blaster 16 CT2230 (DSP 4.11) | Sound Blaster 16 | isa8888-rev0 | 0.7.3 | yes (8-bit and 16-bit tones over DMA 1) | yes: DOOM, music on its OPL3 and SFX | behind an ASM1083, 2026-12-26, with a floppy controller and an NE2000 fitted; IRQ 5 and DMA 1 come from the [card setup](testbed.md#a-sound-blaster-16-ct2230) |
 | Sound Blaster 16 CT2230 next to a PicoGUS v4.1.1 in GUS mode | Sound Blaster 16, GUS | isa8888-rev0 | 0.7.3 | yes (tone over DMA 3) | yes: DOOM on each, and on both at once (effects on the CT2230, music on the PicoGUS) | behind an ASM1083, 2026-12-26; the CT2230 on IRQ 7 and DMA 3 ([testbed](testbed.md#a-ct2230-next-to-a-picogus)), both in one game too ([how](dosbox-x.md#two-sound-cards-in-one-game)) |
+| PicoGUS v4.1.1 | Tandy/CMS, AdLib, USB, with joystick and mouse | isa8888-rev0 | 0.7.3 | yes (`pgus-test`: Tandy, CMS, AdLib, joystick, mouse, CD-ROM, and MIDI on a Roland SC-88) | yes: Doom with MIDI, AdLib and joystick; the Tandy/CMS test tune (`dev_gus_doom.ps1 -Midi -Joy`, `dev_pgus.ps1`) | behind an ASM1083, 2026-12-26 and 27 ([testbed](testbed.md#the-rest-of-the-picogus)) |
 
 ## Behind an ASM1083 or ASM1085
 

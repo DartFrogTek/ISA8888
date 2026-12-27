@@ -307,7 +307,8 @@ static int nc_select_drive(isa8888_scsi *s, int id)
   return 0;
 }
 
-int isa8888_scsi_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *buf, uint32_t len, uint32_t *got, uint8_t *status)
+/* `buf` takes data, `out` gives it: one of them is NULL */
+static int nc_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *buf, const uint8_t *out, uint32_t len, uint32_t *got, uint8_t *status)
 {
   int rc, at = 0, have = 0, last = -1;
   uint32_t k = 0;
@@ -347,7 +348,7 @@ int isa8888_scsi_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t
     if (ph & NC_ST_IO) {
       b = nc_rd(s, NC_R_DATA);
       if ((st & NC_ST_DBP) != (nc_odd(b) ? 0 : NC_ST_DBP)) ++s->parity_bad;
-      if (ph == NC_PH_DATA_IN) { if (k < len) buf[k] = b; s->n_data = ++k; }
+      if (ph == NC_PH_DATA_IN) { if (buf && k < len) buf[k] = b; s->n_data = ++k; }
       else if (ph == NC_PH_STATUS) { *status = b; have = 1; ++s->n_status; }
       else if (ph == NC_PH_MSG_IN) ++s->n_message_in;
       else { s->why = "a bus phase that does not exist"; rc = 2; break; }
@@ -358,7 +359,8 @@ int isa8888_scsi_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t
         b = cdb[at++];
         ++s->n_command;
       } else if (ph == NC_PH_MSG_OUT) { b = 0x80; ++s->n_message_out; }   /* identify: LUN 0, stay connected */
-      else { s->why = ph ? "a bus phase that does not exist" : "the drive wants data for a read command"; rc = 2; break; }
+      else if (!ph && out && k < len) { b = out[k]; s->n_data = ++k; }
+      else { s->why = ph ? "a bus phase that does not exist" : out ? "the drive wants more data than the command said" : "the drive wants data for a read command"; rc = 2; break; }
       nc_wr(s, NC_R_DATA, b);
       nc_wr(s, NC_R_ICR, NC_ICR_DATA);                       /* ATN goes off here */
       nc_wr(s, NC_R_ICR, NC_ICR_DATA | NC_ICR_ACK);
@@ -373,4 +375,12 @@ int isa8888_scsi_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t
   nc_release(s);
   if (rc == 2 && isa8888_scsi_reset(s) != 0) return -1;
   return s->failed ? -1 : rc;
+}
+int isa8888_scsi_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *buf, uint32_t len, uint32_t *got, uint8_t *status)
+{
+  return nc_cmd(s, id, cdb, n, buf, NULL, len, got, status);
+}
+int isa8888_scsi_write(isa8888_scsi *s, int id, const uint8_t *cdb, int n, const uint8_t *data, uint32_t len, uint32_t *put, uint8_t *status)
+{
+  return nc_cmd(s, id, cdb, n, NULL, data, len, put, status);
 }

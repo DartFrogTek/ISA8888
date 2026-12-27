@@ -1,8 +1,12 @@
-# picogus_mode.ps1: switch a PicoGUS between GUS and Sound Blaster while the PC
-# runs, without a power-off (2026-12-26).
+# picogus_mode.ps1: switch a PicoGUS to another mode while the PC runs, without a
+# power-off (2026-12-26; the modes besides GUS and Sound Blaster 2026-12-27).
 #
 #   .\picogus_mode.ps1 sb          # Sound Blaster
 #   .\picogus_mode.ps1 gus         # Gravis Ultrasound
+#   .\picogus_mode.ps1 psg         # Tandy 3-voice and CMS/Game Blaster
+#   .\picogus_mode.ps1 usb         # CD-ROM drive and serial mouse
+#   .\picogus_mode.ps1 adlib       # AdLib and serial mouse
+#   .\picogus_mode.ps1 midi        # MPU-401 with its interrupt
 #   .\picogus_mode.ps1 sb -DryRun  # print the steps, touch nothing
 #
 # Saves the mode in the card (pgus_set_sb_mode_safe.ps1), then resets the slot and
@@ -16,7 +20,7 @@
 # Exit code: 0 the card runs in that mode, 1 not, 2 not run.
 
 param(
-    [Parameter(Mandatory = $true, Position = 0)][ValidateSet('gus', 'sb')][string]$Mode,
+    [Parameter(Mandatory = $true, Position = 0)][ValidateSet('gus', 'sb', 'adlib', 'midi', 'psg', 'usb')][string]$Mode,
     [string]$Slot = '',               # which ISA8888 when there are several
     [switch]$DryRun
 )
@@ -25,7 +29,8 @@ $here  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $vdma  = Join-Path $here '..\drivers\windows\win10-kmdf\it8888vdma'
 $tests = Join-Path $vdma 'tests'
 $ctl   = Join-Path $vdma 'dist\Debug_x64\it8888ctl.exe'
-$name  = @{ gus = 'GUS'; sb = 'Sound Blaster' }[$Mode]
+$name  = @{ gus = 'GUS'; sb = 'Sound Blaster'; adlib = 'AdLib'; midi = 'MPU-401'; psg = 'Tandy/CMS'; usb = 'USB' }[$Mode]
+$fwOf  = @{ gus = 'gus'; sb = 'sb'; adlib = 'adlib'; midi = 'mpu401'; psg = 'psg'; usb = 'usb' }
 $t0    = Get-Date
 
 function Quit([string]$why) { Write-Host $why; Write-Host 'NOT RUN'; exit 2 }
@@ -39,7 +44,7 @@ if (-not $DryRun) {
 . (Join-Path $tests 'card_pick.ps1')
 
 Write-Host "=== 1. save $name mode in the PicoGUS ==="
-& (Join-Path $tests 'pgus_set_sb_mode_safe.ps1') -BackToGus:($Mode -eq 'gus') -Slot $Slot -WhatIf:$DryRun
+& (Join-Path $tests 'pgus_set_sb_mode_safe.ps1') -Mode $Mode -Slot $Slot -WhatIf:$DryRun
 $code = $LASTEXITCODE
 if ($code -eq 3) { Write-Host "RESULT: OK, the PicoGUS already runs in $name mode. Nothing was changed."; exit 0 }
 if ($code -notin 0, 4) { Write-Host 'RESULT: FAIL, the mode was not changed (see above). The bus was not reset.'; exit 1 }
@@ -61,7 +66,7 @@ Push-Location $env:TEMP                  # it8888ctl puts its logs in the curren
 try { $t = @(& $ctl "card=$which" setup 2>&1 | ForEach-Object { "$_" }); $code = $LASTEXITCODE } finally { Pop-Location }
 $t | Where-Object { $_ -match '^(PicoGUS|Gravis|Sound Blaster|FITTED|CHANNELS|SETUP)' } | ForEach-Object { Write-Host "  $_" }
 $fw = "$(@($t | Where-Object { $_ -match '^PicoGUS: picogus' }) | Select-Object -First 1)"
-$now = $(if ($fw -match 'picogus-gus') { 'gus' } elseif ($fw -match 'picogus-sb') { 'sb' } else { '' })
+$now = "$(@($fwOf.Keys | Where-Object { $fw -match "picogus-$($fwOf[$_])" }) | Select-Object -First 1)"
 $sec = [int]((Get-Date) - $t0).TotalSeconds
 if ($code -eq 0 -and $now -eq $Mode) { Write-Host "RESULT: OK, the PicoGUS runs in $name mode now ($sec s)"; exit 0 }
 if ($code -eq 0 -and $now) { Write-Host "RESULT: FAIL, the reset did not restart the PicoGUS. $name mode is saved: it starts after a power-off, or after 30 s of sleep and recover.ps1."; exit 1 }

@@ -26,6 +26,8 @@
 #   .\dev_gus_doom.ps1 -Net -Slot asm1083 -FloppySlot asm1083  # Doom or -App, with that NE2000 and its packet driver (INT 60h, IRQ 3)
 #   .\dev_gus_doom.ps1 -Video vga -Slot asm1083   # the picture on a video card on the same backplane, sound on the PicoGUS (add -Net, -FloppySlot, -App as above)
 #   .\dev_gus_doom.ps1 -Video cga -NoDoom         # another card type: a SerdaVision is switched to it first (-NoSwitch: leave the card as it is)
+#   .\dev_gus_doom.ps1 -Joy              # with the PicoGUS's joystick port (201h): a gamepad in its own USB socket; Doom asks you to centre it
+#   .\dev_gus_doom.ps1 -Midi             # Doom's music out of the PicoGUS's MIDI jack (a synthesizer on it), its effects on the GUS
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
 #   .\dev_gus_doom.ps1 -SkipSetup        # never run the card setup
 #   .\dev_gus_doom.ps1 -NoPioWord        # PIO with byte address writes (3 per byte, 63% speed)
@@ -72,6 +74,8 @@ param(
     [string]$FloppySlot = "",  # also the real floppy as A:, on this ISA8888 (e.g. asm1083): another one, or the same as -Slot when both cards are on its backplane
     [switch]$Net,           # with -FloppySlot the same as -Slot: also an NE2000 at 300h on that backplane, packet driver loaded
     [ValidateSet("", "vga", "svga", "vgaxt", "ega", "egaxt", "cga", "colorplus", "pc1", "tandy", "hercules", "incolor", "mda")][string]$Video = "",  # a video card on the PicoGUS's ISA8888
+    [switch]$Joy,           # the joystick port of the PicoGUS, with a gamepad in its USB socket (needs it8888ctl pgus-set)
+    [switch]$Midi,          # the MIDI port of the PicoGUS (330h); Doom's music goes there instead of the GUS
     [switch]$NoSwitch,      # -Video: do not run the SerdaVision's SVSET
     [switch]$KeepAspm,      # do not turn the root port's ASPM off
     [switch]$KeepGameConfig, # -App duke3d/rott: leave the game's sound config as it is (default: set it to UltraSound)
@@ -306,6 +310,13 @@ if ($Emulated) {
 if ($share -and -not $DryRun) { $no = Test-IsaBothChannels $ctl $isa; if ($no) { Say $no; Finish } }
 
 if (-not $Emulated) { Get-Alias }
+if ($Joy -and -not $Emulated -and -not $DryRun) {
+    # the PicoGUS starts with its joystick port off
+    Push-Location $env:TEMP
+    $jr = Invoke-Native $ctl @("card=$(if ($isa.Slot) { $isa.Slot } else { $isa.Number })", "pgus-set", "joy=1")
+    Pop-Location
+    if ($jr -notmatch "RESULT: OK") { Say $jr; Say "-Joy: the PicoGUS did not switch its joystick port on (above). Not started."; Finish }
+}
 
 # Root port ASPM off (see the header).  Reads, then writes Link Control bits
 # 1:0 only if they are not 0 already.
@@ -355,7 +366,7 @@ if ($Silence -and -not $Emulated) {
 # 0 none, 1 PC speaker, 2 AdLib, 3 Sound Blaster, 4 PAS, 5 GUS (the working
 # DOOMGUS.CFG already uses sfx device 5).
 $doomCfg = "doomgus.cfg"
-$Music = -not $NoMusic
+$Music = -not $NoMusic -and -not $Midi
 if ($Music) {
     $pats = @(Get-ChildItem (Join-Path $ultra "MIDI") -Filter *.pat -ErrorAction SilentlyContinue)
     if ($pats.Count -eq 0) {
@@ -419,6 +430,33 @@ $dbArgs = @("-conf", $conf,
             "-set", "isa8888 trace file=$trace",
             "-set", "isa8888 gus upload=$Upload")
 if (-not $Emulated) { $dbArgs += @("-set", ("isa8888 alias={0:x4}" -f $script:Alias)) }
+if (($Joy -or $Midi) -and -not $Emulated) {
+    $dbArgs += @("-set", "isa8888 ports=240-24f,340-347$(if ($Midi) { ',330-331' })$(if ($Joy) { ',201' })")
+}
+if ($Midi -and -not $Emulated) {
+    $dbArgs += @("-set", "midi mpu401=none")
+    Say "MIDI: the PicoGUS's MIDI jack, port 330h. The music comes out of the synthesizer on it."
+    if (-not $App -and -not $NoDoom) {
+        $orig = Join-Path $doomDir "DEFAULT.ORG"
+        if (-not (Test-Path $orig)) { $orig = Join-Path $doomDir "DEFAULT.CFG" }
+        if (-not $DryRun) {       # Doom's numbers: 5 GUS, 8 General MIDI; 816 = 330h
+            (Get-Content $orig) -replace '^(snd_musicdevice\s+)\d+', '${1}8' -replace '^(snd_sfxdevice\s+)\d+', '${1}5' -replace '^(snd_mport\s+)-?\d+', '${1}816' |
+                Set-Content -Encoding ascii (Join-Path $doomDir "DOOMGUSX.CFG")
+        }
+        $doomCfg = "doomgusx.cfg"
+    } else { Say "Choose General MIDI or Roland, port 330, for the music in the program's own setup." }
+}
+if ($Joy -and -not $Emulated) {
+    $dbArgs += @("-set", "joystick joysticktype=none")
+    Say "Joystick: the gamepad in the PicoGUS's USB socket, port 201h."
+    if (-not $App -and -not $NoDoom) {
+        $jc = Join-Path $doomDir $doomCfg.ToUpper()
+        if (-not $DryRun) { (Get-Content $jc) -replace '^(use_joystick\s+)\d+', '${1}1' -replace '^(joyb_use\s+)\d+', '${1}1' -replace '^(joyb_strafe\s+)\d+', '${1}3' | Set-Content -Encoding ascii (Join-Path $doomDir "DOOMGUSJ.CFG") }
+        $doomCfg = "doomgusj.cfg"
+        Say "Doom asks for the joystick first: centre it and press A, then push it up left and press A, then down right and press A."
+        Say "Buttons: A fires, B opens doors, hold X to run, hold Y to move sideways."
+    } else { Say "Choose joystick in the program's own setup." }
+}
 if ($Emulated) {
     $dbArgs += @("-set", "isa8888 enabled=false", "-set", "gus gus=true", "-set", "gus gusbase=240",
                  "-set", "gus gusirq=5", "-set", "gus gusdma=1", "-set", "gus ultradir=C:\ULTRASND")

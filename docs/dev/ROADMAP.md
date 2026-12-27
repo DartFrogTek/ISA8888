@@ -43,6 +43,35 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 22. [Windows interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority): a convenience, the scripts already ask for it again after a restart.
 23. [What switches the DOS timer off](#what-switches-the-dos-timer-off-low-priority): `gus8888` starts it again by itself.
 
+## Left to test on hardware
+
+Added 2026-12-27. Everything here is written and has passed in simulation. Take a line out when it has passed on a real card.
+
+**Can be done now**
+
+| What | How | Needs |
+| --- | --- | --- |
+| An old Roland game that needs the MIDI port's interrupt (the test tune passed) | [`dev_pgus.ps1 midi -Dir -Run`](../isa8888/dosbox-x.md#the-other-parts-of-a-picogus) | such a game, e.g. from [this list](https://dosdays.co.uk/topics/mt32_game_compat.php) |
+| SCSI: writing | `scsi-test write=<ID>` | the UDS-IS11 and the BlueSCSI with its blank image |
+| SCSI: reading a disk with data on it | `scsi-test` | an image with files on the BlueSCSI |
+| 16-bit sound on the CT4170 and CT2940 | `sb-step-test 7 mode=autoinit session=1 sb16=2` | those cards |
+| Plug and Play cards on real DOS | `it8dos setup` | the same cards |
+| The floppy as A: on real DOS: FORMAT, 1.2 MB disks | [`fd8888`](../../software/drivers/dos/it8dos/README_DOS.md) | the floppy controller with a drive or the Gotek |
+
+**Waiting for parts**
+
+| What | How | Waits for |
+| --- | --- | --- |
+| IDE, and 16-bit port access with it | [`ide-test`](../isa8888/testbed.md#ide-on-a-sound-card), the CT2940 alone in the 16-bit slot | the CF-to-IDE adapter (ordered) |
+| Serial and parallel ports | [`io-test`](../isa8888/testbed.md#a-multi-io-card) | the GM16C452 card (ordered) |
+| Game port, IDE and floppy of a multi-I/O card | `io-test` | a Prime 2 or Winbond card |
+| Card memory, video | [`mem-open`, `card = vga`](#16-bit-cards-and-isa-bus-masters) | the SerdaVision or the TVGA8900 (ordered) |
+| PicoMEM: BIOS, EMS, disks, network | `card = picomem` | the PicoMEM 2 (ordered) |
+| Four interrupt lines | [driver 0.7.4](#hardware-interrupts-after-the-circuit-change) | a board with the new PCB |
+| 16-bit cards on the backplane | the tests above | the 16-bit part of the male-to-male connector |
+
+**Not written yet:** the PicoMEM 2's sound cards, USB mouse, joystick and clock; 16-bit DMA (channels 5 to 7), 16-bit memory and bus mastering; network cards that are not NE2000 (3Com 3C509); sound cards with a mode of their own (Windows Sound System, Pro Audio Spectrum 16).
+
 ## The goal: a plug and play ISA bus
 
 Added 2026-12-20.
@@ -264,6 +293,8 @@ Added 2026-12-26, idea only.
 **Idea:** core modules that are independent of one another and all use the core services (`isa8888_backend`, `hw/`). One module per function: FDC, GF1, SB DSP, NE2000, game port, parallel port, VGA, SCSI, keyboard and mouse. A card profile lists the modules its card needs, and the driver or DOSBox-X loads those.
 
 **New functions to support:** parallel port, VGA, SCSI, keyboard/mouse, game port.
+
+**Multi-I/O cards (2026-12-27):** `it8888ctl io-test` ([how to](../isa8888/testbed.md#a-multi-io-card), simulation only) checks serial, parallel, game port, IDE and floppy controller at their standard ports with the same code for every chip. Cards to look for: Goldstar Prime 2 and Winbond W83757F (jumpers), Winbond W83787IF (16550 serial, EPP/ECP, partly set by software). Later: these parts in DOSBox-X, EPP and ECP, and cards that are set by software alone.
 - Each one needs its own investigation first: ports, DMA, IRQ and memory windows.
 - VGA and some SCSI cards need ISA memory cycles, not only I/O. Check what the IT8888 forwards for memory and how the bridges route it.
 
@@ -284,7 +315,7 @@ Added 2026-12-20. Part of the plug and play goal.
 | Sound Blaster 16 CT2230 (1994) | no: [jumpers for the port, IRQ and DMA set by software](https://www.dosdays.co.uk/topics/sb16.php) | first real Sound Blaster. Real OPL3 (CT1747). From a photo all jumpers are closed, as from the factory: 220h, MIDI at 330h. The card setup gives it IRQ 5 and DMA 1 since 2026-12-26. Passed that day: 8-bit and 16-bit tones over DMA 1, and Doom with its own OPL3 ([how to](../isa8888/testbed.md#a-sound-blaster-16-ct2230)) |
 | Sound Blaster 16 CT4170 | [yes](https://retronn.de/imports/hwgal/hw_ct4170.html), Vibra16XV | first Plug and Play test, passed 2026-12-26. [Reported to work with 8-bit DMA alone, in an 8-bit slot](https://www.vogons.org/viewtopic.php?p=858264). FM is Creative's own copy of the OPL3 |
 | Sound Blaster 16 CT2940 | [yes](https://www.dosdays.co.uk/topics/sb16.php) | second Plug and Play test, passed 2026-12-26 |
-| UMAX UDS-IS11 (970160-07, 1996), SCSI for scanners | not this revision, from a photo: chip DTCT-436, port set by J2-J4 and IRQ by J5-J9, all empty pads. CON1, also empty, is the usual 50-pin connector for a ribbon (its grounds and pin 26 are where the standard has them); the card has terminators for its end of the cable. No jumper = 340h-35Fh by the table on the board. [The later 970160-16 has Plug and Play](https://lkml.rescloud.iu.edu/9901.0/0121.html) | `it8888ctl scsi-test` (2026-12-26): the chip, its bus lines, and reading from a drive, without DMA or interrupt, about 5 port accesses a byte. On the M93p (2026-12-26) the card did not answer at 340h with a normal setup. Now the test sends the wake-up of [g_NCR5380.c](https://github.com/torvalds/linux/blob/master/drivers/scsi/g_NCR5380.c) through 779h, which `setup scsi` opens in place of the PicoGUS control port: **with that the chip and all its bus lines passed.** **A drive passed too:** a BlueSCSI v2 with a blank 100 MB disk at ID 1, 64 KB read twice at 38 KB/s, both readings the same. A disk with data on it has not been read yet. The card has address lines A0 to A10 only (photo), so it cannot be used at 280h-2DFh here. A drive for DOSBox-X comes after that. 340h clashes with the PicoGUS in GUS mode (340h-34Fh); a jumper on J4 alone should give 320h-33Fh |
+| UMAX UDS-IS11 (970160-07, 1996), SCSI for scanners | not this revision, from a photo: chip DTCT-436, port set by J2-J4 and IRQ by J5-J9, all empty pads. CON1, also empty, is the usual 50-pin connector for a ribbon (its grounds and pin 26 are where the standard has them); the card has terminators for its end of the cable. No jumper = 340h-35Fh by the table on the board. [The later 970160-16 has Plug and Play](https://lkml.rescloud.iu.edu/9901.0/0121.html) | `it8888ctl scsi-test` (2026-12-26): the chip, its bus lines, and reading from a drive, without DMA or interrupt, about 5 port accesses a byte. On the M93p (2026-12-26) the card did not answer at 340h with a normal setup. Now the test sends the wake-up of [g_NCR5380.c](https://github.com/torvalds/linux/blob/master/drivers/scsi/g_NCR5380.c) through 779h, which `setup scsi` opens in place of the PicoGUS control port: **with that the chip and all its bus lines passed.** **A drive passed too:** a BlueSCSI v2 with a blank 100 MB disk at ID 1, 64 KB read twice at 38 KB/s, both readings the same. A disk with data on it has not been read yet; `scsi-test write=1` (simulation only so far) writes a pattern and reads it back. The card has address lines A0 to A10 only (photo), so it cannot be used at 280h-2DFh here. A drive for DOSBox-X comes after that. 340h clashes with the PicoGUS in GUS mode (340h-34Fh); a jumper on J4 alone should give 320h-33Fh |
 | Jaton Communicator V.90 modem (1999) | [by jumpers](https://www.manualsdir.com/manuals/131713/jaton-communicator-v90.html?page=15): COM1-4 or Plug and Play (all of 9 to 27 fitted). On the photo it looks set to COM2, IRQ 3 | Plug and Play test with a card that is not a sound card, passed 2026-12-26: it calls itself CIR3000, gets COM1 and IRQ 4, and answers `ATI3` with CL-MD56xx. The chip has no loopback, and the first `AT` after the start gets no answer. Ambient MD4450C and MD5650D with their own flash and RAM, so it looks like a real modem and not a software one. COM1 and COM2 are reached at 87F8h and 86F8h, inside today's windows. It has speaker and microphone jacks: in voice mode it plays and records 8-bit samples at up to 11025 Hz through the serial port, with AT commands and no DMA ([CL-MD56XX Programmer's Guide v0.7](https://www.arxvaldex.com/pb/files/manuals/modem/CirrusLogic-CL-MD56-Modem.PDF), chapter 6). It is no Sound Blaster, so DOS games cannot use it. `it8888ctl modem-sound` tries both jacks. **2026-12-26:** the beep and 8-bit samples at 8000 Hz came out of the speaker jack, without a gap. Recording works in 16 bits (signed, low byte first; half a second in a quiet room at three gains: -456 to 344 at gain 128, less at 124 and 121). In 8 bits the chip cuts the same samples off at 127 and -128, so that format is of no use for recording, and `modem-sound` now records in 16 bits. A 5-second recording with a DJI Mic Mini that way is clean (loudest 24651 of 32767, and it sounds good on the PC's speakers). From the modem's speaker jack it was distorted with peaks at 100 of 127, and just as badly at 50. Those were signed samples, as the guide says. Unsigned 8-bit samples sounded best, and the 16-bit format plays as 8-bit too (4.1 s for 2 s of notes, and they sounded wrong). So `modem-sound` now plays unsigned 8-bit samples. **Passed the same day:** the notes and a voice sound clean at half and at full level |
 
 A Sound Blaster at 220h and the PicoGUS in Sound Blaster mode clash: keep the PicoGUS in GUS mode or take it out.
@@ -299,7 +330,7 @@ Grown into a full design on 2026-12-20: [CONTROL_PANEL.md](CONTROL_PANEL.md) (sk
 
 For now everything stays stock: no mixer writes, and the games keep their shipped volumes. Line-in recordings measured the card's FM music 3 to 14 dB under its digital effects (SB_STEP_TEST_REVIEW.md (research repo) 42f-42g). But the speakers in use are poor, so it isn't clear how much of what was heard is the card and how much the speakers. Instead of fixed per-game or per-card values, users get a control.
 
-Heard again on 2026-12-26 with `dev_sb.ps1 -CardOpl` (Doom, music and effects both at 8): loud effects, low music. To investigate soon. A real Sound Blaster 16 (CT2230) with the same Doom volumes, the same day: "maybe a bit" loud, but more level than the PicoGUS. The bridge writes no levels in either case, so most of it is probably the PicoGUS's own mix of its effects and FM music: start there. **Later that day:** a CT4170 and a CT2940 have the same loud effects and low music, with the FM level at its maximum. So the PicoGUS is probably not the cause. What all these runs share is Doom's own volumes and the bridge: check those two first.
+Heard again on 2026-12-26 with `dev_sb.ps1 -CardOpl` (Doom, music and effects both at 8): loud effects, low music. To investigate soon. A real Sound Blaster 16 (CT2230) with the same Doom volumes, the same day: "maybe a bit" loud, but more level than the PicoGUS. The bridge writes no levels in either case, so most of it is probably the PicoGUS's own mix of its effects and FM music: start there. **Later that day:** a CT4170 and a CT2940 have the same loud effects and low music, with the FM level at its maximum. So the PicoGUS is probably not the cause. What all these runs share is Doom's own volumes and the bridge: check those two first. **Found the same evening: it is Doom's own mix.** On DOSBox-X's emulated Sound Blaster 16, without the bridge, its music at 8 is about 18 dB below its effects at 8 (RMS over the first 54 s of the demos, each recorded alone). Music at 15 gains 10 dB, effects at 4 lose 6 dB, so `-MusicVol 15 -SfxVol 4` should leave about 2 dB. Not heard on a card yet.
 
 **Scope, first cut:**
 
@@ -441,6 +472,10 @@ Added 2026-12-20.
 - ISA bus mastering, as on AHA-1542-style SCSI cards.
 
 **To find out first:** what the IT8888 supports for each, from the data sheet and then on the card, before promising those modules.
+
+**IDE on a Sound Blaster (2026-12-26, written, simulation only: [how to](../isa8888/testbed.md#ide-on-a-sound-card)):** the CT2940 has an IDE header. `setup` leaves that part off (CTL2011, "no free port, IRQ or DMA channel"). It needs no DMA, and `it8888ctl ide-test` polls instead of using its IRQ. The obstacle is IDE's data port, which moves 16 bits at a time:
+- On the backplane only 8 data lines arrive. A CompactFlash card can be told to send bytes (ATA "set features 01h"), so one in a CF-to-IDE adapter may work after a small change to `ide-test`. Ordinary hard disks and CD drives do not.
+- For those, the card goes straight into the ISA8888's own 16-bit slot, or the male-to-male connector gets its 16-bit part. The driver already has 16-bit port reads and writes. This is also the first test of 16-bit I/O.
 
 **8-bit memory cycles (2026-12-23, written; no card with memory tried yet):** VGA cards and the PicoMEM need these, and they come before 16-bit cycles.
 - The IT8888 has four memory windows, config 70h, 74h, 78h and 7Ch, from 16 KB to 2 MB each. A window can sit anywhere below 4 GB, and address bits 31-24 are not used on the ISA side. So a window at xx0A0000h reaches ISA 0A0000h and stays clear of the PC's own VGA at A0000h.
