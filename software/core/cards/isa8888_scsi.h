@@ -64,6 +64,7 @@ typedef struct isa8888_scsi {
   int n_seen;
   uint8_t before[2], after[4];
   uint32_t through;
+  int bus_busy;            /* the last command did not start: somebody held the bus */
   int buffer_fault;        /* the last command failed in the buffer, not on the bus */
   unsigned long unsure;    /* times the bus status differed between two looks in a row, and the first such pair */
   uint8_t looks[2];

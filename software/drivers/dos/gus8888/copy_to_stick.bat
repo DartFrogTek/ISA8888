@@ -87,6 +87,12 @@ powershell -NoProfile -Command "$f='%TO%\DUKE3D\DUKE3D.CFG'; (Get-Content $f) -r
 if errorlevel 1 goto fail
 findstr /b /c:"FXDevice = 9" %TO%\DUKE3D\DUKE3D.CFG >nul
 if errorlevel 1 goto fail
+rem for regress without a GUS: a Sound Blaster 16 with 16-bit sound over DMA 5, music on its AdLib part
+copy /y %TO%\DUKE3D\DUKE3D.CFG %TO%\DUKE3D\DUKE3D.GUS >nul
+powershell -NoProfile -Command "$t=Get-Content '%TO%\DUKE3D\DUKE3D.GUS'; foreach ($p in 'FXDevice=0','MusicDevice=3','NumVoices=8','NumChannels=2','NumBits=16','MixRate=11000','BlasterAddress=0x220','BlasterType=6','BlasterInterrupt=5','BlasterDma8=1','BlasterDma16=5') { $k,$v=$p -split '='; $t=$t -replace ('^(' + $k + ' = ).*'),('${1}'+$v) }; $t | Set-Content -Encoding ASCII '%TO%\DUKE3D\DUKE3D.SB'"
+if errorlevel 1 goto fail
+findstr /b /c:"BlasterDma16 = 5" %TO%\DUKE3D\DUKE3D.SB >nul
+if errorlevel 1 goto fail
 
 :rott
 set FROM=%HDD%\apps\rott\c\ROTT
@@ -117,6 +123,7 @@ if errorlevel 1 echo Please put the line STACKS=18,512 into %TO%\%CFG%: Duke Nuk
 
 :done
 echo Done. Start the PC from %TO% and type: regress
+echo With a SCSI card, first after a power-off: regress scsi
 echo For Doom alone: doomgus
 echo For the PicoGUS as AdLib, Tandy and CMS, MIDI or Sound Blaster, or another Sound Blaster, alone or with a GUS: pgmode
 exit /b 0

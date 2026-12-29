@@ -41,12 +41,17 @@ static int sb_oracle(void *c, uint64_t k, uint32_t slot)
   (void)c;
   return front ? isa8888_sb_ring_tap_slot(isa8888_dosfront_bridge(front), k, slot, &off, &view) : -1;
 }
+static u32 bad_16;                    /* DMA 5 set up wrong */
 static void sim_note(char *to, unsigned n)
 {
   isa8888_sim_stats t;
   if (!sbe.ctx)
     return;
   isa8888_sim_get_stats(&sbe, &t);
+  if (bad_16) {
+    snprintf(to, n, "SIM DMA 5 was set up WRONG %u times", bad_16);
+    return;
+  }
   snprintf(to, n, "SIM %u bytes, %u compared, %u WRONG, %u asked in vain, %u ends", (u32)t.played, (u32)t.compared,
            (u32)t.mismatched, (u32)(t.stalled + t.finish_asking), t.irqs);
 }
@@ -132,8 +137,10 @@ static void sim_ddma(unsigned ch, unsigned off, u8 v)
   static u8 lo8;
 #ifdef GUS_QEMU
   if (sbe.ctx && (pg_mode != 7u || ch == 3u)) {
-    static u8 ff_mode;
+    static u8 ff_mode, at[3];
     int gone;
+    if (ch == 5u && off < 3u)
+      at[off] = v;
     ((sim_ctx *)sbe.ctx)->hbuf = dma;
     switch (off) {
     case 4: sd_count = v; break;
@@ -143,7 +150,15 @@ static void sim_ddma(unsigned ch, unsigned off, u8 v)
     case 0xF:
       if (v)
         (void)sbe.ddma_finish(sbe.ctx, &gone);
-      else if (ff_mode & 0x10u)
+      else if (ch == 5u) {
+        /* words, and an address like the PC's second DMA chip: nothing is played from another place */
+        char err[8];
+        u32 a = ((u32)(at[2] & 0xFEu) << 16) + ((u32)(at[0] | at[1] << 8) << 1), n = 2u * ((u32)sd_count + 1u);
+        if (a == dma_phys && (ff_mode & 0x10u) && !sbe.dma16_open(sbe.ctx, 5, n, err, sizeof err))
+          (void)sbe.ddma_arm_ring(sbe.ctx, 5, n);
+        else
+          bad_16++;
+      } else if (ff_mode & 0x10u)
         (void)sbe.ddma_arm_ring(sbe.ctx, 1, (u32)sd_count + 1u);
       else
         (void)sbe.ddma_arm_start(sbe.ctx, 1, (u32)sd_count + 1u, 0);
@@ -191,7 +206,7 @@ static void hw_out8(u32 p, u8 v)
     sim_reg = v;
 #endif
   if (ISA8888_IS_DDMA_REG(p))
-    sim_ddma((p >> 4) & 3u, p & 15u, v);
+    sim_ddma((p >> 4) & 7u, p & 15u, v);
   else
     out8(sim_port(p), v);
 }
@@ -206,6 +221,7 @@ static u32 cfg_rd32(u8 b, u8 d, u8 f, u8 off)
   case 0x04: return 0x02000007u;
   case 0x40: return 0x83918381u;
   case 0x44: return 0x83B183A1u;
+  case 0x48: return 0x83D30000u;
   }
   return 0;
 }

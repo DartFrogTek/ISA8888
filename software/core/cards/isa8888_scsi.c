@@ -307,7 +307,7 @@ static int nc_select_drive(isa8888_scsi *s, int id)
 {
   const uint8_t atn = s->no_identify ? 0 : NC_ICR_ATN;
   nc_release(s);
-  if (!nc_wait_for(s, NC_R_STAT, NC_ST_BSY | NC_ST_SEL, 0, 1000000ul)) { s->why = "the bus stays busy"; return 2; }
+  if (!nc_wait_for(s, NC_R_STAT, NC_ST_BSY | NC_ST_SEL, 0, 1000000ul)) { s->bus_busy = 1; s->why = "the bus stays busy"; return 2; }
   nc_wr(s, NC_R_DATA, NC_HOST_ID);
   nc_wr(s, NC_R_MODE, NC_MODE_ARB);
   if (!nc_wait_for(s, NC_R_ICR, NC_ICR_AIP, NC_ICR_AIP, 100000ul)) { nc_wr(s, NC_R_MODE, 0); s->why = "the chip gets no bus (arbitration)"; return 2; }
@@ -452,7 +452,7 @@ static int nc_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *b
   uint32_t k = 0;
   uint64_t since;
   s->why = NULL;
-  s->buffer_fault = 0;
+  s->buffer_fault = s->bus_busy = 0;
   s->bsy_after_us = s->bsy_for_us = 0;
   s->n_message_out = s->n_command = s->n_status = s->n_message_in = 0;
   s->n_data = 0;

@@ -26,6 +26,10 @@
      (isa8888_share_net), used from the thread that runs the bridge.  Their
      accesses wait for the end of the card's upload, and go on at the same pace
      as the card's during the floppy's DMA.
+   - A PicoGFX (isa8888_share_gfx) has a view that a thread of its own may use.
+     It is the last in line: a picture goes out in small pieces, each only when
+     nobody else waits and the other cards have been quiet for a moment, but at
+     the latest after 1 ms.  It waits for the end of the card's upload.
 
    Time the floppy side spends waiting is left out of its clock, so the
    floppy's check for slow accesses does not count it.  The same goes for the
@@ -44,6 +48,9 @@ typedef struct isa8888_share_opts {
   void *lock_ctx;
   void (*lock)(void *ctx);
   void (*unlock)(void *ctx);
+  /* for isa8888_share_gfx: takes the mutex when nobody waits in lock(), or
+     after some time anyway.  NULL = lock */
+  void (*lock_low)(void *ctx);
 } isa8888_share_opts;
 
 typedef struct isa8888_share_stats {
@@ -56,6 +63,9 @@ typedef struct isa8888_share_stats {
   uint32_t guard_reads;                  /* MSR reads added before an arm or a finish */
   uint32_t net_accesses, net_during_fdc; /* the third card's port accesses, and those while a track came in */
   uint32_t net_waits;                    /* ... that waited for an upload */
+  uint32_t gfx_calls, gfx_during_fdc;    /* the PicoGFX's driver calls, and those while a track came in */
+  uint32_t gfx_waits, gfx_wait_max_ms;   /* ... that waited for an upload, and the longest of these waits */
+  uint32_t gfx_yields;                   /* ... that let the other cards go first */
   int stopped;
 } isa8888_share_stats;
 
@@ -69,6 +79,10 @@ int isa8888_share_open(isa8888_share **sh, const isa8888_backend *raw, const isa
    about 1 KB per call: the others wait meanwhile; in 16-byte pieces while the
    floppy's DMA runs).  Can be made for more than one card.  No DMA.  Gone with isa8888_share_close. */
 void isa8888_share_net(isa8888_share *sh, isa8888_backend *net);
+/* The view of a PicoGFX: ports only, one at a time or as a batch.  From any one
+   thread at a time, also while the others run.  Its clock leaves out the time
+   it waits.  A call of 20 ms stops all sides.  One per share. */
+void isa8888_share_gfx(isa8888_share *sh, isa8888_backend *gfx);
 /* After the bridge and the floppy reader are gone. */
 void isa8888_share_close(isa8888_share *sh);
 void isa8888_share_get_stats(isa8888_share *sh, isa8888_share_stats *st);

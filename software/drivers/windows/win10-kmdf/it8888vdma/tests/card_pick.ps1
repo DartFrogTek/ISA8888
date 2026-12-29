@@ -232,7 +232,7 @@ function Get-IsaFitted($Card, [string]$Boot) {
     return , @(($w[3] -replace '^fitted=', '') -split ',' | Where-Object { $_ })
 }
 $IsaCardNames = @{ fdc = "a floppy controller"; gus = "a PicoGUS in GUS mode (or a Gravis Ultrasound)"; sb = "a Sound Blaster (or a PicoGUS in that mode)"
-                   ne2k = "an NE2000"; video = "a video card"; picomem = "a PicoMEM" }
+                   ne2k = "an NE2000"; video = "a video card"; picomem = "a PicoMEM"; picogfx = "a PicoGFX" }
 
 # Runs the setup if this boot had none, and checks that the ports of every card
 # in $Need are open and the card answers.  The setup also allows the DMA channels of the

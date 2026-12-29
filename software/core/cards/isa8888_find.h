@@ -54,8 +54,10 @@ typedef struct isa8888_found {
   int pgus; uint8_t pgus_protocol, pgus_mode; char pgus_fw[48];
   int ne2k; uint8_t ne2k_cr;          /* 300h */
   int picomem;                        /* its counter port 2A3h counts */
+  int pgfx; uint8_t pgfx_ver;         /* a PicoGFX: its ID D2h at 2A0h; 2A5h as read */
   int video; int video_bios;          /* enum isa8888_video_kind; a BIOS at C0000h */
   int video_woken;                    /* it answered only after the enable ports */
+  uint32_t ortec;                     /* the user named an Ortec card: its memory address (isa8888_ortec.h); never set by the search */
   isa8888_mem_area area[ISA8888_FOUND_AREAS];
   int n_areas;                        /* 0 = no ISA memory */
 } isa8888_found;

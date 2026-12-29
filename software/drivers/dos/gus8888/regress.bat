@@ -3,16 +3,26 @@ rem Every card on the ISA8888, on real DOS: each alone, all at once, then the
 rem games.  The report is REGRESS.TXT, the details are IT8DOS.LOG.
 rem   regress [sha=839D351F1C97]     the start of the disk's SHA-256, if known
 rem   regress nonet                  no network cable, or no DHCP on the network
+rem   regress scsi                   with a SCSI card (UMAX UDS-IS11) next to the others.
+rem                                  First of all after the power was off for 30 seconds.
+rem                                  Its ports are the GUS's, so the sound card is a Sound Blaster
 rem What needs a network card is left out if none answers, and so is the SCSI disk
-rem without a second ISA8888.  hdtest writes to that disk, in a directory of its own.
+rem without "scsi" or a second ISA8888.  hdtest writes to that disk, in a directory of its own.
+rem Without a GUS the Sound Blaster is tested in its place, a Sound Blaster 16 with "scsi"
+rem also over DMA 5.
 rem A DOS disk with some files must be in A:.  Nothing is written to it.
 c:
 cd \
 set PATH=C:\
 set BAD=
 set NET=1
+set SC=
+if "%1"=="scsi" set SC=1
+if "%1"=="scsi" shift
 if "%1"=="nonet" set NET=
 if "%1"=="nonet" shift
+if "%1"=="scsi" set SC=1
+if "%1"=="scsi" shift
 set ULTRADIR=C:\DOOM\ULTRASND
 gus8888 /s >nul
 if not errorlevel 1 goto again
@@ -28,6 +38,11 @@ date /t >> regress.txt
 time /t >> regress.txt
 ver >> regress.txt
 
+if "%SC%"=="" goto cards
+echo .... setup with a SCSI card: started >> regress.txt
+it8dos setup scsi
+if errorlevel 1 goto noscsi
+:cards
 echo .... cards: started >> regress.txt
 it8dos test sum=regress.txt %1 %2
 if errorlevel 6 goto dead
@@ -60,9 +75,11 @@ echo SKIP  network card             nonet >> regress.txt
 :netend
 
 echo .... SCSI disk: started >> regress.txt
+if not "%SC%"=="" goto hdload
 it8dos -c 2 setup scsi
 if errorlevel 6 goto badhd
 if errorlevel 1 goto nohd
+:hdload
 hd8888
 if errorlevel 1 goto nohd
 hd8888 /set > sethd.bat
@@ -76,7 +93,13 @@ echo FAIL  SCSI disk                the second ISA8888 was not set up: see IT8DO
 set BAD=1
 goto hdend
 :nohd
-echo SKIP  SCSI disk                no second ISA8888, or no SCSI disk on it >> regress.txt
+if "%SC%"=="" goto skiphd
+echo FAIL  SCSI disk                hd8888 did not load, it says: >> regress.txt
+hd8888 >> regress.txt
+set BAD=1
+goto hdend
+:skiphd
+echo SKIP  SCSI disk                not asked for (regress scsi), and no second ISA8888 with one >> regress.txt
 :hdend
 
 echo .... floppy as A: started >> regress.txt
@@ -103,11 +126,13 @@ set BAD=1
 echo .... GUS for DOS programs: started >> regress.txt
 set X2=
 if exist hdpmi16i.exe set X2=/16
-call gusload %X2% /joy
+if "%SC%"=="" call gusload %X2% /joy
+if not "%SC%"=="" call gusload %X2% /dma16
 gus8888 /s >nul
 if errorlevel 1 goto nogus
 gus8888 /set >nul
-if errorlevel 2 goto notgus
+if errorlevel 3 goto notgus
+if errorlevel 2 goto sbcard
 gustest >> regress.txt
 if errorlevel 1 set BAD=1
 if "%X2%"=="" goto no16
@@ -168,6 +193,54 @@ goto both
 echo FAIL  GUS and floppy          fd8888 did not load next to gus8888 >> regress.txt
 set BAD=1
 :both
+set SNDCFG=
+goto hdbye
+
+:sbcard
+echo .... Sound Blaster for DOS programs: started >> regress.txt
+set DOS4G=quiet
+sbtest >> regress.txt
+if errorlevel 1 set BAD=1
+sbtest4 >> regress.txt
+if errorlevel 1 set BAD=1
+if "%X2%"=="" goto sbno16
+sbtest2 >> regress.txt
+if errorlevel 1 set BAD=1
+:sbno16
+set X2=
+echo .... Sound Blaster next to the others in one program: started >> regress.txt
+set FL=flop
+fd8888
+if not errorlevel 1 goto sbfd
+echo FAIL  Sound Blaster and floppy    fd8888 did not load next to gus8888 >> regress.txt
+set BAD=1
+set FL=
+:sbfd
+sbtest4 %FL% %HD% >> regress.txt
+if errorlevel 1 set BAD=1
+if "%NET%"=="" goto sball
+ne8888
+if not errorlevel 1 goto sball
+echo FAIL  Sound Blaster and network   ne8888 did not load next to gus8888 >> regress.txt
+set BAD=1
+set NET=
+:sball
+if not "%NET%"=="" set NET=net
+sbtest %FL% %NET% %HD% >> regress.txt
+if errorlevel 1 set BAD=1
+set DOS4G=
+if "%NET%"=="" goto sbnet
+ne8888 /s > ne2.txt
+ne8888 /u
+:sbnet
+if "%FL%"=="" goto sbfdu
+fd8888 /s > fd2.txt
+fd8888 /u
+:sbfdu
+set FL=
+set SNDCFG=1
+
+:hdbye
 if "%HD%"=="" goto hdout
 hd8888 /s > hd.txt
 if errorlevel 1 set BAD=1
@@ -179,10 +252,13 @@ set BAD=1
 
 if not exist doom\doom.exe goto nodoom
 echo .... Doom: started >> regress.txt
+set CFG=default.cfg
+if "%SNDCFG%"=="1" set CFG=doomsbm.cfg
 gus8888 /g=5,50,44,15
 cd \doom
-doom -skill 1 -warp 1 1
+doom -config %CFG% -skill 1 -warp 1 1
 cd \
+set CFG=
 gus8888 /c=Doom >> regress.txt
 if errorlevel 1 set BAD=1
 goto duke
@@ -191,9 +267,14 @@ echo SKIP  Doom                     not on this stick >> regress.txt
 :duke
 if not exist duke3d\duke3d.exe goto noduke
 echo .... Duke Nukem 3D: started >> regress.txt
-gus8888 /g=5,60,44,15
 cd \duke3d
+if not exist duke3d.gus goto dukego
+if "%SNDCFG%"=="" copy /y duke3d.gus duke3d.cfg
+if "%SNDCFG%"=="1" copy /y duke3d.sb duke3d.cfg
+:dukego
+gus8888 /g=5,60,44,15
 duke3d /v1 /l1 /s1
+if exist duke3d.gus copy /y duke3d.gus duke3d.cfg
 cd \
 gus8888 /c=Duke Nukem 3D >> regress.txt
 if errorlevel 1 set BAD=1
@@ -202,6 +283,7 @@ goto rott
 echo SKIP  Duke Nukem 3D            not on this stick >> regress.txt
 :rott
 if not exist rott\rott.exe goto norott
+if "%SNDCFG%"=="1" goto rottgus
 echo .... Rise of the Triad: started >> regress.txt
 gus8888 /g=26,80,44,15+31,1C,1C,1C-02
 cd \rott
@@ -210,12 +292,15 @@ cd \
 gus8888 /c=Rise of the Triad >> regress.txt
 if errorlevel 1 set BAD=1
 goto sum
+:rottgus
+echo SKIP  Rise of the Triad        set up for a GUS on this stick >> regress.txt
+goto sum
 :norott
 echo SKIP  Rise of the Triad        not on this stick >> regress.txt
 goto sum
 
 :notgus
-echo SKIP  GUS for DOS programs     no card in GUS mode. For this one: restart, then pgmode >> regress.txt
+echo SKIP  GUS for DOS programs     no card in GUS or Sound Blaster mode. For this one: restart, then pgmode >> regress.txt
 goto sum
 :nogus
 echo FAIL  GUS for DOS programs     gus8888 did not load, it says: >> regress.txt
@@ -223,6 +308,7 @@ set BAD=1
 rem once more, for the reason
 gus8888 /joy >> regress.txt
 :sum
+set SNDCFG=
 if "%BAD%"=="" echo RESULT: PASS >> regress.txt
 if not "%BAD%"=="" echo RESULT: FAIL >> regress.txt
 echo --- fd8888 >> regress.txt
@@ -243,6 +329,11 @@ echo Finished. Bring back REGRESS.TXT and IT8DOS.LOG.
 goto end
 :dead
 echo RESULT: FAIL, card access stopped. Power off at the wall for 30 seconds. >> regress.txt
+type regress.txt
+goto end
+:noscsi
+echo RESULT: not run, no setup for a SCSI card: see IT8DOS.LOG. It must be the first after a power-off. >> regress.txt
+echo Power off at the wall for 30 seconds, then: regress scsi
 type regress.txt
 goto end
 :v86

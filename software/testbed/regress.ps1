@@ -10,6 +10,8 @@
 #   .\regress.ps1 -Card fdc -Disk dos33        # floppy only: READ ID, whole-disk image
 #   .\regress.ps1 -Card gus                    # PicoGUS in GUS mode only: DDMA uploads, verified
 #   .\regress.ps1 -Card ne2k                   # NE2000 only: PROM (MAC) and buffer RAM
+#   .\regress.ps1 -Card sb                     # Sound Blaster only: a tone by DMA, and 16-bit DMA on a card that has it
+#   .\regress.ps1 -Scsi                        # every card with a SCSI card next to them (no PicoGUS): port 779h open
 #   ... -Slot it8893                           # which ISA8888, when there are several
 #   ... -Accept                                # save this run's values as known-good
 #
@@ -32,8 +34,12 @@
 #   3. The card setup if this boot had none (it8888ctl setup: every card), and
 #      whether it allowed the DMA channels the cards need.
 #   4. Floppy, then PicoGUS, then both at once (one_card.ps1, needs a known-good
-#      image of the disk), then the network card.
+#      image of the disk), then the network card, the Sound Blaster (10 s of a tone
+#      for each kind of transfer) and the SCSI card with its disk (read only).
 #   5. it8888ctl state again: slow accesses, refusals, abandoned DMA since 1.
+#
+# The SCSI card answers only in a boot whose first setup was `it8888ctl setup scsi`,
+# by hand or by -Scsi here.  Then it is tested without being asked for.
 #
 # After a step that failed on the hardware, no later card step runs.
 #
@@ -43,7 +49,7 @@
 # Exit code: 0 pass, 1 a test failed, 2 not run (wrong boot, busy, bad options).
 
 param(
-    [string[]]$Card = @(),            # fdc, gus, ne2k; none = every card that answers
+    [string[]]$Card = @(),            # fdc, gus, ne2k, sb, scsi; none = every card that answers
     [string]$Slot = '',               # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [string]$Disk = 'default',        # floppy: a name for the disk in the drive; its image is compared under this name
     [ValidateSet('360k', '360k-250', '320k', '320k-250', '1200k')][string]$Geometry = '360k',
@@ -52,6 +58,7 @@ param(
     [int]$Cylinder = 39,              # -WriteTest: which track
     [int]$Head = 1,
     [int]$Base = 0x300,               # NE2000: the card's I/O base
+    [switch]$Scsi,                    # set this boot up for a SCSI card (it8888ctl setup scsi)
     [switch]$Accept,                  # save this run's values as known-good (only if nothing failed)
     [switch]$DryRun
 )
@@ -68,8 +75,10 @@ function Quit([string]$why) { Write-Host $why; Write-Host 'NOT RUN'; exit 2 }
 
 # "-Card fdc,gus" from powershell -File comes as one string
 $Card = @($Card | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ -and $_ -ne 'all' })
-$odd = @($Card | Where-Object { $_ -notin 'fdc', 'gus', 'ne2k' })
-if ($odd.Count) { Quit "-Card $($odd -join ','): fdc, gus and ne2k have tests here. Leave -Card out for every card that answers." }
+$tested = 'fdc', 'gus', 'ne2k', 'sb', 'scsi'
+if ($Card -contains 'scsi') { $Scsi = $true }
+$odd = @($Card | Where-Object { $_ -notin $tested })
+if ($odd.Count) { Quit "-Card $($odd -join ','): $($tested -join ', ') have tests here. Leave -Card out for every card that answers." }
 $all = -not $Card.Count
 $cardText = $(if ($all) { 'all' } else { $Card -join '+' })
 if ($Disk -notmatch '^[A-Za-z0-9_-]+$') { Quit '-Disk: letters, digits, - and _ only.' }
@@ -194,7 +203,7 @@ function Get-PathFixed([string[]]$lines) {
 }
 
 # ---- before anything runs ----
-$need = @{ fdc = 2; gus = 1 }
+$need = @{ fdc = 2; gus = 1 }     # and sb: 1, or 3 next to a GUS
 $fresh = $true
 $boot = ''
 if (-not $DryRun) {
@@ -260,9 +269,10 @@ if (-not $script:stopped) {
 }
 
 # ---- 3. the card setup, and which cards answer ----
-$run = $(if ($all) { @('fdc', 'gus', 'ne2k') } else { $Card })
+$run = $(if ($all) { @('fdc', 'gus', 'ne2k', 'sb') } else { $Card })
 if (-not $script:stopped) {
-    $u = Use-IsaSetup $ctl $isa $boot $(if ($all) { @() } else { @($Card | ForEach-Object { $_ -replace '^ne2k$', ('ne2k-{0:x}' -f $Base) }) }) { param($x) Log $x } $runDir -DryRun:$DryRun
+    $u = Use-IsaSetup $ctl $isa $boot $(if ($all) { @() } else { @($Card | Where-Object { $_ -ne 'scsi' } | ForEach-Object { $_ -replace '^ne2k$', ('ne2k-{0:x}' -f $Base) }) }) { param($x) Log $x } $runDir -DryRun:$DryRun -Scsi:$Scsi
+    if ($DryRun -and $all -and $Scsi) { $run += 'scsi' }
     if (-not $u.Ok) { $script:stopped = $true; Result 'card setup' 'FAIL' $u.Why }
     elseif (-not $DryRun -and $null -eq $u.Fitted) { $script:stopped = $true; Result 'card setup' 'FAIL' 'this boot was set up by an older script: shut down, power off at the wall for 30 s, boot, then run this first' }
     elseif (-not $DryRun) {
@@ -276,9 +286,12 @@ if (-not $script:stopped) {
             elseif (@($known[$key]).Count -eq $fit.Count) { Result 'cards that answer' 'PASS' "$t, same as known-good" }
             else { Result 'cards that answer' 'NEW' "$t. -Accept saves this" }
             $run = @($run | Where-Object { $fit -contains $_ })
-            foreach ($x in $fit) { if ($x -notin 'fdc', 'gus', 'ne2k') { Result $x 'SKIP' 'answers; this run has no test for it' } }
+            foreach ($x in $fit) { if ($x -notin $tested) { Result $x 'SKIP' 'answers; this run has no test for it' } }
+            # "all" and not "all-ports": the PicoGUS's port is closed, so 779h is open
+            if ($Scsi -or (Get-IsaMark $isa $boot) -eq 'all') { $run += 'scsi' }
             if (-not $run.Count) { Result 'cards' 'FAIL' 'no card with a test answers' }
         } else { Result 'cards that answer' 'PASS' $t }
+        if ($run -contains 'sb') { $need['sb'] = $(if ($fit -contains 'gus') { 3 } else { 1 }) }
         # the setup chooses them from the cards that answer
         $m = (Get-State 'after the setup').Mask
         $on = $(if ($m -le 0) { 'none' } else { @(0..7 | Where-Object { $m -band (1 -shl $_) }) -join ', ' })
@@ -346,6 +359,46 @@ function Test-Ne2k {
     if ($r.Exit -eq 0 -and $r.Text -match 'buffer RAM OK \((\d+) words') { Result 'NE2000 buffer RAM' 'PASS' "$($Matches[1]) words written and read back" }
     else { Fail-Card 'NE2000 buffer RAM' $r 'the buffer RAM test did not pass' }
 }
+function Test-Sb {
+    $r = Ctl @('sb-step-test', '2')
+    $dsp = '4.00'
+    if (-not $DryRun) {
+        if ($r.Exit -ne 0 -or $r.Text -notmatch 'DSP version (\d+\.\d+)') { Fail-Card 'Sound Blaster DSP' $r 'no version read'; return }
+        $dsp = $Matches[1]
+        Compare-Known 'Sound Blaster DSP' 'sb.dsp' $dsp "version $dsp"
+    }
+    $ch = $(if ($need['sb'] -eq 3) { @('ch=3') } else { @() })
+    $kinds = @($(if ([int]($dsp -split '\.')[0] -ge 4) { @(@{ A = @('sb16=1'); What = '8-bit tone' }, @{ A = @('sb16=2'); What = '16-bit tone' }) } else { @{ A = @(); What = 'tone' } }))
+    foreach ($k in $kinds) {
+        $r = Ctl (@('sb-step-test', '7', 'mode=autoinit', 'session=1') + $k.A + $ch)
+        if ($DryRun) { continue }
+        $t = "Sound Blaster, $($k.What)"
+        if ($r.Exit -eq 0 -and $r.Text -match 'end: stage 7 done, no freeze') { Result $t 'PASS' "10 s over DMA $($need['sb'])" }
+        else { Fail-Card $t $r 'sb-step-test 7 did not pass'; return }
+    }
+    if ($kinds.Count -lt 2) { return }
+    # DMA 5: only a card whose mixer takes it (CT2230) and with the 16-bit part of the slot
+    $r = Ctl @('dma16-test', 'check')
+    if (-not $DryRun -and $r.Text -match 'DMA16 CHECK: (CARD HAS NO CHANNEL 5|DRQ5 NOT QUIET)') {
+        Compare-Known '16-bit DMA' 'sb.dma16' 'none' $(if ($Matches[1] -like 'CARD*') { 'the card has no 16-bit channel' } else { 'the slot has no DRQ5 (an 8-bit slot, or a bad contact)' })
+        return
+    }
+    if (-not $DryRun -and ($r.Exit -ne 0 -or $r.Text -notmatch 'DMA16 CHECK: PASS')) { Fail-Card '16-bit DMA' $r 'dma16-test check did not pass'; return }
+    $r = Ctl @('dma16-test', 'record', 'heard=high')    # words, as measured on 2026-12-29
+    if ($DryRun) { return }
+    if ($r.Exit -eq 0 -and $r.Text -match 'DMA16 RECORD: PASS') { Compare-Known '16-bit DMA' 'sb.dma16' 'DMA 5' '4096 words recorded over DMA 5, each in its place' }
+    else { Fail-Card '16-bit DMA' $r 'dma16-test record did not pass' }
+}
+function Test-Scsi {
+    $r = Ctl @('scsi-test')
+    if ($DryRun) { return }
+    if ($r.Exit -ne 0 -or $r.Text -notmatch 'RESULT: PASS: the card works, and (\d+) drive') {
+        if ($r.Exit -eq 0) { Result 'SCSI card' 'FAIL' 'the card works, but no drive answers' } else { Fail-Card 'SCSI card' $r 'scsi-test did not pass' }
+        return
+    }
+    $fast = $(if ($r.Text -match '(?m)^FAST MODE: (.+)$') { $Matches[1].Trim() } else { 'not tried' })
+    Compare-Known 'SCSI card' 'scsi.fast' ($fast -replace ' \(writing is tried.*$', '') "bus lines good, disk read the same each time, fast mode: $fast"
+}
 # Both at once: sound uploads and port accesses while the floppy reads.
 function Test-Both {
     if ($NoImage) { Result 'floppy and GUS at once' 'SKIP' '-NoImage'; return }
@@ -360,7 +413,8 @@ function Test-Both {
     else { Fail-Card 'floppy and GUS at once' $r 'one_card.ps1 did not pass' }
 }
 foreach ($t in @(@{ Cards = @('fdc'); Do = { Test-Fdc } }, @{ Cards = @('gus'); Do = { Test-Gus } },
-                 @{ Cards = @('fdc', 'gus'); Do = { Test-Both } }, @{ Cards = @('ne2k'); Do = { Test-Ne2k } })) {
+                 @{ Cards = @('fdc', 'gus'); Do = { Test-Both } }, @{ Cards = @('ne2k'); Do = { Test-Ne2k } },
+                 @{ Cards = @('sb'); Do = { Test-Sb } }, @{ Cards = @('scsi'); Do = { Test-Scsi } })) {
     if ($script:stopped -or @($t.Cards | Where-Object { $run -notcontains $_ }).Count) { continue }
     & $t.Do
 }

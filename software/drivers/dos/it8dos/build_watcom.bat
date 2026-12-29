@@ -3,6 +3,13 @@ rem Open Watcom 1.9/2.0 real-mode DOS build
 rem Keeps object files, error files, and final EXE out of the source dir.
 
 setlocal
+set SELF=%~f0
+if "%WATCOM%"=="" if exist C:\WATCOM\H\stdio.h call "%~dp0start_watcom_here.bat"
+cd /d "%~dp0"
+if "%WATCOM%"=="" (
+  echo Open Watcom is not in C:\WATCOM: start this from an Open Watcom command prompt.
+  exit /b 1
+)
 
 set OBJDIR=build\obj
 set ERRDIR=build\err
@@ -15,7 +22,7 @@ if /I "%1"=="rebuild" goto rebuild
 goto build
 
 :rebuild
-call %0 clean
+call "%SELF%" clean
 if errorlevel 1 goto fail
 
 goto build

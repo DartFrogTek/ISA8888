@@ -86,6 +86,9 @@ typedef struct isa8888_svc {
   uint8_t ch;
   uint16_t base;           /* kept after a finish, as in the driver */
   uint64_t deadline_us;    /* watchdog, 0 = none */
+  uint8_t ch16;            /* dma16_open: the 16-bit channel for the ring, 0 = none */
+  uint8_t ch16_allow;      /* ... channel_allow before */
+  uint32_t ch16_off, ch16_len; /* ... its buffer offset, and the ring's bytes */
 
   /* Rule 6 guard (backends/win32 g_*) */
   int wpend;               /* the last card access was a write */

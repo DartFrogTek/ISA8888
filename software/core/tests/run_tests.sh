@@ -58,6 +58,9 @@ ${CC:-cc} $cflags \
   "$here/test_pnp.c" "$core/cards/isa8888_pnp.c" "$core/cards/isa8888_find.c" "$core/cards/isa8888_mem.c" "$core/cards/isa8888_gf1.c" \
   "$core/hw/setup.c" "$core/hw/it8888_cfg.c" -o "$out/test_pnp"
 ${CC:-cc} $cflags \
+  "$here/test_ortec.c" "$core/cards/isa8888_ortec.c" "$core/cards/isa8888_pnp.c" "$core/cards/isa8888_find.c" "$core/cards/isa8888_mem.c" \
+  "$core/cards/isa8888_gf1.c" "$core/hw/setup.c" "$core/hw/it8888_cfg.c" -o "$out/test_ortec"
+${CC:-cc} $cflags \
   "$here/test_scsi.c" "$core/cards/isa8888_scsi.c" -o "$out/test_scsi"
 ${CC:-cc} $cflags \
   "$here/test_scsi_disk.c" "$core/cards/isa8888_scsi_disk.c" "$core/cards/isa8888_scsi.c" -o "$out/test_scsi_disk"
@@ -77,6 +80,9 @@ ${CC:-cc} $cflags \
   "$here/test_irqwire.c" -o "$out/test_irqwire"
 ${CC:-cc} $cflags \
   "$here/test_recover.c" "$core/hw/recover.c" -o "$out/test_recover"
+${CC:-cc} $cflags -D_DEFAULT_SOURCE -I"$core/cards" \
+  "$here/test_dosfront_d16.c" "$core/cards/isa8888_dosfront.c" "$core/cards/isa8888_bridge.c" "$core/hw/vdma8237.c" \
+  -o "$out/test_dosfront_d16"
 ${CC:-cc} $cflags \
   "$here/test_dosfront.c" "$core/cards/isa8888_dosfront.c" "$core/cards/isa8888_bridge.c" "$core/hw/vdma8237.c" \
   -o "$out/test_dosfront"
@@ -106,6 +112,7 @@ ${CC:-cc} $cflags -D_DEFAULT_SOURCE -I"$core/cards" \
 "$out/test_setup"
 "$out/test_find"
 "$out/test_pnp"
+"$out/test_ortec"
 "$out/test_scsi"
 "$out/test_scsi_disk"
 "$out/test_ide"
@@ -117,4 +124,5 @@ ${CC:-cc} $cflags -D_DEFAULT_SOURCE -I"$core/cards" \
 "$out/test_irqline"
 "$out/test_irqwire"
 "$out/test_dosfront"
+"$out/test_dosfront_d16"
 "$out/test_dosfront_pair"

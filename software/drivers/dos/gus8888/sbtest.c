@@ -9,12 +9,15 @@
  *   sbtest         the tones
  *   sbtest flop    then reads the files on A: twice, in silence and while a tone
  *                  plays: they must be the same, and the tone must go on afterwards
+ *   sbtest E:      then writes, reads and compares a file on that drive (hd8888) while a
+ *                  tone plays: the tone must not stop for it.  The file goes away again
  *   sbtest gus     then with a GUS next to it (gus8888 /both): its timer, and an upload
  *                  eight times a second from its interrupt, while each tone plays
  *   sbtest net     (real mode) pings the router meanwhile, through a packet driver
  *
  * One line for each test, PASS or FAIL; exit code 0, 5, or 1 if no Sound Blaster
- * answers.  IRQ and DMA channel come from BLASTER, else 5 and 1.
+ * answers.  IRQ and DMA channel come from BLASTER, else 5 and 1.  With H5 there the
+ * 16-bit tone goes over DMA 5, as games do it, and the floppy test plays that too.
  * sbtest.exe is a real-mode program, sbtest4.exe the same for DOS4GW, sbtest2.exe
  * (-dPM16, small model, with pm16.asm) the tones from 16-bit protected mode.
  * Build as gusflop.c.
@@ -26,6 +29,7 @@
 #include <io.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <string.h>
 
 typedef unsigned char u8;
@@ -69,7 +73,14 @@ static u32 ping_at;
 #define HALF  512u
 #define TICKS LOW(0x46C)
 
-static unsigned irq = 5, dma = 1, major, minor;
+/* A line is on the disk before the next test: after a crash the report shows how far it came. */
+#ifdef PM16
+#define said() ((void)0)
+#else
+#define said() ((void)fsync(1))
+#endif
+
+static unsigned irq = 5, dma = 1, dma16, major, minor;
 static u8 FAR *buf;
 static u32 phys;
 static volatile u32 irqs, others;
@@ -118,7 +129,14 @@ static void fill(unsigned at, unsigned n)
 }
 
 static void set_dma(unsigned ch, u32 at, unsigned n, u8 mode);
-static void channel(unsigned n, int again) { set_dma(dma, phys, n, again ? 0x58 : 0x48); }
+static void set_dma16(unsigned ch, u32 at, unsigned n, u8 mode);
+static void channel(unsigned n, int again)
+{
+  if (bits16 && dma16)
+    set_dma16(dma16, phys, n, again ? 0x58 : 0x48);
+  else
+    set_dma(dma, phys, n, again ? 0x58 : 0x48);
+}
 
 static void one(void)
 {
@@ -191,6 +209,20 @@ static void set_dma(unsigned ch, u32 at, unsigned n, u8 mode)
   outp(ch * 2u + 1u, (u8)(n - 1u));
   outp(ch * 2u + 1u, (u8)((n - 1u) >> 8));
   outp(0x0A, ch);
+}
+/* The second DMA chip counts words and takes the address without its lowest bit. */
+static void set_dma16(unsigned ch, u32 at, unsigned n, u8 mode)
+{
+  unsigned c = ch - 4u, port = 0xC0u + 4u * c, w = (unsigned)(at >> 1) & 0xFFFFu;
+  outp(0xD4, 4 | c);
+  outp(0xD8, 0);
+  outp(0xD6, mode | c);
+  outp(port, (u8)w);
+  outp(port, (u8)(w >> 8));
+  outp(ch == 5u ? 0x8B : ch == 6u ? 0x89 : 0x8A, (u8)(at >> 16) & 0xFE);
+  outp(port + 2u, (u8)(n / 2u - 1u));
+  outp(port + 2u, (u8)((n / 2u - 1u) >> 8));
+  outp(0xD4, c);
 }
 static void g_upload(void)
 {
@@ -346,6 +378,8 @@ static void stop(void)
   one_by_one = 2;
   (void)reset();
   outp(0x0A, 4 | dma);
+  if (dma16)
+    outp(0xD4, 4 | (dma16 - 4u));
 }
 
 static int tone(int how, const char *name)
@@ -366,6 +400,7 @@ static int tone(int how, const char *name)
   want = ticks * 549254ul / 10000ul * rate(how) / 1000ul / HALF;
   bad = t + 3u + want / 12u < want || t > want + 2u || others;
   printf("%s  %s %-28s %lu interrupts, %lu expected%s\n", bad ? "FAIL" : "PASS", MODE, name, t, want, others ? ", some not the card's" : "");
+  said();
   return bad ? 5 : 0;
 }
 
@@ -408,8 +443,10 @@ static int flop(void)
     puts("FAIL  Sound Blaster and floppy    no files that can be read on A:");
     return 5;
   }
-  for (how = 1; how <= 2; ++how) {
+  for (how = 1; how <= 5; how += how == 2 ? 3 : 1) {
     int bad;
+    if (how == 5 && !dma16)
+      break;
     (void)reset();
     start(how);
     t = *TICKS;
@@ -424,10 +461,68 @@ static int flop(void)
     want = rate(how) / HALF;
     bad = !ok || c1 != c2 || n1 != n2 || after + 3u < want || after > want + 2u;
     printf("%s  %s Sound Blaster and floppy, %s: %lu KB %s in %lu s, %lu interrupts meanwhile, then %lu in a second, %lu expected\n",
-           bad ? "FAIL" : "PASS", MODE, how == 1 ? "14h" : "1Ch", n2 / 1024u,
+           bad ? "FAIL" : "PASS", MODE, how == 1 ? "14h" : how == 2 ? "1Ch" : "16 bits on DMA 5", n2 / 1024u,
            !ok ? "NOT read" : c1 == c2 && n1 == n2 ? "read" : "read WRONG", t * 10u / 182u, during, after, want);
+    said();
     rc |= bad ? 5 : 0;
   }
+  return rc;
+}
+
+/* A disk without DMA (hd8888): it and the sound go on side by side. */
+static int disk(char letter)
+{
+  static u8 b[4096];
+  char name[] = "X:\\SBTEST.TMP";
+  u32 t, done, want, n;
+  unsigned i, k, turn = 0;
+  int how, rc = 0, h, bad;
+  name[0] = letter;
+  unlink(name);                       /* one that a crash left behind cannot be opened */
+  for (how = 1; how <= 5; how += how == 2 ? 3 : 1) {
+    const char *why = "";
+    if (how == 5 && !dma16)
+      break;
+    (void)reset();
+    start(how);
+    n = 0;
+    t = *TICKS;
+    do {
+      ++turn;
+      if ((h = open(name, O_RDWR | O_BINARY | O_CREAT | O_TRUNC, S_IREAD | S_IWRITE)) < 0) {
+        why = ", NO file can be made there";
+        break;
+      }
+      for (k = 0; k < 16u; ++k) {
+        for (i = 0; i < sizeof b; ++i)
+          b[i] = (u8)(i * 7u + (i >> 8) * 31u + k * 13u + turn);
+        if (write(h, b, sizeof b) != (int)sizeof b)
+          why = ", NOT written";
+      }
+      (void)lseek(h, 0, SEEK_SET);
+      for (k = 0; k < 16u && !*why; ++k) {
+        memset(b, 0, sizeof b);
+        if (read(h, b, sizeof b) != (int)sizeof b)
+          why = ", NOT read";
+        for (i = 0; i < sizeof b && !*why; ++i)
+          if (b[i] != (u8)(i * 7u + (i >> 8) * 31u + k * 13u + turn))
+            why = ", read WRONG";
+      }
+      close(h);
+      n += 64u;
+    } while (!*why && *TICKS - t < 73ul);
+    done = *TICKS - t;
+    want = irqs;
+    stop();
+    t = want;
+    want = done * 549254ul / 10000ul * rate(how) / 1000ul / HALF;
+    bad = *why || t + 3u + want / 12u < want || t > want + 2u + want / 100u;
+    printf("%s  %s Sound Blaster and disk %c:, %s: %lu KB written and compared in %lu s%s, %lu interrupts meanwhile, %lu expected\n",
+           bad ? "FAIL" : "PASS", MODE, letter, how == 1 ? "14h" : how == 2 ? "1Ch" : "16 bits on DMA 5", n, done * 10u / 182u, why, t, want);
+    said();
+    rc |= bad ? 5 : 0;
+  }
+  unlink(name);
   return rc;
 }
 
@@ -469,28 +564,76 @@ static int dma_memory(void)
 #endif
 }
 
+#ifdef __386__
+/* A disk error is a failed call here.  DOS would ask "Retry, Ignore, Fail?", and with the
+   output in a file nobody sees the question.  Real-mode code answers it: DOS/4GW crashes in a
+   handler that is set with _harderr() (2026-12-29). */
+static int no_questions(void)
+{
+  union REGS r;
+  u8 *p;
+  memset(&r, 0, sizeof r);
+  r.w.ax = 0x100;                     /* 16 bytes below 1 MB */
+  r.w.bx = 1;
+  int386(0x31, &r, &r);
+  if (r.x.cflag)
+    return 0;
+  p = (u8 *)((u32)r.w.ax << 4);
+  p[0] = 0xB0;                        /* mov al,3; iret */
+  p[1] = 3;
+  p[2] = 0xCF;
+  r.w.cx = r.w.ax;
+  r.w.dx = 0;
+  r.w.ax = 0x201;                     /* the real-mode vector; DOS puts its own back at the end */
+  r.h.bl = 0x24;
+  int386(0x31, &r, &r);
+  return !r.x.cflag;
+}
+#elif !defined(PM16)
+static int FAR on_error(unsigned dev, unsigned code, unsigned FAR *hdr)
+{
+  (void)dev;
+  (void)code;
+  (void)hdr;
+  return _HARDERR_FAIL;
+}
+static int no_questions(void)
+{
+  _harderr(on_error);
+  return 1;
+}
+#endif
+
 int main(int argc, char **argv)
 {
   const char *b = getenv("BLASTER");
   const char *u = getenv("ULTRASND");
   u32 t;
   int rc = 0, floppy = 0, i;
+  char letter = 0;
   setbuf(stdout, NULL);
+#ifndef PM16
+  (void)no_questions();
+#endif
   for (; b && *b; ++b) {
     if (*b == 'I')
       irq = atoi(b + 1);
     if (*b == 'D')
       dma = atoi(b + 1);
+    if (*b == 'H')
+      dma16 = atoi(b + 1);
   }
   for (i = 1; i < argc; ++i) {
     floppy |= !strcmp(argv[i], "flop");
     gus |= !strcmp(argv[i], "gus");
+    if (argv[i][0] && argv[i][1] == ':' && !argv[i][2])
+      letter = (char)(argv[i][0] & 0xDF);
 #ifdef HAS_NET
     net |= !strcmp(argv[i], "net");
 #endif
   }
 #ifdef PM16
-  gus = floppy = 0;                   /* one handler only, and no files */
+  gus = floppy = letter = 0;          /* one handler only, and no files */
   if (pm16_enter()) {
     puts("FAIL  no DPMI host for 16-bit programs: hdpmi16i -r");
     return 5;
@@ -506,8 +649,11 @@ int main(int argc, char **argv)
   }
   dsp(0xE1);
   major = dsp_in();
+  if (dma16 < 5u || dma16 > 7u || major < 4u)
+    dma16 = 0;
   minor = dsp_in();
-  printf("Sound Blaster at 220h, DSP %u.%02u, IRQ %u, DMA %u\n", major, minor, irq, dma);
+  printf("Sound Blaster at 220h, DSP %u.%02u, IRQ %u, DMA %u", major, minor, irq, dma);
+  printf(dma16 ? " and %u\n" : "\n", dma16);
 #ifdef HAS_NET
   if (net) {
     const char *why = pk_open();
@@ -544,10 +690,12 @@ int main(int argc, char **argv)
     rc |= tone(3, "high speed (90h)");
   if (major >= 4u) {
     rc |= tone(4, "SB16, 8 bits (C6h)");
-    rc |= tone(5, "SB16, 16 bits (B6h)");
+    rc |= tone(5, dma16 ? "SB16, 16 bits on DMA 5 (B6h)" : "SB16, 16 bits (B6h)");
   }
   if (floppy)
     rc |= flop();
+  if (letter)
+    rc |= disk(letter);
   if (gus)
     rc |= gus_end(*TICKS - t);
 #ifdef HAS_NET

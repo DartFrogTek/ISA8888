@@ -28,6 +28,7 @@
 #include "../../../../../../core/hw/recover.c"
 #include "../../../../../../core/cards/isa8888_find.c"
 #include "../../../../../../core/cards/isa8888_pnp.c"
+#include "../../../../../../core/cards/isa8888_ortec.c"
 #include "../../../../../../core/cards/isa8888_scsi.c"
 #include "../../../../../../core/cards/isa8888_ide.c"
 #include "../../../../../../core/cards/isa8888_multi.c"
@@ -9314,6 +9315,7 @@ static void su_print_cards(const isa8888_found *f) {
   }
   if (f->ne2k) { printf("NE2000: answers at 300h (command register %02X)\n", f->ne2k_cr); strcat(list, " ne2k"); }
   if (f->picomem) { puts("PicoMEM: answers at 2A0h"); strcat(list, " picomem"); }
+  if (f->pgfx) { printf("PicoGFX: answers at 2A0h (version %u)\n", f->pgfx_ver); strcat(list, " picogfx"); }
   if (f->video) {
     printf("video card: %s%s%s\n", vk[f->video & 3], f->video_woken ? ", switched on now" : "",
            f->video_bios ? ", BIOS at C0000" : ", no BIOS at C0000");
@@ -9363,23 +9365,26 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   IT8888_SAFETY s;
   IT8888_MEM_MAP m;
   su_ctx x;
-  uint32_t alias = 0x8000;
+  uint32_t alias = 0x8000, ortec = 0;
   int i, rc, plan = 0, usage = 0, vga = 0, scsi = 0;
   for (i = 2; i < ac; ++i) {
     if (!strcmp(av[i], "plan")) plan = 1;
     else if (!strcmp(av[i], "pgus")) continue;   /* needed until 2026-12-26: its control port is always open now */
     else if (!strcmp(av[i], "vga")) vga = 1;
     else if (!strcmp(av[i], "scsi")) scsi = 1;
+    else if (!strncmp(av[i], "ortec=", 6) && (ortec = isa8888_ortec_mem(av[i] + 6)) != 0) continue;
     else usage = 1;
   }
   if (usage) {
-    puts("setup [plan] [pgus] [vga] [scsi]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
+    puts("setup [plan] [pgus] [vga] [scsi] [ortec=c000|d000]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
          "  Once per boot, before any card access.  Run again in the same boot it writes nothing and lists the cards again.\n"
          "  plan: print the windows, touch nothing.\n"
          "  pgus: accepted, no effect: the PicoGUS control port (1D0h, at 85D0h) is always opened, except with scsi.\n"
          "  vga: opens port 102h, which some VGA cards need to switch on, in place of the one for Plug and Play cards (A79h).\n"
          "  scsi: opens port 779h, which wakes a UMAX UDS-IS11 SCSI card (`scsi-test`), in place of the PicoGUS control port and IDE.\n"
-         "  Exit 0 = ready, 2 = refused (nothing written), 3 = failed (power off at the wall for 30 s)");
+         "  ortec=c000 or ortec=d000: an Ortec card is fitted, with its 64 KB of memory there (its jumper). It cannot be found by itself.\n"
+         "  Keeps its ports 292h-2A2h from Plug and Play cards, and stops if a PicoGFX or a PicoMEM has some of them. Nothing is written to it.\n"
+         "  Exit 0 = ready, 2 = refused (nothing written; with ortec= also when another card is in its way), 3 = failed (power off at the wall for 30 s)");
     return 2;
   }
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -9447,8 +9452,20 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us;
   if (mo_map(h, 0, 0, &m) == 0 && m.HostBase) be.mem_read = su_mem_read;
   puts("-- cards");
-  if (isa8888_find_cards(&be, (uint16_t)alias, rep.open, &f) != 0 ||
-      ((rep.open & ISA8888_OPEN_PNP) && isa8888_pnp_setup(&be, (uint16_t)alias, &f, &pnp) != 0) ||
+  if (isa8888_find_cards(&be, (uint16_t)alias, rep.open, &f) != 0 || su_stopped(&x)) {
+    puts("SETUP: FAILED at cards (an access was refused or slow). Nothing more was sent. Power off at the wall for 30 s");
+    return 3;
+  }
+  if (ortec && (i = isa8888_ortec_declare(&f, ortec)) != ISA8888_ORTEC_OK) {
+    su_print_cards(&f);
+    if (i == ISA8888_ORTEC_PORTS_TAKEN)
+      printf("SETUP: REFUSED ortec (a %s answers at 2A0h, and the Ortec card has ports 2A0h-2A2h too). ", f.pgfx ? "PicoGFX" : "PicoMEM");
+    else
+      printf("SETUP: REFUSED ortec (another card's BIOS is inside the Ortec card's memory, %05X-%05X). ", (unsigned)ortec, (unsigned)(ortec + ISA8888_ORTEC_MEM_BYTES - 1u));
+    puts("Nothing more was sent to the cards. Power off at the wall for 30 s, then take one of the two out, or move one");
+    return 2;
+  }
+  if (((rep.open & ISA8888_OPEN_PNP) && isa8888_pnp_setup(&be, (uint16_t)alias, &f, &pnp) != 0) ||
       isa8888_sb16_config(&be, (uint16_t)alias, &f) != 0 ||
       su_stopped(&x)) {
     puts("SETUP: FAILED at cards (an access was refused or slow). Nothing more was sent. Power off at the wall for 30 s");
@@ -9460,6 +9477,13 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   if (rep.open & ISA8888_OPEN_PNP) su_print_pnp(&pnp);
   else printf("PNP: not looked for (this boot was set up %s)\n", rep.open & ISA8888_OPEN_VGA ? "for a VGA card, or by an older it8888ctl" : "by an older it8888ctl");
   su_print_cards(&f);
+  if (f.ortec) {
+    printf("Ortec card: as you said, not looked for: ports 292h-2A2h (%04X-%04X), memory %05X-%05X%s\n",
+           isa8888_setup_port((uint16_t)alias, ISA8888_ORTEC_PORT), isa8888_setup_port((uint16_t)alias, ISA8888_ORTEC_PORT_LAST),
+           (unsigned)f.ortec, (unsigned)(f.ortec + ISA8888_ORTEC_MEM_BYTES - 1u), be.mem_read ? "" : ", but ISA memory is not open");
+    if ((rep.open & ISA8888_OPEN_PNP) && isa8888_ortec_pnp_clash(&pnp) >= 0)
+      puts("NOTE: a Plug and Play card was switched on near its ports earlier in this boot. Power off at the wall for 30 s, then this setup first");
+  }
   if (f.video_bios && !f.video && !(rep.open & ISA8888_OPEN_VGA))
     puts("NOTE: a video BIOS answers, but no video card: it may need port 102h. Power off at the wall for 30 s, then `it8888ctl setup vga` first");
   su_channels(h, &f, rc != ISA8888_SETUP_ALREADY);

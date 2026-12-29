@@ -9,7 +9,7 @@ static int bad;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++bad; } } while (0)
 
 enum { C_FDC = 1, C_GUS = 2, C_PGUS = 4, C_NE2K = 8, C_PMEM = 16, C_VGA = 32, C_VGA_OFF = 64, C_CGA = 128, C_HGC = 256,
-       C_SB = 512, C_MEM = 1024 };
+       C_SB = 512, C_MEM = 1024, C_PGFX = 2048 };
 typedef struct bus {
   unsigned cards;
   uint8_t mix_dma, mix_irq, mix_i;
@@ -52,6 +52,8 @@ static int rd(void *c, uint16_t hp, uint8_t *v)
   if (p == 0x246 && (b->cards & C_GUS)) *v = 0;
   if (p == 0x300 && (b->cards & C_NE2K)) *v = 0x21;
   if (p == 0x2A3 && (b->cards & C_PMEM)) *v = b->pm++;
+  if (p == 0x2A0 && (b->cards & C_PGFX)) *v = 0xD2;
+  if (p == 0x2A5 && (b->cards & C_PGFX)) *v = 1;
   if (p == 0x1D2) ++b->pg_asked;
   if (p == 0x1D2 && (b->cards & C_PGUS)) {
     if (b->pg_reg == 1) *v = 3;
@@ -79,6 +81,7 @@ static int wr(void *c, uint16_t hp, uint8_t v)
   uint16_t p = (uint16_t)(hp & 0x3FF);
   if (b->die_after >= 0 && b->die_after-- == 0) return -1;
   CHECK(open_port(b, hp));
+  CHECK(p < 0x2A0 || p > 0x2AF);
   if (b->last_write && p >= 0x224 && p <= 0x225) ++b->b2b;
   b->last_write = 1;
   if (p == 0x1D0) { b->pg_reg = v; b->pg_n = 0; }
@@ -195,6 +198,12 @@ int main(void)
     CHECK(f.fdc && f.fdc_msr == 0x80 && f.gus && f.pgus && f.pgus_mode == 1 && !strcmp(f.pgus_fw, fw) && f.ne2k_cr == 0x21);
     CHECK(!f.sb && !f.picomem && !f.video && !b.last_write);
   }
+  /* a PicoGFX next to all three: each is found, the DMA channels stay theirs */
+  CHECK(run(&b, C_FDC | C_GUS | C_PGUS | C_NE2K | C_PGFX, 1, 0x8000, &f, -1) == 0);
+  CHECK(f.fdc && f.gus && f.pgus && f.pgus_mode == 1 && !strcmp(f.pgus_fw, fw) && f.ne2k && f.pgfx && f.pgfx_ver == 1);
+  CHECK(!f.sb && !f.picomem && !f.video && !b.last_write && isa8888_found_channels(&f, 0x0A) == 0x06);
+  CHECK(run(&b, C_PGFX, 0, 0x8000, &f, -1) == 0 && f.pgfx && !f.pgus && !f.gus && isa8888_found_channels(&f, 0x0A) == 0);
+  CHECK(run(&b, C_PMEM, 0, 0x8000, &f, -1) == 0 && f.picomem && !f.pgfx);
   /* a PicoGUS in Sound Blaster mode answers as a DSP too, and says its channel */
   CHECK(run(&b, C_PGUS | C_SB, 5, 0x8000, &f, -1) == 0 && f.pgus && f.sb && !f.gus && f.sb_major == 4 && f.sb_dma == 1);
   /* its saved mode is not what it plays until the next power-on */

@@ -34,6 +34,16 @@ static int t_ring(void *c, unsigned ch, uint32_t n)
   return sim_ring(c, ch, n);
 }
 static int t_finish(void *c, int *gone) { armed = 0; return sim_finish(c, gone); }
+/* mixer 82h gives FFh: one look in ff_each, or every one (1) */
+static int (*sim_read)(void *, uint16_t, uint8_t *);
+static unsigned ff_each, ff_n;
+static int t_read(void *c, uint16_t p, uint8_t *v)
+{
+  int rc = sim_read(c, p, v);
+  if (p == 0x8225 && ff_each && ++ff_n % ff_each == 0)
+    *v = 0xFF;
+  return rc;
+}
 static int t_wanted(void *c) { (void)c; return wanted; }
 static int t_ready(void *c) { (void)c; return !wanted && !taken; }
 
@@ -72,6 +82,7 @@ static void setup(int sb16)
   isa8888_sim_open(&be, &o);
   sim_ring = be.ddma_arm_ring; sim_finish = be.ddma_finish;
   be.ddma_arm_ring = t_ring; be.ddma_finish = t_finish;
+  sim_read = be.port_read; be.port_read = t_read; ff_n = 0;
   be.dma_wanted = t_wanted; be.ring_ready = t_ready;
   isa8888_config_defaults(&cfg, ISA8888_CARD_SB);
   cfg.sb_ring = 1; cfg.sb_mixer_restore = 1; cfg.sb_clock_steer = 1; cfg.sb_mixer_0e_restore = 1; cfg.sb_tap = 1;
@@ -197,6 +208,26 @@ static void run(const char *name, int sb16, int how, unsigned each, unsigned tur
   done();
 }
 
+/* 14h, one block after the other: how much of the time is sound?  A look that fails must not
+   cost the card's interrupts for good: from time only, each block ends 5 ms late. */
+static void ff_run(const char *name, unsigned each, int told)
+{
+  isa8888_stats s;
+  setup(1); by_hand = 0; ff_each = each;
+  block = 512; fill_next = 0; phase = 0; single = 1;
+  fill(0x20000, 1024);
+  o8(0x226, 1); g_now += 10; o8(0x226, 0);
+  dsp(0xD1); dsp(0x40); dsp(0xA6);
+  chan(0x20000, block, 0); dsp(0x14); dsp(0xFF); dsp(1);
+  play(20000, 0, 0);
+  isa8888_get_stats(br, &s);
+  printf("  %s: %d IRQs in 20 s, %u told by the card, %u by the clock, %u times FFh\n", name, irqs, s.sb_irq_card, s.sb_irq_timed, s.sb_mixer_ff);
+  if (told) CHECK(irqs >= 415 && s.sb_irq_timed * 10u < s.sb_irq_card, "%s: the card is not listened to", name);
+  else CHECK(irqs >= 370 && s.sb_mixer_ff == 64u, "%s: not given up, or no sound", name);
+  ff_each = 0;
+  done();
+}
+
 int main(void)
 {
   printf("The Sound Blaster lends its DMA\n");
@@ -210,6 +241,9 @@ int main(void)
   run("single cycle, often", 0, 1, 37, 20);
   run("SB16", 1, 0, 300, 200);
   }
+  ff_run("14h, mixer fine", 0, 1);
+  ff_run("14h, one look in 32 gives FFh", 32, 1);
+  ff_run("14h, always FFh", 1, 0);
   printf("test_sb_lend: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

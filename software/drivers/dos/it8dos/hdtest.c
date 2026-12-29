@@ -95,12 +95,22 @@ static int check(unsigned k, u32 size, u32 *t) {
 
 static u32 small_size(unsigned k) { return (u32)k * k * 37u + 1u; }
 
+/* A disk error is a failed call here.  DOS would ask "Retry, Ignore, Fail?", and with the
+   output in a file nobody sees the question. */
+static int __far on_error(unsigned dev, unsigned code, unsigned __far *hdr) {
+  (void)dev;
+  (void)code;
+  (void)hdr;
+  return _HARDERR_FAIL;
+}
+
 int main(int argc, char **argv) {
   u32 big = 2048, tw = 0, tr = 0, ts = 0, sum = 0, before, after;
   struct diskfree_t f;
   unsigned drive, k;
   int keep = 0, i, ok = 1, turn;
   char n[40];
+  _harderr(on_error);
   if (argc < 2 || argv[1][1] != ':' || argv[1][2]) {
     puts("hdtest <drive:> [kb=2048] [keep]   writes files, reads them back and compares");
     return 1;

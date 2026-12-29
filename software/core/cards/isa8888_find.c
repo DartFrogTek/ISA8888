@@ -237,6 +237,14 @@ int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int opened, is
     FC_R(0x2A3, &v);
     f->picomem = v == (uint8_t)(w + 1u);
   }
+  /* a PicoGFX (a PicoGUS board with its own firmware) says who it is; both reads change nothing in it */
+  if (!f->picomem) {
+    FC_R(0x2A0, &v);
+    if (v == 0xD2) {
+      FC_R(0x2A5, &f->pgfx_ver);
+      f->pgfx = f->pgfx_ver != 0xFF;
+    }
+  }
 
   if ((opened & ISA8888_OPEN_PGUS) && isa8888_find_pgus(be, alias, f) != 0) return -1;
   if (isa8888_find_sb(be, alias, f) != 0) return -1;

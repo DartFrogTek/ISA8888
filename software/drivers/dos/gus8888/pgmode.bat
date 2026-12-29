@@ -9,6 +9,7 @@ rem   pgmode sb          Sound Blaster: tones, then the CD-ROM drive (a disc ima
 rem                      card's USB stick), then with the floppy (a disk with files in
 rem                      A:) and the network, then Doom
 rem   pgmode sbcard      the same on a Sound Blaster card of its own (without the CD-ROM drive)
+rem   pgmode sb16        the same, and a Sound Blaster 16's 16-bit sound over DMA 5 (CT2230, 16-bit slot)
 rem   pgmode both        that card and a GUS at the same time: the card on DMA 3, the
 rem                      PicoGUS on DMA 1.  Doom's music is on the GUS then
 rem Once after each start of the PC: gus8888 stays.  Then start a game of yours.
@@ -22,6 +23,7 @@ if "%1"=="midi" set NEED=mj
 if "%1"=="gus" set NEED=mj
 if "%1"=="sb" set NEED=amj
 if "%1"=="sbcard" set NEED=a
+if "%1"=="sb16" set NEED=a
 if "%1"=="both" set NEED=a
 set TWO=
 set X2=
@@ -32,8 +34,12 @@ if not errorlevel 1 goto again
 echo ---- pgmode %1 >> pgmode.txt
 date /t >> pgmode.txt
 time /t >> pgmode.txt
+if "%1"=="sb16" goto sb16
 if not "%1"=="sbcard" goto switch
 call gusload %X2% /sb
+goto isit
+:sb16
+call gusload %X2% /dma16
 goto isit
 :switch
 echo .... switching: started >> pgmode.txt
@@ -146,6 +152,7 @@ rem once more, for the reason
 echo FAIL  gus8888 did not load, it says: >> pgmode.txt
 set OPT=/joy
 if "%1"=="sbcard" set OPT=/sb
+if "%1"=="sb16" set OPT=/dma16
 if "%1"=="both" set OPT=/both
 gus8888 %OPT% >> pgmode.txt
 set OPT=
@@ -159,7 +166,7 @@ goto end
 echo gus8888 is loaded already. Restart the PC, then run pgmode first.
 goto end
 :usage
-echo pgmode adlib, pgmode psg, pgmode midi, pgmode gus, pgmode sb, pgmode sbcard or pgmode both
+echo pgmode adlib, pgmode psg, pgmode midi, pgmode gus, pgmode sb, pgmode sbcard, pgmode sb16 or pgmode both
 :end
 set NEED=
 set TWO=

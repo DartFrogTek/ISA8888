@@ -250,6 +250,18 @@ int main(void)
     }
   }
 
+  /* next to a floppy controller, a GUS and a PicoGFX it gets 300h and IRQ 3 as ever; with
+     another NE2000 there it does not land on the PicoGFX's 2A0h-2AFh */
+  for (k = 0; k < 2; ++k) {
+    be = on(&b, 0x8000);
+    b.p.n = 1; b.net = k ? 2 : 1;
+    pnp_begin(&b.p.c[0], "EDI0119", 7, "ETHERNET"); pnp_part(&b.p.c[0], "EDI0119", "PNP80D6"); pnp_irq(&b.p.c[0], 1u << 3 | 1u << 4 | 1u << 5); pnp_io(&b.p.c[0], 0x2A0, 0x3E0, 32, 32); pnp_end(&b.p.c[0]);
+    pnp_power_on(&b.p);
+    memset(&f, 0, sizeof(f)); f.fdc = f.gus = f.pgfx = 1; f.ne2k = k;
+    CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == 0 && p.n_parts == 1 && p.part[0].state == ISA8888_PNP_SET && f.ne2k);
+    CHECK(p.part[0].io[0] == (k ? 0x2C0 : 0x300) && p.part[0].irq == (k ? 4 : 3));
+  }
+
   /* a part with memory stays off; a wrong checksum is told and set all the same;
      a description that ends too early is left alone */
   be = on(&b, 0x8000);

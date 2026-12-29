@@ -463,6 +463,13 @@ static int fk_ide(uint16_t port, uint32_t *v, int width, int write) {
   else *v = ide_rd(&c, reg);
   return 1;
 }
+/* IT8888_FAKE_PICOGFX=1: a PicoGFX's ID and version at 2A0h, next to the other cards */
+static int fk_pgfx(uint16_t port, uint8_t *v) {
+  const char *e = getenv("IT8888_FAKE_PICOGFX");
+  if (!e || *e != '1' || !fk_open(port) || (port & 0x3F0u) != 0x2A0u) return 0;
+  *v = (port & 15u) == 0 ? 0xD2 : (port & 15u) == 5 ? 1 : 0xFF;
+  return 1;
+}
 /* IT8888_FAKE_MULTI=<letters>: a multi-I/O card with 16550A ports at 3F8h and 2F8h, a parallel port at 378h and a
    game port; with j a joystick, f a serial clock 8 times too fast, l serial bytes that get lost, d a dead data line. */
 static int fk_multi(uint16_t port, uint8_t *v, int write) {
@@ -786,7 +793,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       int ide = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); if (!(ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0)) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_d16_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); if (!(ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0)) && !fk_pgfx(a.Port, &v) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_d16_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);

@@ -27,7 +27,7 @@ typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned long u32;
 
-#define P16_MAX 12u                     /* as in gus8888.c */
+#include "gus_low.h"
 #define LOW_ID  0xD888u
 #define RM_STK  384u                    /* bytes of real-mode stack for one access */
 #define RM_NEST 6u
@@ -35,7 +35,6 @@ typedef unsigned long u32;
 /* gus8888's struct low: where it says this program's part is, and its version */
 #define P16_AT     18u
 #define ST_OFF     24u
-#define ST_VERSION 8u
 #define ST_SIG     "G8LO"
 typedef struct p16 {
   u32 call;

@@ -42,7 +42,8 @@ core/
                gusup; the bridge takes its register layout from it); an NE2000's
                address and buffer RAM (isa8888_ne2k: it8dos test); sending and receiving
                with it (isa8888_nic: the DOS packet driver ne8888); a SCSI card and
-               the disk on it (isa8888_scsi, isa8888_scsi_disk: DOSBox-X, hd8888); the PC around a
+               the disk on it (isa8888_scsi, isa8888_scsi_disk: DOSBox-X, hd8888); an Ortec card that the
+               user names, because it cannot be found (isa8888_ortec: it8888ctl setup, it8dos cards); the PC around a
                sound card on real DOS: shadow 8237, interrupts (isa8888_dosfront: gus8888)
   backends/    implementations of the service contract (isa8888_backend in
                cards/isa8888_bridge.h)

@@ -436,6 +436,54 @@ static void test_ring(void)
   CHECK(B.ddma_ring_path(B.ctx) != 0);
 }
 
+/* Channel 5: words, the address without its lowest bit, and only while it is open. */
+static void ring16(uint32_t phys, uint8_t a1, uint8_t a2)
+{
+  int gone;
+  isa8888_platform p;
+  char err[80] = "";
+  reset_model();
+  platform(&p);
+  p.dma_phys = phys;
+  CHECK(isa8888_svc_open(&S, &p, 0) == ISA8888_SVC_OK);
+  isa8888_svc_backend(&S, &B);
+  nlg = 0;
+  CHECK(B.dma16_open(B.ctx, 6, 0x1000, err, sizeof err) != 0 && err[0]);
+  CHECK(B.dma16_open(B.ctx, 5, 0x1001, err, sizeof err) != 0);
+  CHECK(B.dma16_open(B.ctx, 5, 0x1000, err, 0) == 0);
+  CHECK(B.ddma_arm_ring(B.ctx, 5, 0x2000) != 0);   /* longer than was asked for */
+  CHECK(nlg == 0);
+  CHECK(B.ddma_arm_ring(B.ctx, 5, 0x1000) == 0);
+  expect_start();
+  SETTLE();
+  AT(K_IOW, 0x83DD, 0x00);
+  AT(K_IOW, 0x83D0, 0x00);
+  AT(K_IOW, 0x83D1, a1);
+  AT(K_IOW, 0x83D2, a2);
+  AT(K_IOW, 0x83D3, 0x00);
+  AT(K_IOW, 0x83D4, 0xFF);                         /* 2048 words */
+  AT(K_IOW, 0x83D5, 0x07);
+  AT(K_IOW, 0x83D8, 0x00);
+  AT(K_IOW, 0x83DB, 0x49);
+  SETTLE();
+  AT(K_IOW, 0x83DB, 0x59);
+  SETTLE();
+  AT(K_IOW, 0x83DF, 0x00);
+  expect_end();
+  CHECK(B.ddma_finish(B.ctx, &gone) == 0 && gone == 0);
+  CHECK(B.ddma_arm_ring(B.ctx, 1, 0x1000) == 0 && B.ddma_finish(B.ctx, &gone) == 0);
+  CHECK(B.dma16_open(B.ctx, 0, 0, 0, 0) == 0);
+  nlg = 0;
+  CHECK(B.ddma_arm_ring(B.ctx, 5, 0x1000) != 0 && nlg == 0);
+}
+static void test_ring16(void)
+{
+  printf("SB ring on channel 5\n");
+  ring16(0x00120000ul, 0x00, 0x12);
+  ring16(0x00FF0000ul, 0x80, 0xFF);                /* what passed on the card: buffer offset 8000h */
+  ring16(0x00080000ul, 0x00, 0x08);
+}
+
 static void test_watchdog(void)
 {
   uint64_t now;
@@ -626,6 +674,7 @@ int main(void)
   test_refused();
   test_sb_guard();
   test_ring();
+  test_ring16();
   test_watchdog();
   test_batch_and_stop();
   test_floppy_calls();

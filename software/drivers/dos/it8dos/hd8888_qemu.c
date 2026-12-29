@@ -2,14 +2,19 @@
 /*
  * HD_QEMU: a card for hd8888q.exe in QEMU, included by it8tsr.h.  QEMU has no
  * 5380, so the UDS-IS11 is core/tests/scsi_card.h, asleep as after power-on, on
- * an ISA8888 at 9000h.  Its disk is QEMU's second hard disk (BIOS drive 81h)
+ * an ISA8888 at 9000h, or at HDQ_ALIAS: 0x8000u is the one of the other drivers.  Its disk is QEMU's second hard disk (BIOS drive 81h)
  * from sector HDQ_AT on, so that DOS sees no partition table there itself.
+ * HDQ_LOSE=n: the chip falls off the bus after n accesses; HDQ_LOST: for good.
  * HD_QEMU=n with n > 1: the access after n of them takes 50 ms, as a card that hangs.
  */
 #define IT8TSR_CFG
 #define IT8TSR_NO_PCI
 #define HDQ_AT 64ul
-u16 it8_alias = 0x9000u;
+#ifndef HDQ_ALIAS
+#define HDQ_ALIAS 0x9000u
+#endif
+#define HDQ_CARD (HDQ_ALIAS + 0x340u)
+u16 it8_alias = HDQ_ALIAS;
 static void say(const char *m);
 
 #pragma pack(push, 1)
@@ -60,7 +65,11 @@ static void hq_put(u32 lba, u32 at, u8 v) {
 #include "../../../core/tests/scsi_card.h"
 static scsi_card hq;
 
-static int hq_on(u16 p) { return !hq.asleep && p >= 0x9340u && p <= 0x934Fu; }
+/* As the DTC436: whoever reads the 53C400's status right behind a write, while the buffer
+   runs, has the chip off the bus until its next key.  A look behind a write comes before that
+   write is counted (it8bus.h). */
+static u32 hq_then;
+static int hq_on(u16 p) { return !hq.asleep && p >= HDQ_CARD && p <= HDQ_CARD + 15u; }
 static void hq_hang(void) {
   static u8 hung;
   if (HD_QEMU > 1 && !hung && st.accesses >= HD_QEMU) {
@@ -70,14 +79,36 @@ static void hq_hang(void) {
     }
   }
 }
-static u8 hw_in8(u16 p) { hq_hang(); return hq_on(p) ? sc_read(&hq, (int)(p - 0x9340u)) : 0xFF; }
-static u16 hw_in16(u16 p) { return hq_on(p) ? sc_read16(&hq, (int)(p - 0x9340u)) : 0xFFFF; }
-static void hw_out8(u16 p, u8 v) {
-  sc_key(&hq, (u16)(p & 0x7FFu), v);
-  if (hq_on(p))
-    sc_write(&hq, (int)(p - 0x9340u), v);
+static u8 hw_in8(u16 p) {
+  u8 v;
+  hq_hang();
+#ifdef HDQ_LOSE
+  {
+    static u8 lost;
+    if (!lost && st.accesses >= HDQ_LOSE && !hq.run)
+      lost = hq.asleep = 1;
+  }
+#endif
+  if (p == HDQ_CARD + 9u && hq.run && st.accesses == hq_then)
+    hq.asleep = 1;
+  v = hq_on(p) ? sc_read(&hq, (int)(p - HDQ_CARD)) : 0xFF;
+  return v;
 }
-static void hw_out16(u16 p, u16 v) { if (hq_on(p)) sc_write16(&hq, (int)(p - 0x9340u), v); }
+static u16 hw_in16(u16 p) { return hq_on(p) ? sc_read16(&hq, (int)(p - HDQ_CARD)) : 0xFFFF; }
+static void hw_out8(u16 p, u8 v) {
+#ifdef HDQ_LOST
+  if (st.accesses < HDQ_LOSE)
+#endif
+    sc_key(&hq, (u16)(p & 0x7FFu), v);
+  hq_then = st.accesses;
+  if (hq_on(p))
+    sc_write(&hq, (int)(p - HDQ_CARD), v);
+}
+static void hw_out16(u16 p, u16 v) {
+  hq_then = st.accesses;
+  if (hq_on(p))
+    sc_write16(&hq, (int)(p - HDQ_CARD), v);
+}
 #define hw_in32(p) 0ul
 static void hw_out32(u16 p, u32 v) { (void)p; (void)v; }
 

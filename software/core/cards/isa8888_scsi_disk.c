@@ -5,6 +5,13 @@
 
 #define SD_BOTH (ISA8888_SCSI_FAST_READ | ISA8888_SCSI_FAST_WRITE)
 #define SD_TRIES 6
+/* A disk that lost its way in a transfer can hold the bus through several resets (2026-12-29, a
+   BlueSCSI on DOS: more than 7 s).  Its firmware has a watchdog for that, so it gets this long. */
+#define SD_BUSY_US 40000000ul
+
+#define SD_LOST 10       /* a chip that is off the ISA bus is woken this often, a second apart */
+
+#define SD_BUF_FAULTS 8 /* in all; twice in one command is enough too */
 
 static void sd_pause(isa8888_scsi_disk *d, uint32_t ms)
 {
@@ -37,17 +44,27 @@ static int sd_chip(isa8888_scsi_disk *d, const isa8888_backend *be)
   return isa8888_scsi_reset(&d->s) != 0 ? -1 : 0;
 }
 
-/* After a fault in the chip's buffer, which can take a DTC436 off the bus. */
+/* After a fault in the chip's buffer, which can take a DTC436 off the bus.  As sd_chip(). */
 static int sd_again(isa8888_scsi_disk *d)
 {
-  const isa8888_backend *be = d->s.be;
-  const int how = d->s.how, no_end = d->s.no_end;
-  const unsigned long unsure = d->s.unsure;
-  if (sd_chip(d, be) != 0) return -1;
-  d->s.how = how;
-  d->s.no_end = no_end;
-  d->s.unsure = unsure;
+  const isa8888_scsi was = d->s;
+  const int rc = sd_chip(d, was.be);
+  if (rc) { d->s = was; return rc; }      /* its registers are still the ones to try */
+  d->s.how = was.how;
+  d->s.no_end = was.no_end;
+  d->s.unsure = was.unsure;
   return 0;
+}
+
+/* Does the chip answer?  One that is off the ISA bus reads FFh everywhere, also in its status,
+   where that is "busy". */
+static int sd_answers(isa8888_scsi_disk *d)
+{
+  uint8_t v = 0xFF;
+  int i;
+  for (i = 0; i < 16 && v == 0xFF; ++i)
+    if (d->s.be->port_read(d->s.be->ctx, (uint16_t)(d->port + i), &v) != 0) return -1;
+  return v != 0xFF;
 }
 
 /* One command until the disk has done it.  `data`: `in` or `out` is not NULL. */
@@ -57,7 +74,8 @@ static int sd_cmd(isa8888_scsi_disk *d, int id, const uint8_t *cdb, int n, uint8
   const int bit = out ? ISA8888_SCSI_FAST_WRITE : ISA8888_SCSI_FAST_READ;
   uint8_t st, sense[18];
   uint32_t got;
-  int turn, rc, was;
+  int turn, rc, was, lost = 0, faults = 0;
+  uint64_t held = 0, now;
 
   if (d->gone) return -1;
   for (turn = 0; turn < SD_TRIES; ++turn) {
@@ -76,8 +94,23 @@ static int sd_cmd(isa8888_scsi_disk *d, int id, const uint8_t *cdb, int n, uint8
     d->cmd = cdb[0];
     if (rc == 2) {                          /* the bus has been reset */
       d->why = d->s.why;
+      if (d->s.bus_busy && d->s.be->now_us) {
+        now = d->s.be->now_us(d->s.be->ctx);
+        if (!held) held = now | 1u;
+        if (now > held && now - held >= SD_BUSY_US) return 1;
+        if (!turn) ++d->n_again;
+        --turn;                             /* it did not see this command: not a try */
+        rc = sd_answers(d);
+        if (rc == 0) {
+          if (!lost++) ++d->n_lost;
+          rc = sd_again(d);
+          if (rc > 0 && lost == SD_LOST) return sd_gone(d, "the SCSI chip fell off the ISA bus and does not come back");
+        }
+        if (rc < 0) return sd_gone(d, "a card access failed");
+        continue;
+      }
       if (was && (d->s.buffer_fault || ++d->bus_faults > 8)) {
-        d->fast &= ~bit;
+        if (!d->s.buffer_fault || faults++ || --d->buf_left < 0) d->fast &= ~bit;
         if (sd_again(d) != 0) return sd_gone(d, "the SCSI chip does not come back after a fault");
       }
     } else if (rc == 1) {
@@ -166,6 +199,7 @@ int isa8888_scsi_disk_open(isa8888_scsi_disk *d, const isa8888_backend *be, uint
     d->fast = 0;
   }
   d->bus_faults = 0;
+  d->buf_left = SD_BUF_FAULTS;            /* it has worked: one fault later is no proof against it */
   return 0;
 }
 

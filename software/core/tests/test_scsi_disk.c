@@ -10,7 +10,7 @@ static int bad;
 static unsigned long checks;
 #define CHECK(x) do { ++checks; if (!(x)) { printf("FAIL %d: %s\n", __LINE__, #x); ++bad; } } while (0)
 
-typedef struct box { scsi_card c; long left, n; int last_write; uint64_t us; } box;
+typedef struct box { scsi_card c; long left, n; int last_write; uint64_t us, free_at; } box;
 static box b;
 static uint8_t disk[BLOCKS * 512u], want[BLOCKS * 512u];
 static isa8888_scsi_disk d;
@@ -28,7 +28,7 @@ static int b_wr(void *x, uint16_t p, uint8_t v) {
 }
 static int b_rd16(void *x, uint16_t p, uint16_t *v) { (void)x; if (spent()) return 1; b.last_write = 0; *v = on_card(p) ? sc_read16(&b.c, p - 0x9340) : 0xFFFF; return 0; }
 static int b_wr16(void *x, uint16_t p, uint16_t v) { (void)x; if (spent()) return 1; b.last_write = 1; if (on_card(p)) sc_write16(&b.c, p - 0x9340, v); return 0; }
-static uint64_t b_now(void *x) { (void)x; return ++b.us; }
+static uint64_t b_now(void *x) { (void)x; if (b.free_at && b.us >= b.free_at) b.c.held = b.free_at = b.c.no_buf = 0; return ++b.us; }
 static void b_sleep(void *x, uint32_t ms) { (void)x; b.us += ms * 1000u; }
 static isa8888_backend be;
 
@@ -93,6 +93,24 @@ int main(void)
   CHECK(d.n_rewritten && d.fast != 3);
   /* the buffer hangs later and takes the chip off the bus: woken again, by hand */
   card(); CHECK(start(-1, 1) == 0); b.c.no_buf = 1; CHECK(mix(60, 1) == 0 && same() && !d.fast && d.n_woken >= 2);
+  /* ... once: woken, and as fast as before */
+  card(); CHECK(start(-1, 1) == 0); b.c.no_buf = 1; b.free_at = b.us + 100000u;
+  CHECK(isa8888_scsi_disk_read(&d, 100, 70, buf) == 0 && !memcmp(buf, disk + 51200, sizeof buf) && d.fast == 3 && d.n_again);
+  CHECK(mix(60, 1) == 0 && same() && d.fast == 3);
+  /* somebody holds the bus: for 15 s, and the call waits it out; for good, and it is an error */
+  card(); CHECK(start(-1, 1) == 0); b.c.held = SC_BSY; b.free_at = b.us + 15000000u;
+  CHECK(isa8888_scsi_disk_read(&d, 100, 3, buf) == 0 && !memcmp(buf, disk + 51200, 1536) && d.fast == 3 && !d.n_failed && d.n_again);
+  CHECK(mix(40, 1) == 0 && same());
+  b.c.held = SC_BSY; { uint64_t t = b.us; CHECK(isa8888_scsi_disk_read(&d, 300, 3, buf) == 1 && !d.gone && b.us - t < 45000000u); }
+  b.c.held = 0; CHECK(isa8888_scsi_disk_read(&d, 300, 3, buf) == 0 && !memcmp(buf, disk + 153600, 1536));
+  /* the chip falls off the bus between two commands: every read gives FFh, which looks like a busy
+     bus.  It is woken, not waited for.  A chip that does not come back is an error, not a crash */
+  card(); CHECK(start(-1, 1) == 0); b.c.asleep = 1;
+  { uint64_t t = b.us; CHECK(isa8888_scsi_disk_read(&d, 100, 3, buf) == 0 && !memcmp(buf, disk + 51200, 1536) && b.us - t < 5000000u); }
+  CHECK(d.fast == 3 && d.n_lost == 1 && !d.n_failed && mix(40, 1) == 0 && same());
+  b.c.asleep = 1; memset(buf, 0x5A, 1536); memset(want + 153600, 0x5A, 1536); CHECK(isa8888_scsi_disk_write(&d, 300, 3, buf) == 0 && same() && d.n_lost == 2);
+  b.c.asleep = 1; d.wake = 0;
+  { uint64_t t = b.us; CHECK(isa8888_scsi_disk_read(&d, 700, 3, buf) == -1 && d.gone && d.why && d.n_lost == 3 && b.us - t < 20000000u); }
   /* one write in seven refused */
   card(); CHECK(start(-1, 1) == 0); b.c.refuse = 7; CHECK(mix(100, 1) == 0 && same() && d.n_refused && d.fast == 3);
   /* a bus that is seen while it changes, spikes */

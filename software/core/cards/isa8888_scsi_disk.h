@@ -46,6 +46,8 @@ typedef struct isa8888_scsi_disk {
   uint32_t n_refused;      /* ... because the disk reported a bad transfer */
   uint32_t n_rewritten;    /* sectors that came back different and were written again */
   uint32_t n_woken, n_failed;
+  int buf_left;            /* faults in the chip's buffer until it is no longer used */
+  uint32_t n_lost;         /* times the chip was off the ISA bus when a command began */
   uint8_t buf[ISA8888_SD_LINE * 512u];
 } isa8888_scsi_disk;
 

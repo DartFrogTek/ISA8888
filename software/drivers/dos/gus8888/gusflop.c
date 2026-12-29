@@ -232,12 +232,50 @@ static int done(int rc) {
   return rc;
 }
 
+#ifdef __386__
+/* A disk error is a failed call here.  DOS would ask "Retry, Ignore, Fail?", and with the
+   output in a file nobody sees the question.  Real-mode code answers it: DOS/4GW crashes in a
+   handler that is set with _harderr() (2026-12-29). */
+static int no_questions(void) {
+  union REGS r;
+  u8 *p;
+  memset(&r, 0, sizeof r);
+  r.w.ax = 0x100;                     /* 16 bytes below 1 MB */
+  r.w.bx = 1;
+  int386(0x31, &r, &r);
+  if (r.x.cflag)
+    return 0;
+  p = (u8 *)((u32)r.w.ax << 4);
+  p[0] = 0xB0;                        /* mov al,3; iret */
+  p[1] = 3;
+  p[2] = 0xCF;
+  r.w.cx = r.w.ax;
+  r.w.dx = 0;
+  r.w.ax = 0x201;                     /* the real-mode vector; DOS puts its own back at the end */
+  r.h.bl = 0x24;
+  int386(0x31, &r, &r);
+  return !r.x.cflag;
+}
+#else
+static int FAR on_error(unsigned dev, unsigned code, unsigned FAR *hdr) {
+  (void)dev;
+  (void)code;
+  (void)hdr;
+  return _HARDERR_FAIL;
+}
+static int no_questions(void) {
+  _harderr(on_error);
+  return 1;
+}
+#endif
+
 int main(int argc, char **argv) {
   u32 crc1 = 0, crc2 = 0, n1 = 0, n2 = 0, t, ticks, bad = 0, checked = 0, k;
   unsigned i;
   u8 mask;
   int ok1, ok2, fail;
 
+  (void)no_questions();
   for (ok1 = 1; ok1 < argc; ++ok1)
     if (!strcmp(argv[ok1], "net"))
       net = 1;

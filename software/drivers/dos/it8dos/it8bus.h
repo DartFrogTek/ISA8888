@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * it8bus.h - port access for a resident driver whose card has no DMA (ne8888,
- * cd8888): each access timed with interrupts off, by the rules of it8share.h.
+ * cd8888, hd8888): each access timed with interrupts off, by the rules of it8share.h.
  * An upload to the sound card is waited for; a floppy track or a playing Sound
  * Blaster only sets the pace.
  *
@@ -121,5 +121,7 @@ static int p_w16(void *c, uint16_t port, uint16_t v) {
   return leave(t, port, IT8SH_LAST_WR, fl);
 }
 #endif
+#ifndef BUS_OWN_NOW
 static uint64_t p_now(void *c) { (void)c; return now32(); }
+#endif
 #endif

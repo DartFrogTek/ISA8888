@@ -4,6 +4,7 @@ rem loads all that gus8888 needs.
 rem Run it once after each start of the PC, then start the game.
 rem gusload /p loads gus8888 without the card's real interrupt, gusload /joy with
 rem the PicoGUS's joystick port, gusload /sb for the Sound Blaster next to a GUS,
+rem gusload /dma16 for a Sound Blaster 16 whose 16-bit sound goes over DMA 5,
 rem gusload /both for a GUS and a Sound Blaster in the same game (DMA 1 and DMA 3).
 rem gusload /16, alone or before one of those, also for games with a 16-bit DOS extender.
 rem Next to it: it8dos.exe gus8888.exe jemmex.exe jload.exe qpiemu.dll hdpmi32i.exe,

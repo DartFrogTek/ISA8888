@@ -42,6 +42,7 @@ it8dos test sha=839D351F1C97
 - Two ISA8888s in one PC (since 2026-12-27, simulation only): `-c 2` in front of any command means the second one, for example `it8dos -c 2 setup`. They are counted in the order of their PCI places; `it8dos path` and `it8dos -c 2 path` show which is which, and write nothing. The second one's ports are 9000h-9FFFh, unless `-a` gives another block. Both can be on one bridge or on two. `IT8ALIAS` is for the first one.
 - `setup scsi` is for an ISA8888 with a [SCSI card](#a-disk-on-a-scsi-card-as-a-drive-letter-hd8888): it opens that card's wake-up port in place of the PicoGUS's control port.
 - The setup also opens the PicoGUS's control port (since 2026-12-26, passed on the M93p the same day), so the list shows its firmware and mode. The mode is changed in Windows ([how to](../../../../docs/isa8888/testbed.md#picogus-gus-or-sound-blaster)).
+- `it8dos cards ortec=d000` (or `c000`, also with `test`) is for an [Ortec card](../../../../docs/isa8888/testbed.md#an-ortec-card), which cannot be found by itself (since 2026-12-29, simulation only): its ports 292h-2A2h are kept from Plug and Play cards, and it stops if another card is in its way.
 - DOS has no card memory (A0000h-FFFFFh) through the card yet.
 
 ## All cards and three games in one go (regress)
@@ -64,26 +65,35 @@ regress
 
 or `regress sha=839D351F1C97` with the start of the disk's SHA-256, if you know it. It takes about six minutes and needs no key, and up to eight more if the disk is full.
 
+With a UMAX UDS-IS11 SCSI card and a Sound Blaster next to the floppy controller and the network card, and no PicoGUS, type this in its place, as the first thing after the power was off (since 2026-12-29):
+
+```bat
+regress scsi
+```
+
 | Step | What it does |
 |---|---|
 | cards | `it8dos test`: each card alone, then uploads and NE2000 checks while a whole floppy is read |
-| SCSI disk | with a second ISA8888: `it8dos -c 2 setup scsi`, `hd8888`, then `hdtest`: 40 small files and one of 2 MB written to the disk, read twice, compared and deleted (since 2026-12-27, simulation only) |
+| SCSI disk | with `regress scsi`, or on a second ISA8888: `hd8888`, then `hdtest`: 40 small files and one of 2 MB written to the disk, read twice, compared and deleted (since 2026-12-27, passed on the M93p on 2026-12-29) |
 | floppy as A: | `fd8888`, then every file in the disk's root folder is copied to `C:\FLOP` |
-| network card | `ne8888`, then `nettest`: an address by DHCP and 150 pings to the router, every byte checked (since 2026-12-27, simulation only) |
+| network card | `ne8888`, then `nettest`: an address by DHCP and 150 pings to the router, every byte checked (since 2026-12-27, passed on the M93p on 2026-12-29) |
 | real-mode GUS test | `gustest`: 100 uploads with their interrupts, parts read back, one second of timer |
 | GUS for 16-bit DOS extenders | `gustest2`: the same from 16-bit protected mode, through `gus16`, if `HDPMI16i.EXE` is on the stick (since 2026-12-27, simulation only) |
 | MIDI and joystick | `pgtest` (real mode) and `pgtest4` (DOS4GW) with the PicoGUS still in GUS mode: the MIDI port answers ten commands and plays five chords, and the joystick port is read 20 times. Without a gamepad only the port is tested (since 2026-12-27, simulation only) |
 | GUS and floppy in one program | `gusflop` (real mode) and `gusflop4` (DOS4GW) with `fd8888` next to `gus8888`: the files on A: are read in silence and again while the GUS gets about 20 uploads a second from an interrupt handler. Both times the same bytes, and every upload finished (since 2026-12-27, simulation only) |
 | GUS, floppy and SCSI disk in one program | `gusflop E:` and `gusflop4 E:`: as before, and 1 MB read from the SCSI disk and a 256 KB file written to it meanwhile (since 2026-12-27, simulation only) |
 | GUS, floppy and network in one program | `gusflop net` with all three drivers: the same, and about ten pings a second meanwhile (since 2026-12-27, simulation only) |
+| Sound Blaster for DOS programs | when no GUS answers, in place of all GUS steps: `sbtest`, `sbtest4` and `sbtest2`. With `regress scsi` a Sound Blaster 16 also plays over DMA 5 (since 2026-12-29) |
+| Sound Blaster next to the others in one program | `sbtest4 flop D:` and `sbtest flop net D:` with every driver loaded: the floppy is read with the sound paused, the SCSI disk is written and read while the sound goes on, and pings meanwhile (passed on the M93p on 2026-12-29) |
 | Doom, Duke Nukem 3D, Rise of the Triad | the first level with music and effects for about 45 to 55 seconds each: `gus8888` types the keys, runs forward and fires, and then quits the game. Rise of the Triad waits at its menu for up to 26 seconds first |
 
 - If a game is still playing two minutes after it began, the keys did not reach it: quit it by hand, the run goes on.
 - `the PC's clock at 100%` is the DOS clock against real time while the game ran. Below that, timer interrupts got lost and the game and its music ran slowly by about as much.
 - A game passes if it came back to DOS and all its uploads finished. Whether it sounds right, only you can hear.
 - A line `.... Doom: started` with nothing after it: the PC froze there. The last report is kept as `REGRESS.OLD`.
-- The network card also gets an address by DHCP and pings the router (since 2026-12-27, simulation only), so plug the cable in, or type `regress nonet`. Without a card that part is left out.
-- The floppy is only read. On the SCSI disk it makes files and deletes them again. Without a second ISA8888 that part is left out.
+- The network card also gets an address by DHCP and pings the router (since 2026-12-27), so plug the cable in, or type `regress nonet`. Without a card that part is left out.
+- The floppy is only read. On the SCSI disk it makes files and deletes them again. Without `scsi` or a second ISA8888 that part is left out.
+- Without a GUS, Doom and Duke Nukem 3D play on the Sound Blaster, Duke in 16-bit stereo, and Rise of the Triad is left out.
 - It runs once after each start of the PC.
 - `CONFIG.SYS` must have `STACKS=18,512`. Without it, or with smaller stacks such as `9,256`, FreeDOS crashed in Duke Nukem 3D (invalid opcode, or a freeze). `copy_to_stick.bat` writes one if the stick has none.
 
@@ -279,7 +289,7 @@ For the simulated card: `gus8888.c` built with `-dGUS_SIM -dGUS_QEMU`, and `SET 
 
 ## A Sound Blaster in DOS games
 
-**Status, 2026-12-27:** simulation only. In DOSBox-X it passed on the M93p with the PicoGUS in this mode, a CT2230, a CT4170 and a CT2940.
+**Status, 2026-12-29:** passed on the M93p with a CT2230, 8 and 16 bits: `regress scsi` with Doom and Duke Nukem 3D, which sounded right. The PicoGUS in this mode, a CT4170 and a CT2940 passed in DOSBox-X on the M93p, on real DOS in simulation only.
 
 `gus8888` gives games a Sound Blaster at 220h too, with its AdLib part at 388h: a card of its own, or the PicoGUS in Sound Blaster mode (then with MIDI at 330h). Straight after the start of the PC, with a disk that has some files in A: and the network cable in:
 
@@ -287,6 +297,7 @@ For the simulated card: `gus8888.c` built with `-dGUS_SIM -dGUS_QEMU`, and `SET 
 |---|---|
 | `pgmode sb` | the PicoGUS: switches it to Sound Blaster mode |
 | `pgmode sbcard` | a Sound Blaster card, also with a PicoGUS in GUS mode next to it |
+| `pgmode sb16` | a Sound Blaster 16 whose 16-bit sound goes over DMA 5 (CT2230) |
 | `pgmode both` | [both cards in one game](#a-sound-blaster-and-a-gus-in-one-game) |
 
 They load `gus8888`, play tones in every way that games use (`sbtest`, `sbtest4`), `pgmode sb` also tries the [CD-ROM drive](#the-picoguss-cd-rom-drive-cd8888), then come tones again while the floppy is read and the network is used, and run Doom for 45 seconds with effects on the Sound Blaster and music on its AdLib part. The report is `PGMODE.TXT`. By hand it is:
@@ -300,11 +311,12 @@ game
 - `gus8888` takes the Sound Blaster if no GUS answers, or if the PicoGUS is in that mode. With both in the PC it takes the GUS, the Sound Blaster with `gusload /sb`, and both with `gusload /both`.
 - `gusload` sets `BLASTER` (`gus8888 /set` prints that line). The game's setup must say the same: 220h, IRQ 5, DMA 1, or DMA 3 for a card next to a GUS. The IRQ is only between `gus8888` and the game, so it need not be the one the card has. For 7 or 10 set `BLASTER` before `gusload`, but Doom gets no sound with 7: it asks the PC's interrupt controller whether that interrupt is real.
 - A Sound Blaster 16 also plays 16 bits. They go over the same 8-bit channel, so `H` in `BLASTER` is the same number as `D`.
+- With `gusload /dma16` (since 2026-12-29, passed on the M93p with a CT2230 and `sbtest`) they go over the card's own DMA 5, and `H` is 5. The card needs a mixer that takes that channel (CT2230) and the 16-bit part of the slot: test it first with `it8888ctl dma16-test` in Windows. Any other card plays them over the 8-bit channel, and the game does not notice. `gus8888 /s` counts how many sounds went over DMA 5.
 - **The sound stops while the floppy is read.** A Sound Blaster's DMA stays armed for as long as it plays, and only one DMA channel may be armed on the ISA8888. So `gus8888` pauses the sound within about 13 ms when the floppy needs the DMA, and it goes on from the same place afterwards. In the simulation it was silent for about 8 s while 193 KB were read. A GUS does not have this: it keeps its sounds in its own memory.
 - The network does not stop it.
 - `gus8888 /s` shows sounds started, how their ends were noticed, and how often and how long the floppy made it wait.
 - The card's real interrupt is not used for a Sound Blaster. `gus8888` asks the card once its DMA says that a block is over.
-- `sbtest` alone plays the tones, `sbtest flop` adds the floppy and `sbtest net` the network. It takes IRQ and DMA from `BLASTER`.
+- `sbtest` alone plays the tones, `sbtest flop` adds the floppy, `sbtest net` the network and `sbtest d:` a disk (`hd8888`). It takes IRQ and DMA from `BLASTER`.
 
 What was checked, in a simulated PC (QEMU with FreeDOS and the core's Sound Blaster model, as DSP 2.01 and 4.11): all tones from a real-mode and a DOS4GW program, every byte that the card took compared with what the program had written, none wrong; IRQ 5, 7 and 10, DMA 1 and 3; the floppy read right with the sound paused; 1000-byte pings meanwhile, all back. Shareware Doom played 45 seconds on each of the two cards with effects and AdLib music: about 4,100 block ends, all but one told by the card, a million bytes compared, none wrong, the PC's clock at 98%.
 
@@ -333,19 +345,19 @@ For the simulated cards: `SET PGMODE=7`.
 
 ## A disk on a SCSI card as a drive letter (hd8888)
 
-**Simulation only (2026-12-27).** `hd8888` stays in memory and gives DOS the disk on a UMAX UDS-IS11 (or another card with a 53C400 or 53C400A) as the next free drive letter. The disk can be a BlueSCSI. The card needs an ISA8888 of its own, the second one in the PC, so that nothing on it waits for the sound card or the other way round.
+**Status, 2026-12-29:** `hdtest` passed on the M93p with a BlueSCSI (199 KB/s written and compared, 601 KB/s read). Next to a playing Sound Blaster it failed once, then passed with the fix, with the floppy and the network in use too. `hd8888` stays in memory and gives DOS the disk on a UMAX UDS-IS11 (or another card with a 53C400 or 53C400A) as the next free drive letter. The disk can be a BlueSCSI. Since 2026-12-29 the card can be on the same ISA8888 as the others: `hd8888` then takes turns with `gus8888`, `fd8888` and `ne8888`, in any order of loading.
 
 ```bat
-it8dos -c 2 setup scsi
+it8dos setup scsi
 hd8888
 dir d:
 ```
 
-`it8dos` runs once after the PC was switched on, before `gusload` or JEMMEX.
+`it8dos` runs once after the PC was switched on, before `gusload` or JEMMEX, and before any other setup: the wake-up port of the SCSI card takes the place of the PicoGUS's control port for the whole boot. The card's ports (340h) are also the GUS's, so a GUS or a PicoGUS in GUS mode cannot be next to it. With a second ISA8888 for the SCSI card, `it8dos -c 2 setup scsi` sets that one up.
 
 | Command | What it does |
 |---|---|
-| `hd8888` | loads it, about 30 KB of conventional memory, and says which letter the disk has |
+| `hd8888` | loads it, about 32 KB of conventional memory, and says which letter the disk has |
 | `hd8888 e:` | that letter |
 | `hd8888 /r` | the disk can only be read |
 | `hd8888 /id:3` | the disk with SCSI ID 3. Without it: the first disk on the cable |
@@ -362,7 +374,7 @@ dir d:
 
 `hdtest d:` tests any drive with files of its own and prints PASS or FAIL.
 
-What was checked, in a simulated PC (QEMU with FreeDOS): files of many sizes written, read and compared, also with one write in 50 refused by the disk, and the file system looked at from outside afterwards. Then with `gus8888`, `fd8888` and `ne8888` loaded too, in both orders: a program that plays on the GUS while it reads the floppy and reads and writes the SCSI disk, and pings the router, had every byte right. The SCSI card there is a model of ours (`core/tests/scsi_card.h`), so the real card can still surprise. `hd8888.c` with `-dHD_QEMU=1` builds that version.
+What was checked, in a simulated PC (QEMU with FreeDOS): files of many sizes written, read and compared, also with one write in 50 refused by the disk, and the file system looked at from outside afterwards. Then with `gus8888`, `fd8888` and `ne8888` loaded too, in both orders: a program that plays on the GUS while it reads the floppy and reads and writes the SCSI disk, and pings the router, had every byte right. On one ISA8888 (2026-12-29) the same, and with a Sound Blaster 16 on DMA 1 and 5: its sound did not stop for the SCSI disk. The SCSI card there is a model of ours (`core/tests/scsi_card.h`), so the real card can still surprise. `hd8888.c` with `-dHD_QEMU=1` builds that version.
 
 ## The PicoGUS's CD-ROM drive (cd8888)
 
@@ -417,6 +429,7 @@ DOS uses one core of the CPU. `pg8888` starts a second one, which looks at the v
 - It shows text, CGA, 16 colors, 320x200 and the like in 256 colors (also Doom's way with four planes), and VESA modes with 256 colors. VESA modes with more colors are not shown. 640 pixels become 320, so text is small.
 - Load it before JEMMEX or EMM386. They can be loaded after it.
 - It needs the ISA8888 for itself: `gus8888`, `fd8888` and `ne8888` cannot be loaded with it on the same one yet.
+- Those cards can stay in the backplane, but take all IRQ and DMA jumpers off the PicoGFX's own PicoGUS board first ([why](../../../../docs/isa8888/dosbox-x.md#a-picogfx-next-to-other-cards)).
 - To take it out of memory, restart the PC.
 - It holds the program still for up to half a millisecond at a time while it reads VGA registers, in the clock chip's interrupt (IRQ 8, 1024 times a second). A program that takes that interrupt for itself still gets a picture, but the two can then disturb each other.
 - One card access of 20 ms or more stops it until the PC was off at the wall for 30 seconds.

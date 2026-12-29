@@ -487,6 +487,7 @@ typedef struct isa8888_stats {
   uint32_t sb_irq_card;   /* guest IRQs from the card's block IRQ (mixer 82h) */
   uint32_t sb_irq_timed;  /* guest IRQs from time (no card IRQ seen in time) */
   uint32_t sb_mixer_polls; /* mixer 82h reads by the bridge */
+  uint32_t sb_mixer_ff;    /* ... that gave FFh */
   uint32_t sb_self_acks;   /* sb_self_ack: card IRQs the bridge acknowledged */
   uint32_t sb_guest_acks_local; /* sb_self_ack: game 2xEh reads answered without the card */
   /* Card writes while the card is in a DMA transfer (2026-12-13: a mixer

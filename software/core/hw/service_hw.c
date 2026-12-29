@@ -581,14 +581,15 @@ static int b_ddma_arm_start(void *ctx, unsigned ch, uint32_t count,
 static int b_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count)
 {
   isa8888_svc *s = (isa8888_svc *)ctx;
-  int ok;
-  if (ch != 1 && ch != 3)
+  int ok, w16 = s->ch16 && ch == s->ch16;
+  if (ch != 1 && ch != 3 && !(w16 && count <= s->ch16_len))
     return -1;
   if (!ISA8888_IS_DDMA_BASE(s->ddma_base[ch]))
     return -1;
   if (guard_before(s, 1, 1))
     return -1;
-  if (drv_arm(s, (uint8_t)ch, count, 0, 0))
+  if (drv_arm_dir(s, (uint8_t)ch, ISA8888_DDMA_DIR_RAM_TO_ISA, w16 ? s->ch16_off : 0,
+                  w16 ? count >> 1 : count, 0, 0))
     return -1;
   s->armed = 1;
   s->deadline_us = 0;
@@ -607,6 +608,44 @@ static int b_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count)
     return 0;
   (void)finish_locked(s, 0);
   return -1;
+}
+
+/* w_dma16_open: the IT8888's channel 5 counts words and takes address bits
+   A16-A1, with page bit 0 unused (measured, `it8888ctl dma16-test`), so it gets
+   the buffer offset whose byte address reads as the ring's word address.  The
+   channel is allowed for as long as it is open.  No bus cycle. */
+static int b_dma16_open(void *ctx, unsigned ch, uint32_t len, char *err, size_t errlen)
+{
+  isa8888_svc *s = (isa8888_svc *)ctx;
+  uint32_t p = s->p.dma_phys, a;
+  const char *why = 0;
+  size_t i;
+  if (s->ch16)
+    s->o.channel_allow = s->ch16_allow;
+  s->ch16 = 0;
+  if (!ch)
+    return 0;
+  a = (p & 0xFFFE0000ul) | ((p >> 1) & 0xFFFFul);
+  if (a < p)
+    a += 0x10000ul;
+  if (ch != 5 || !ISA8888_IS_DDMA_BASE(s->ddma_base[5]))
+    why = "the IT8888 has no registers for it";
+  else if ((p & 1u) || (len & 1u) || !len || (p & 0x1FFFFul) + len > 0x20000ul || a < p ||
+           a - p + (len >> 1) > s->p.dma_size || (a & 0xFFFFul) + (len >> 1) > 0x10000ul)
+    why = "the memory for the card's DMA has no place for it";
+  if (why) {
+    for (i = 0; err && i + 1u < errlen && why[i]; ++i)
+      err[i] = why[i];
+    if (err && errlen)
+      err[i] = 0;
+    return -1;
+  }
+  s->ch16 = (uint8_t)ch;
+  s->ch16_off = a - p;
+  s->ch16_len = len;
+  s->ch16_allow = s->o.channel_allow;
+  s->o.channel_allow = (uint8_t)((s->o.channel_allow ? s->o.channel_allow : SVC_ALLOW_DEFAULT) | (1u << ch));
+  return 0;
 }
 
 /* backends/win32 w_dma_read, w_dma_isa_offset, arm_fdc: the floppy, channel 2 */
@@ -772,6 +811,7 @@ void isa8888_svc_backend(isa8888_svc *s, isa8888_backend *be)
   if (s->p.dma_size) {
     be->ddma_arm_start = b_ddma_arm_start;
     be->ddma_arm_ring = b_ddma_arm_ring;
+    be->dma16_open = b_dma16_open;
     if (s->p.dma_read) {
       be->dma_read = b_dma_read;
       be->dma_isa_offset = b_dma_isa_offset;

@@ -235,6 +235,31 @@ screen  = picogfx
 - The DOS program does not see the card's ports. Sound is DOSBox-X's own.
 - The log ends with the pictures drawn and sent, their size, and how many a second the card could take.
 
+### A PicoGFX next to other cards
+
+A network card (300h), a floppy controller (3F0h) and a PicoGUS as the sound card (240h/340h, control port 1D0h) can stay in the backplane, used or not. The PicoGFX answers only at 2A0h-2AFh. Passed on the M93p on 2026-12-29 with all four in: the setup found each, `pgfx.ps1 speed` had no errors up to 12.5 MHz and sent 33 pictures a second, and the slowest access took 33 us. Used with the PicoGFX fitted but idle, the other three passed the same day: `regress.ps1`, and Doom with PicoGUS sound, floppy and network card.
+
+- **Take all IRQ and DMA jumpers off the PicoGFX's PicoGUS board.** It uses neither, but its firmware holds its IRQ and DMA request lines low. With a jumper on, that works against the card that has the same line. This is from the PicoGUS v1.2 circuit diagram; the one for 2.0 is not public. The PicoGUS that makes sound keeps its jumpers.
+- The setup is the usual one, `it8888ctl setup` once after each start of the PC. `FITTED:` should say `fdc gus ne2k picogfx`. A tool from before 2026-12-29 does not name the PicoGFX, but sets it up all the same.
+- On real DOS `pg8888` and PGQUAKE want the ISA8888 for themselves.
+
+**Picture on the PicoGFX and sound from the PicoGUS in one game** (passed on the M93p on 2026-12-29 with Doom: picture, music and effects right, about 20 pictures a second, 4,296 sound uploads and no errors on either card. The same with a floppy disk read and the NE2000's packet driver loaded: 5,786 uploads, no errors, slowest access 42 us. No floppy read fell together with a sound upload there, and there was hardly any network traffic; the 3dfx games with PicoGUS sound are not tried yet):
+
+```ini
+[isa8888]
+enabled   = true
+card      = gus
+gfx ports = 2a0-2af:86a0
+screen    = picogfx
+```
+
+- `run\dev_gus_doom.ps1 -PicoGfx` does this for Doom. Add `-App duke3d`, `-App rott` or `-App secondreality` for those, and `-Net` or `-FloppySlot` for the other two cards.
+- For a program that uses the PicoGFX itself, leave out `screen` and set `wide ports = 2a8-2af`. In the PicoGFX repository `demo\pgfx.ps1 screamer -Gus` does that for the 3dfx games; the game's own sound setup has to say Gravis UltraSound.
+- The two share the bus. A picture goes out in pieces of up to 32 bytes, about 50 us each, and only when the sound card has been quiet for 30 us, but at the latest after 1 ms. So the sound card hardly waits.
+- While a sound goes to the PicoGUS by DMA, pictures wait: about 8 ms per KB. A game that loads its sounds once, such as Doom, loses little. One that sends its whole sound output that way takes a large part of the bus: 22 kHz 8-bit mono is about a sixth of it, 16-bit stereo two thirds.
+- An access of 20 ms by either card stops all of them, as always.
+- It is for `card = gus`. A Sound Blaster keeps its DMA running from start to end, with a pause after every other access, and that leaves no time for pictures.
+
 ## A PicoMEM
 
 DOS programs get the PicoMEM's own 4 MB of expanded memory (EMS), in DOSBox-X's DOS or in a DOS that boots from the card. Tested in simulation only (2026-12-24: the published PicoMEM 2 BIOS, its PMEMM driver, all 255 pages written and read back), not run on a card yet. It needs driver 0.5.

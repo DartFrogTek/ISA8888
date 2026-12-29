@@ -44,6 +44,7 @@ cd software\testbed
 .\regress.ps1 -Disk dos33 -Accept         # first run: save the results as known-good
 .\regress.ps1 -Disk dos33                 # later runs: compare
 .\regress.ps1 -Card fdc,gus -Disk dos33   # only these cards
+.\regress.ps1 -Scsi -Disk dos33           # with a SCSI card in the slot and no PicoGUS: first script after a power-off
 ```
 
 Without `-Card` it tests the cards that answer, and a card that answered at the last `-Accept` and does not now is a failure. With a floppy controller and a PicoGUS it also uses both at once (`one_card.ps1`).
@@ -53,6 +54,8 @@ Without `-Card` it tests the cards that answer, and a card that answered at the 
 | `fdc` | READ ID on both heads, then the whole disk against its known-good image. `-Disk` names the disk. `-WriteTest` first formats, writes and reads back one track, which **destroys that track**: scratch disks only. |
 | `gus` | PicoGUS in GUS mode: one 8 KB and ten 512-byte DDMA uploads, first and last 16 bytes of each verified |
 | `ne2k` | station address from the PROM, and a buffer RAM write and read |
+| `sb` | DSP version, 10 s of an 8-bit and 10 s of a 16-bit tone by DMA, then [DMA 5](#16-bit-dma) if the card and the slot have it (since 2026-12-29) |
+| `scsi` | `scsi-test`: the bus lines, then the disk is read by hand and through the card's fast mode. Only in a boot that was set up with `-Scsi` or `it8888ctl setup scsi`; then a run without `-Card` includes it (since 2026-12-29) |
 
 Every run also checks the driver version and state, the bridges above the IT8888 (`bridge-path`, first run of a boot only) and the driver's counters for slow or refused accesses.
 
@@ -69,7 +72,7 @@ Since 2026-12-24 every card script uses the same setup, `it8888ctl setup`. The f
 | 200h-27Fh | 8200h-827Fh | Sound Blaster, GUS |
 | 300h-37Fh | 8300h-837Fh | NE2000, GUS |
 | 380h-3FFh | 8780h-87FFh | AdLib, video, floppy controller |
-| 280h-2FFh, 46E8h | 8680h-86FFh | PicoMEM, VGA switch-on port |
+| 280h-2FFh, 46E8h | 8680h-86FFh | PicoGFX, PicoMEM, VGA switch-on port |
 | A78h-A7Fh | 8A78h-8A7Fh | Plug and Play cards (A79h) |
 | 100h-107h | 8500h-8507h | VGA 102h, only with `setup vga`, in place of the row above |
 | 1C0h-1FFh | 85C0h-85FFh | PicoGUS control port (1D0h), IDE on a sound card (1E8h or 1F0h) |
@@ -94,6 +97,22 @@ Passed on the M93p on 2026-12-24 behind the ASM1083: one setup, then `regress.ps
 - If no card that uses DMA answers, the channels stay as they were.
 - For a DMA card that the setup does not know, run the setup first, then `it8888ctl channels` with all the channels you need. A later `setup` in the same boot adds missing channels but takes none away.
 - Nothing is saved: each boot starts with the saved channels, and the setup then chooses again.
+
+### An Ortec card
+
+An 8-bit Ortec ADC card has ports 292h-2A2h and 64 KB of memory at C0000h or D0000h, chosen by a jumper on the card. The numbers are from the settings of its own Windows XP software (2026-12-29). No safe way to find it is known, so you name it, with the address its jumper gives:
+
+```powershell
+.\it8888ctl.exe setup ortec=d000      # or ortec=c000
+```
+
+- Its ports are then kept from Plug and Play cards. Without `ortec=` the setup does not know it is there.
+- A PicoGFX (2A0h-2AFh) or a PicoMEM (2A0h-2A7h) has some of the same ports, so neither can be on the same ISA8888. If one answers, or another card's BIOS is inside its 64 KB, the setup stops.
+- With `c000` a video card with a BIOS at C0000h is in its way.
+- After that its ports are at 8692h-86A2h if it looks at 10 address bits only (not known), and `it8888ctl mem-read 0xD0000 0xDFFFF` reads its memory. Do not run `mem-test` there: what a write does is not known.
+- Its interrupt, if it has one, is not known, and nothing here uses it.
+
+**Status:** the setup with `ortec=` has run in simulation only. On its owner's Windows XP PC the card works behind an IT8888 with its own software, which goes to C0000h or D0000h and 292h directly. For that the bridge's memory window (config 70h) is C2000D00h, 64 KB at D0000h, and the PC's own BIOS must leave that area free: option ROMs of USB, RAID or network adapters land there too. Our Windows driver reaches ISA memory at a high PCI address in place of that, clear of those.
 
 ## PicoGUS: GUS or Sound Blaster
 
@@ -272,7 +291,7 @@ The IT8888's datasheet does not say if channels 5 to 7 count bytes or words. On 
 
 ## IDE on a sound card
 
-**Simulation only so far (2026-12-26).** `it8888ctl ide-test` is for the IDE header of a sound card such as the CT2940. It switches that part of the card on at 1E8h and 3EEh without an interrupt, names the drives on it, and reads the start of each one twice: a hard disk, or a CD drive with a data CD in it. It only reads.
+**Passed on the M93p behind the ASM1083 on 2026-12-29** with a CT2940 and an 8 GB CompactFlash card (TS8GCF133) in a CF-to-IDE adapter, next to a PicoGUS, an NE2000 and a floppy controller: 64 KB read twice at about 420 KB/s, both the same. Not tried yet: a hard disk, a CD drive, a slave. `it8888ctl ide-test` is for the IDE header of a sound card such as the CT2940. It switches that part of the card on at 1E8h and 3EEh without an interrupt, names the drives on it, and reads the start of each one twice: a hard disk, or a CD drive with a data CD in it. It only reads.
 
 IDE's data port moves 16 bits at a time, so the card needs all 16 data lines: put it straight into the ISA8888's own slot, or on a backplane whose [male-to-male connector](#two-cards-on-one-isa8888) has the 16-bit part. IDE needs from that at least SBHE# (C1), SD8 to SD15 (C11 to C18), IOCS16# (D2) and ground (D18).
 

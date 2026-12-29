@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* ISA Plug and Play: see isa8888_pnp.h. */
 #include "isa8888_pnp.h"
+#include "isa8888_ortec.h"
 #include "../include/isa8888/setup.h"
 #include <string.h>
 
@@ -177,6 +178,8 @@ static void used_by(const isa8888_found *f, uint16_t read_port, pnp_used *u)
   if (f->gus) { use_io(u, 0x240, 0x24F); use_io(u, 0x340, 0x34F); u->irq |= 1u << 5; u->dma |= 1u << 1; }
   if (f->ne2k) { use_io(u, 0x300, 0x31F); u->irq |= 1u << 3; }
   if (f->picomem) use_io(u, 0x2A0, 0x2A7);
+  if (f->pgfx) use_io(u, 0x2A0, 0x2AF);
+  if (f->ortec) use_io(u, ISA8888_ORTEC_PORT, ISA8888_ORTEC_PORT_LAST);
   if (f->video) use_io(u, 0x3B0, 0x3DF);
   if (f->sb) {
     use_io(u, 0x220, 0x22F);

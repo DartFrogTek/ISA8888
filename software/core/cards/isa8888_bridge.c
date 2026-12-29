@@ -129,6 +129,7 @@ typedef struct sb_ses {
   int guest_acked;   /* the guest read 2xEh since the last raise */
   uint64_t t_unlooked; /* sb_hold: the guest acknowledged then and has not looked at its 8237 since; 0 = it has */
   int card_irq;      /* mixer 82h answers: card IRQs are used */
+  unsigned ff;       /* FFh from it, one after the other */
   int stale;         /* a timed raise came first: a late card IRQ may still be pending */
   uint64_t t_feed;   /* host us of the last feed */
   uint64_t fed_to;   /* auto-init: guest data is kept in the ring up to here */
@@ -2823,6 +2824,7 @@ static void sb_service(isa8888_bridge *br) {
        while it is idle. */
 
 #define SES_RING_DEFAULT 32768u
+#define SES_FF_MAX 64u         /* mixer 82h read FFh so often in a row: it is not there */
 #define SES_IRQ_WIN_US 3000u   /* read mixer 82h from this long before a block end */
 #define SES_LOOK_US 8000u /* sb_hold: an acknowledged IRQ the guest has not looked for; DMX's timer runs every 7.1 ms */
 #define SES_LOOK_LATE_US 4500u /* ... when the guest is behind */
@@ -3620,9 +3622,20 @@ static void ses_service(isa8888_bridge *br) {
           /* no read possible now: the timed end below covers this block */
           z->unsure = 1;
         } else if (m == 0xFF) {
-          z->card_irq = 0;
-          logf_(br, ISA8888_LOG_WARN, "SB ring: mixer 82h reads FFh: guest IRQs from time only");
-        } else if (m & ses_ibit(br)) {
+          /* One such look says nothing (2026-12-29, a CT2230 on DOS: 31 good
+             ones, then FFh, and every block end came 5 ms late from then on).
+             Only a card that keeps saying it is given up. */
+          z->unsure = 1;
+          if (!br->stats.sb_mixer_ff++) {
+            uint8_t idx = raw_read(br, (uint16_t)(br->cfg.base + 4)); /* no side effect */
+            logf_(br, ISA8888_LOG_WARN, "SB ring: mixer 82h reads FFh after %u looks, its register number %02Xh",
+                  (unsigned)br->stats.sb_mixer_polls - 1u, idx);
+          }
+          if (++z->ff >= SES_FF_MAX) {
+            z->card_irq = 0;
+            logf_(br, ISA8888_LOG_WARN, "SB ring: mixer 82h reads FFh: guest IRQs from time only");
+          }
+        } else if ((z->ff = 0, m & ses_ibit(br))) {
           if (z->stale) /* the card's IRQ for the block a timed raise covered */
             (void)raw_read(br, ses_ackport(br));
           else {
@@ -3918,6 +3931,14 @@ static void ses_channel(isa8888_bridge *br, uint8_t c) {
   }
   if (want == ses_cch(br) && !(w16 && z->loose))
     return;
+  if (z->away && !z->going) { /* nothing is armed: ses_back arms the new channel, and the start waits for it */
+    br->card_ch = want;
+    br->stats.sb16_ch_switches++;
+    z->c_base = (z->c_base + 3u) & ~3ull;
+    z->away_play = 0; /* the old transfer is not continued: it would ask on the other channel */
+    z->loose = 0;
+    return;
+  }
   live = z->xfer && z->clocking && !z->paused;
   if (live) {
     ses_dsp(br, z->w16 ? 0xD5 : 0xD0);
@@ -3941,9 +3962,16 @@ static void ses_channel(isa8888_bridge *br, uint8_t c) {
     logf_(br, ISA8888_LOG_INFO, "SB ring: DMA %u finished, armed on DMA %u for DSP %02Xh (%s)", ses_cch(br), want, c,
           want == ses_cch(br) ? "a new start after a stop" : w16 ? "16 bits" : "8 bits");
   br->card_ch = want;
+  z->c_base = (z->c_base + 3u) & ~3ull;
+  if (z->away) { /* it was about to be lent: the other card's turn comes first */
+    z->going = 0;
+    z->away_play = 0;
+    z->loose = 0;
+    br->stats.sb_ring_rests++;
+    return;
+  }
   if (ses_ring_arm(br, z->len, 1) != 0)
     return;
-  z->c_base = (z->c_base + 3u) & ~3ull;
   z->ring0 = z->c_base;
   z->fed_to = z->sil_to = 0;
   z->loose = 0;

@@ -41,11 +41,12 @@ static int h_dma_get(void *c, unsigned ch, isa8888_dma_state *st)
 {
   const isa8888_dosfront *f = ((const df_card *)c)->f;
   const isa8888_vdma_channel *k;
-  if (ch > 3u)
+  if (ch > 7u || ch == 4u)
     return -1;
   k = &f->dma.ch[ch];
   memset(st, 0, sizeof(*st));
-  st->page_base = (uint32_t)k->page << 16;
+  st->is16 = ch > 4u;
+  st->page_base = (uint32_t)(st->is16 ? k->page & 0xFEu : k->page) << 16;
   st->base_addr = k->base_addr;
   st->cur_addr = k->cur_addr;
   st->base_count = k->base_count;
@@ -54,24 +55,26 @@ static int h_dma_get(void *c, unsigned ch, isa8888_dma_state *st)
   st->autoinit = (k->mode & ISA8888_DMA_MODE_AUTO_INIT) ? 1u : 0u;
   st->decrement = (k->mode & ISA8888_DMA_MODE_ADDRESS_DEC) ? 1u : 0u;
   st->dir = isa8888_vdma_direction(&f->dma, ch);
-  st->tc = (uint8_t)((f->dma.status0 >> ch) & 1u);
+  st->tc = (uint8_t)(((ch > 3u ? f->dma.status1 : f->dma.status0) >> (ch & 3u)) & 1u);
   return 0;
 }
 
 static void h_dma_set(void *c, unsigned ch, const isa8888_dma_state *st)
 {
   isa8888_dosfront *f = ((df_card *)c)->f;
-  if (ch > 3u)
+  uint8_t bit = (uint8_t)(1u << (ch & 3u));
+  uint8_t *mask = ch > 3u ? &f->dma.mask1 : &f->dma.mask0;
+  if (ch > 7u || ch == 4u)
     return;
   f->dma.ch[ch].cur_addr = st->cur_addr;
   f->dma.ch[ch].cur_count = st->cur_count;
   f->dma.ch[ch].masked = st->masked ? 1u : 0u;
   if (st->masked)
-    f->dma.mask0 |= (uint8_t)(1u << ch);
+    *mask |= bit;
   else
-    f->dma.mask0 &= (uint8_t)~(1u << ch);
+    *mask &= (uint8_t)~bit;
   if (st->tc)
-    f->dma.status0 |= (uint8_t)(1u << ch);
+    *(ch > 3u ? &f->dma.status1 : &f->dma.status0) |= bit;
 }
 
 static void h_mem_read(void *c, uint32_t phys, uint8_t *dst, uint32_t n)
@@ -107,11 +110,17 @@ static int h_job_done(void *c, int wait)
 
 /* ---- the 8237 ---- */
 
-/* The first controller and its page registers.  The second one (C0h-DFh) is
-   left to the PC: no card here uses a 16-bit channel. */
+/* The first controller and its page registers. */
 static int is_dma(uint16_t port)
 {
   return port <= 0x0Fu || port == 0x81u || port == 0x82u || port == 0x83u || port == 0x87u;
+}
+
+/* The second one, for 16-bit channels: caught only for a card that has one
+   (cfg.dma16), else it is left to the PC. */
+static int is_dma2(uint16_t port)
+{
+  return (port >= 0xC0u && port <= 0xDFu) || (port >= 0x89u && port <= 0x8Bu);
 }
 
 static int has_pc(const isa8888_dosfront *f) { return f->env.port_in && f->env.port_out; }
@@ -125,6 +134,72 @@ static uint8_t channels(const isa8888_dosfront *f)
     if (f->card[i].cfg.dma >= 0)
       m |= (uint8_t)(1u << f->card[i].cfg.dma);
   return m;
+}
+
+/* The same for the second controller, bit 1 = channel 5. */
+static uint8_t channels2(const isa8888_dosfront *f)
+{
+  uint8_t m = 0;
+  int i;
+  for (i = 0; i < f->n; ++i)
+    if (f->card[i].cfg.dma16 > 4)
+      m |= (uint8_t)(1u << (f->card[i].cfg.dma16 - 4));
+  return m;
+}
+
+static uint8_t dma2_in(isa8888_dosfront *f, uint16_t port)
+{
+  uint8_t pc = 0xFF, v, ours = channels2(f);
+  if (has_pc(f))
+    pc = f->env.port_in(f->env.ctx, port);
+  if (port >= 0xC0u && port <= 0xCFu && !(port & 1u)) {
+    unsigned c = (port - 0xC0u) >> 2;
+    const isa8888_vdma_channel *k = &f->dma.ch[4u + c];
+    uint16_t w = (port & 2u) ? k->cur_count : k->cur_addr;
+    v = f->dma.flipflop1 ? (uint8_t)(w >> 8) : (uint8_t)w;
+    f->dma.flipflop1 ^= 1u;
+    return !has_pc(f) || (ours >> c & 1u) ? v : pc;
+  }
+  if (port == 0xD0u) {
+    uint8_t mine = (uint8_t)(ours | ours << 4);
+    v = isa8888_vdma_in(&f->dma, port);
+    return has_pc(f) ? (uint8_t)((pc & ~mine) | (v & mine)) : v;
+  }
+  if (port < 0xC0u || port == 0xDEu)
+    return isa8888_vdma_in(&f->dma, port);
+  return pc;
+}
+
+static void dma2_out(isa8888_dosfront *f, uint16_t port, uint8_t val)
+{
+  uint8_t ours = channels2(f);
+  int one = ours >> (val & 3u) & 1, i;
+  int all = port == 0xDAu || port == 0xDCu || port == 0xDEu;
+  if (has_pc(f)) {
+    /* as below: never a card's channel on the PC's own chip */
+    if (port == 0xDCu)
+      f->env.port_out(f->env.ctx, 0xDE, ours);
+    else if (port == 0xDEu)
+      f->env.port_out(f->env.ctx, 0xDE, (uint8_t)(val | ours));
+    else if (port == 0xD4u && one)
+      f->env.port_out(f->env.ctx, 0xD4, (uint8_t)(val | 4u));
+    else if (port != 0xD2u || !one)
+      f->env.port_out(f->env.ctx, port, val);
+  }
+  if (port == 0xDAu) { /* a master clear, of this controller only */
+    for (i = 4; i < 8; ++i)
+      f->dma.ch[i].masked = 1;
+    f->dma.mask1 = 0x0F;
+    f->dma.flipflop1 = 0;
+    f->dma.status1 = 0;
+  } else {
+    isa8888_vdma_out(&f->dma, port, val);
+  }
+  for (i = 0; i < f->n; ++i) {
+    int ch = f->card[i].cfg.dma16;
+    if (ch > 4 && (all || (port == 0xD4u && (int)(val & 3u) == ch - 4)))
+      isa8888_dma_mask_event(f->card[i].br, (unsigned)ch, f->dma.ch[ch].masked);
+  }
 }
 
 static uint8_t dma_in(isa8888_dosfront *f, uint16_t port)
@@ -192,10 +267,12 @@ static int add(isa8888_dosfront *f, const isa8888_config *cfg, const isa8888_bac
   const isa8888_dosfront_env *env = &f->env;
   df_card *k = &f->card[f->n];
   isa8888_host h;
-  if (cfg->dma > 3 || (cfg->midi_irq >= 0 && cfg->midi_irq == cfg->irq))
+  if (cfg->dma > 3 || cfg->dma16 > 7 || cfg->dma16 == 4 || (cfg->midi_irq >= 0 && cfg->midi_irq == cfg->irq))
     return 0;
   k->f = f;
   k->cfg = *cfg;
+  if (k->cfg.dma16 >= 0 && k->cfg.dma16 < 5)
+    k->cfg.dma16 = -1;
   memset(&h, 0, sizeof(h));
   h.ctx = k;
   h.raise_irq = h_raise;
@@ -267,7 +344,7 @@ static isa8888_bridge *owner(const isa8888_dosfront *f, uint16_t port)
 
 int isa8888_dosfront_owns(const isa8888_dosfront *f, uint16_t port)
 {
-  return owner(f, port) != NULL || (channels(f) && is_dma(port));
+  return owner(f, port) != NULL || (channels(f) && is_dma(port)) || (channels2(f) && is_dma2(port));
 }
 
 static uint8_t in8(isa8888_dosfront *f, uint16_t port)
@@ -276,6 +353,10 @@ static uint8_t in8(isa8888_dosfront *f, uint16_t port)
   if (channels(f) && is_dma(port)) {
     ++f->st.dma_accesses;
     return dma_in(f, port);
+  }
+  if (channels2(f) && is_dma2(port)) {
+    ++f->st.dma_accesses;
+    return dma2_in(f, port);
   }
   br = owner(f, port);
   return br ? isa8888_io_read(br, port) : 0xFFu;
@@ -287,6 +368,9 @@ static void out8(isa8888_dosfront *f, uint16_t port, uint8_t val)
   if (channels(f) && is_dma(port)) {
     ++f->st.dma_accesses;
     dma_out(f, port, val);
+  } else if (channels2(f) && is_dma2(port)) {
+    ++f->st.dma_accesses;
+    dma2_out(f, port, val);
   } else if ((br = owner(f, port)) != NULL) {
     isa8888_io_write(br, port, val);
   }

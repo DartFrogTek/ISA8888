@@ -10,7 +10,8 @@
  *   - the card's ports go to the bridge,
  *   - the 8237 ports go to a shadow (hw/vdma8237.c).  With env.port_in and
  *     env.port_out the PC's own 8237 gets them too, with the card's channel
- *     always masked there, so the other channels keep working,
+ *     always masked there, so the other channels keep working.  The second
+ *     8237 (C0h-DFh) too, only with a 16-bit channel (cfg.dma16),
  *   - the card's interrupt is a call of the game's handler, made from the
  *     tick when env.irq_open says the PC would take it.  So is the MIDI port's
  *     (cfg.midi_irq), an interrupt of its own.

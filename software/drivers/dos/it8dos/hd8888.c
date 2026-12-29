@@ -3,7 +3,7 @@
  * hd8888 - the hard disk on an ISA8888's SCSI card as a drive letter, a resident
  * program for real-mode DOS (DOS 5 and later, FreeDOS).
  *
- *   it8dos -c 2 setup scsi    once per boot
+ *   it8dos setup scsi         once per boot, first after the PC was switched on
  *   hd8888                    the disk is the next free drive letter
  *   hd8888 e:                 ... or this one
  *   hd8888 /s                 what it did so far
@@ -13,11 +13,11 @@
  * on its cable, such as a BlueSCSI with an image on its SD card.  DOS uses its
  * first FAT12 or FAT16 partition.
  *
- * The SCSI card has an ISA8888 of its own.  It works by port access alone, for
- * milliseconds at a time, and the sound, floppy and network drivers of the other
- * ISA8888 have rules about who touches their card when (it8share.h).  Two
- * bridges have two ISA buses, so none of that applies here, and interrupts stay
- * on: the music plays on while a file loads.
+ * The SCSI card works by port access alone, for milliseconds at a time.  On the
+ * ISA8888 that the sound, floppy and network drivers use it keeps their rules about
+ * who touches a card when (it8bus.h, it8share.h).  On a second one
+ * (`it8dos -c 2 setup scsi`) it has an ISA bus of its own, and none of that applies.
+ * Interrupts stay on either way: the music plays on while a file loads.
  *
  * DOS gives out drive letters when it starts, before there is a chance to set the
  * bridge up.  So this program enters its block device itself, as DOS would have:
@@ -48,7 +48,7 @@
 #include "../../../core/cards/isa8888_scsi.c"
 #include "../../../core/cards/isa8888_scsi_disk.c"
 
-#define HD_VERSION    0x0100u
+#define HD_VERSION    0x0101u
 #define HD_NAME       "HD8888"
 #define HD_SLOW_US    20000ul      /* one bus access this slow: stop for good */
 #define HD_STACK      3072u
@@ -62,6 +62,7 @@ typedef struct hd_stats {
   u16 slow_port;
   u32 slow_us, max_us, accesses;
   u32 us_read, us_write;     /* time spent */
+  u32 upload_waits;          /* for the sound card's memory */
 } hd_stats;
 
 #pragma pack(push, 1)
@@ -118,6 +119,7 @@ typedef struct hd_block {
   u8 type;
   u8 readonly;
   u16 port;                  /* the block, 8000h or 9000h ... */
+  u8 with;                   /* other drivers use it too */
   u8 stk[HD_STACK];
 } hd_block;
 static hd_block hd;
@@ -184,10 +186,22 @@ static void took(const u32 *t0, u16 where) {
   irq_back(fl); \
   return stopped
 
-static int p_r8(void *c, uint16_t p, uint8_t *v) { ACCESS(*v = hw_in8(p), p); }
-static int p_w8(void *c, uint16_t p, uint8_t v) { ACCESS(hw_out8(p, v), p); }
-static int p_r16(void *c, uint16_t p, uint16_t *v) { ACCESS(*v = hw_in16(p), p); }
-static int p_w16(void *c, uint16_t p, uint16_t v) { ACCESS(hw_out16(p, v), p); }
+/* an ISA8888 of its own */
+static int o_r8(void *c, uint16_t p, uint8_t *v) { ACCESS(*v = hw_in8(p), p); }
+static int o_w8(void *c, uint16_t p, uint8_t v) { ACCESS(hw_out8(p, v), p); }
+static int o_r16(void *c, uint16_t p, uint16_t *v) { ACCESS(*v = hw_in16(p), p); }
+static int o_w16(void *c, uint16_t p, uint16_t v) { ACCESS(hw_out16(p, v), p); }
+
+/* The one of the other drivers.  The read behind a write is the Sound Blaster's status:
+   the SCSI chip's own hangs when it is asked right behind an access (isa8888_scsi.c,
+   nc_cs_wait), the likely reason why it fell off the bus next to a playing one on 2026-12-29. */
+#define BUS_OWN_NOW
+#define HD_LOOK 0x220u
+#define BUS_LOOK ((u16)(it8_alias + HD_LOOK))
+#ifdef HD_QEMU
+#define BUS_LOST(n) ((n) -= hq_lost[0], hq_lost[0] = 0)
+#endif
+#include "it8bus.h"
 
 /* ---- the block device ---- */
 
@@ -342,7 +356,7 @@ static int show(void) {
   unsigned free_stk = 0;
   static char l[2];
   if (!h) {
-    say("hd8888 is not loaded->\r\n");
+    say("hd8888 is not loaded.\r\n");
     return 1;
   }
   _fmemcpy(&s, THE(h)->stats, sizeof s);
@@ -365,7 +379,8 @@ static int show(void) {
   say_n("\r\ncommands sent again ", d->n_again, 10);
   say_n(" (", d->n_refused, 10);
   say_n(" bad transfers, the card woken again ", d->n_woken ? d->n_woken - 1u : 0, 10);
-  say_n(" times)\r\nwritten again       ", d->n_rewritten, 10);
+  say_n(" times, ", d->n_lost, 10);
+  say_n(" of them found off the bus)\r\nwritten again       ", d->n_rewritten, 10);
   say_n(" sectors that came back different\r\ncalls that failed   ", s.errors, 10);
   if (s.errors) {
     say_n("  (the last: function ", s.last_fn, 10);
@@ -378,12 +393,19 @@ static int show(void) {
   }
   say_n("\r\ncard accesses       ", s.accesses, 10);
   say_n("\r\nthe slowest took    ", s.max_us, 10);
-  say_n(" us\r\nstack never used    ", free_stk, 10);
+  if (THE(h)->with) {
+    say_n(" us\r\nwaited              ", s.upload_waits, 10);
+    say(" times for the sound card's memory");
+  } else
+    say(" us");
+  say_n("\r\nstack never used    ", free_stk, 10);
   if (s.stopped) {
     say_n("\r\nSTOPPED: an access at ", s.slow_port, 16);
     say_n("h took ", s.slow_us, 10);
     say(" us. Power off at the wall for 30 seconds.");
-  } else if (d->gone)
+  } else if (THE(h)->with && share_find() && sh->stopped)
+    say("\r\nSTOPPED: another card took too long to answer. Power off at the wall for 30 seconds.");
+  else if (d->gone)
     say("\r\nThe card is gone: nothing is read or written any more. Power off at the wall for 30 seconds.");
   say("\r\n");
   return s.errors || s.stopped || d->gone ? 2 : 0;
@@ -450,6 +472,8 @@ static int unload(void) {
     ll[LL_BLOCKS]--;
   _enable();
   _fmemset(((hd_front IT8_FAR *)h)->id, 0, 8);
+  if (b->with && share_find() && sh->guard == (u16)(b->port + HD_LOOK))
+    sh->guard = sh->net_port;
   free_program(b->psp);
   say("hd8888 is out of memory, and its drive letter is free.\r\n");
   return 0;
@@ -470,21 +494,24 @@ static int find_scsi(void) {
     if (it8_alias && is_set_up() && isa8888_setup_state(&op, it8_alias, &open) == ISA8888_SETUP_READY && (open & ISA8888_OPEN_SCSI))
       return 1;
   }
-  say(any ? "No ISA8888 is set up for a SCSI card in this boot. For the second one: it8dos -c 2 setup scsi\r\n"
+  say(any ? "No ISA8888 is set up for a SCSI card in this boot. The first setup after the PC was switched on must be\r\n"
+            "it8dos setup scsi, or for a second ISA8888 it8dos -c 2 setup scsi.\r\n"
           : "No IT8888 on the PCI bus.\r\n");
   return 0;
 }
 #else
-static int find_scsi(void) { it8_alias = 0x9000u; return 1; }
+static int find_scsi(void) { it8_alias = HDQ_ALIAS; return 1; }
 #endif
 
-/* Another driver is on the same ISA8888?  gus8888 goes by IT8ALIAS alone. */
+/* The ISA8888 that the other drivers use?  They go by IT8ALIAS, and may load later. */
 static int shared(void) {
   const char *a = trans_env("IT8ALIAS");
   u16 first = a && *a ? (u16)(strtoul(a, NULL, 16) & 0xF000u) : 0x8000u;
+  if (first == it8_alias)
+    return 1;
   if (!share_find())
     return 0;
-  return first == it8_alias || (sh->guard & 0xF000u) == it8_alias || (sh->net_port & 0xF000u) == it8_alias;
+  return (sh->guard & 0xF000u) == it8_alias || (sh->net_port & 0xF000u) == it8_alias;
 }
 
 /* The partition and what its boot sector says. */
@@ -545,7 +572,7 @@ static int find_letter(int want) {
 }
 
 /* From here on DOS knows the drive. */
-static void enter(void) {
+static void enter_drive(void) {
   union REGPACK g;
   u8 IT8_FAR *ll = dos_lists(), IT8_FAR *c;
   u32 IT8_FAR *p;
@@ -636,7 +663,7 @@ int main(void) {
       want = a[0] & 0xDF;
     else {
       say("hd8888: the hard disk on an ISA8888's SCSI card as a drive letter\r\n"
-          "  it8dos -c 2 setup scsi   first, once after the PC was switched on\r\n"
+          "  it8dos setup scsi        first, once after the PC was switched on\r\n"
           "  hd8888 [E:] [/r]         load it: the next free letter, or E:; /r = read only\r\n"
           "         [/id:n] [/hand]   the disk with SCSI ID n; not through the chip's buffer\r\n"
           "  hd8888 /s                what it did so far\r\n"
@@ -661,18 +688,29 @@ int main(void) {
   }
   if (!find_scsi())
     return 1;
-  if (shared()) {
-    say("Other drivers use this ISA8888. The SCSI card needs one of its own.\r\n");
-    return 1;
+  hd.with = (u8)shared();
+  if (hd.with) {
+#ifndef HD_QEMU
+    if (pg8888_here())
+      return 1;
+#endif
+    if (old_gus8888() || !share_open()) {
+      say("Not enough memory, or drivers of different versions. Use all from the same build.\r\n");
+      return 1;
+    }
+    if (sh->stopped) {
+      say("The card took too long to answer before. Power off at the wall for 30 seconds.\r\n");
+      return 1;
+    }
   }
 #ifdef HD_QEMU
   if (!hd_qemu())
     return 1;
 #endif
-  be.port_read = p_r8;
-  be.port_write = p_w8;
-  be.port_read16 = p_r16;
-  be.port_write16 = p_w16;
+  be.port_read = hd.with ? p_r8 : o_r8;
+  be.port_write = hd.with ? p_w8 : o_w8;
+  be.port_read16 = hd.with ? p_r16 : o_r16;
+  be.port_write16 = hd.with ? p_w16 : o_w16;
   be.now_us = p_now;
   rc = isa8888_scsi_disk_open(&hd.disk, &be, (u16)(it8_alias + HD_BASE), isa8888_setup_scsi_port(it8_alias),
                               (u16)(it8_alias + 0x379u), HD_BASE, id, fast);
@@ -690,7 +728,9 @@ int main(void) {
   if (!find_partition())
     return 1;
   memset(hd.stk, 0xA5, sizeof hd.stk);
-  enter();
+  if (hd.with && !sh->guard)
+    sh->guard = BUS_LOOK;
+  enter_drive();
   _dos_freemem(*(u16 IT8_FAR *)MK_FP(_psp, 0x2C));
   *(u16 IT8_FAR *)MK_FP(_psp, 0x2C) = 0;
   {

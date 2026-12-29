@@ -120,6 +120,7 @@ public:
     uint32_t state(void) const {
         return (head.load(std::memory_order_relaxed) - tail.load(std::memory_order_acquire)) | (drop.load() ? 0x80000000u : 0u);
     }
+    uint32_t written(void) const { return head.load(std::memory_order_relaxed); }
     void drain(void) {
         if (!t.joinable()) return;
         for (unsigned i = 0; busy(); i++)
@@ -194,11 +195,17 @@ void isa8888_picogfx_stop(void);
 void ISA8888_SCSI_Stop(void);
 void ISA8888_SCSI_AddConfig(Section_prop *secprop);
 
+/* one ISA8888 for more than one card: whose turn it is on the bus */
+struct isa_share_mutex {
+    std::mutex m;
+    std::atomic<int> wanted{0};
+};
+
 static struct {
     isa8888_bridge *br = NULL;
     isa8888_backend be;       /* the driver; with share, the bridge gets its side of it instead */
     isa8888_share *share = NULL; /* card = gus and the floppy on one ISA8888 */
-    std::mutex *share_mx = NULL;
+    isa_share_mutex *share_mx = NULL;
     unsigned share_ticks = 0;
     isa8888_config cfg;
     bool backend_open = false;
@@ -221,6 +228,7 @@ static struct {
     IO_ReadHandleObject ahead_rd[2]; /* the program asks for it with a 16-bit read; the line's state with a 32-bit one */
     isa8888_ahead *ahead = NULL;     /* on the heap: a thread that still runs at exit() must not lose it */
     bool ahead_on = false;
+    uint32_t ahead_asked = 0;          /* what had been put in line when the guest last asked */
     std::mutex ahead_mx;             /* what the bridge says on that thread */
     std::vector<std::pair<int, std::string> > ahead_log;
     /* sim position metric (sim_oracle) */
@@ -266,6 +274,19 @@ static struct {
     IO_ReadHandleObject rd[ISA8888_MAX_RANGES];
     IO_WriteHandleObject wr[ISA8888_MAX_RANGES];
 } isagus;
+
+/* gfx ports (card = gus): a PicoGFX on the PicoGUS's ISA8888, next to it.  For
+   screen = picogfx, or for programs that use it themselves: then it has a bridge
+   of its own, which wide ports and its thread (isa8888_ahead) use. */
+static struct {
+    isa8888_bridge *br = NULL;
+    isa8888_backend be;       /* the share's view for it */
+    isa8888_config cfg;
+    IO_ReadHandleObject rd;
+    IO_WriteHandleObject wr;
+} isagfx;
+/* the card of wide ports */
+static isa8888_bridge *wide_br(void) { return isagfx.br ? isagfx.br : isa.br; }
 
 /* memory = d0000-d3fff: the card's memory, in the guest at the same address.
    One bus access per guest access; the emulator's thread only. */
@@ -670,8 +691,10 @@ static void isa8888_irq_used(void);
 static void isa8888_ahead_drain(void);
 static Bitu isa8888_port_read(Bitu port, Bitu iolen) {
     if (!isa.br) return iolen == 2 ? 0xFFFF : 0xFF;
-    if (isa.ahead_on) isa8888_ahead_drain();
-    isa8888_wide_flush();
+    if (!isagfx.br) {
+        if (isa.ahead_on) isa8888_ahead_drain();
+        isa8888_wide_flush();
+    }
     isa8888_irq_used();
     isa8888_vga_flush();
     if (isapm.on) isa8888_ram_flush();
@@ -708,8 +731,10 @@ static void isa8888_midi_written(bool command) {
 
 static void isa8888_port_write(Bitu port, Bitu val, Bitu iolen) {
     if (!isa.br) return;
-    if (isa.ahead_on) { isa.ahead->put((unsigned)port, 1, (uint32_t)(val & 0xFFu)); return; }
-    isa8888_wide_flush();
+    if (!isagfx.br) {
+        if (isa.ahead_on) { isa.ahead->put((unsigned)port, 1, (uint32_t)(val & 0xFFu)); return; }
+        isa8888_wide_flush();
+    }
     isa8888_irq_used();
     isa8888_vga_flush();
     if (isapm.on) isa8888_ram_flush();
@@ -724,15 +749,17 @@ static void isa8888_port_write(Bitu port, Bitu val, Bitu iolen) {
 /* wide ports (generic): 16-bit and 32-bit writes wait here and go to the card in
    one driver call, before anything else reaches it and at the latest at the next
    1 ms tick.  Without PORT_BATCH in the driver each is a call of its own. */
+static const isa8888_backend &wide_be(void) { return isagfx.br ? isagfx.be : isa.be; }
+static Bitu isa8888_gfx_read(Bitu port, Bitu iolen);
 static void isa8888_wide_send(void *, const isa8888_port_op *ops, unsigned n) {
     isa.posts += n;
     ++isa.post_calls;
-    if (isa8888_port_write_batch(isa.br, ops, n)) return;
+    if (isa8888_port_write_batch(wide_br(), ops, n)) return;
     isa.post_calls += n - 1u;
     for (unsigned i = 0; i < n; i++) {
         const isa8888_port_op &o = ops[i];
-        if (o.width == 4 ? isa8888_port_write32(isa.br, o.port, o.value) : isa8888_port_write16(isa.br, o.port, (uint16_t)o.value)) continue;
-        for (unsigned k = 0; k < o.width; k++) isa8888_io_write(isa.br, (uint16_t)(o.port + k), (uint8_t)(o.value >> (8u * k)));
+        if (o.width == 4 ? isa8888_port_write32(wide_br(), o.port, o.value) : isa8888_port_write16(wide_br(), o.port, (uint16_t)o.value)) continue;
+        for (unsigned k = 0; k < o.width; k++) isa8888_io_write(wide_br(), (uint16_t)(o.port + k), (uint8_t)(o.value >> (8u * k)));
     }
 }
 
@@ -740,7 +767,7 @@ static void isa8888_wide_flush(void) {
     const unsigned n = isa.post_n;
     if (!n) return;
     isa.post_n = 0;
-    if (isa.br) isa8888_wide_send(NULL, isa.post, n);
+    if (wide_br()) isa8888_wide_send(NULL, isa.post, n);
 }
 
 /* The same, but the guest goes on meanwhile (isa8888_ahead).  A program that
@@ -750,8 +777,8 @@ static void isa8888_wide_flush(void) {
    the line, for a bit of a status port: bits, bad bits << 8, port << 16.  A
    32-bit read there does not wait: the writes in line, bit 31 = being dropped.
    Only this thread touches the bridge while the line is not empty. */
-static void isa8888_ahead_byte(void *, unsigned port, unsigned v) { isa8888_io_write(isa.br, (uint16_t)port, (uint8_t)v); }
-static unsigned isa8888_ahead_look(void *, unsigned port) { return isa8888_io_read(isa.br, (uint16_t)port); }
+static void isa8888_ahead_byte(void *, unsigned port, unsigned v) { isa8888_io_write(wide_br(), (uint16_t)port, (uint8_t)v); }
+static unsigned isa8888_ahead_look(void *, unsigned port) { return isa8888_io_read(wide_br(), (uint16_t)port); }
 static void isa8888_ahead_begin(void *) { if (!isa.sim) isa8888_win32_thread_high(); }
 static void isa8888_ahead_say(void) {
     std::vector<std::pair<int, std::string> > lines;
@@ -765,9 +792,25 @@ static void isa8888_ahead_drain(void) {
     isa.ahead->drain();
     isa8888_ahead_say();
 }
+/* A program that asks again and again how much is in line only waits.  Its time
+   goes on then, but nothing is emulated: DOSBox-X catches up with what it is
+   late with, or sleeps, where it was at full load, and the sound got gaps. */
+static void isa8888_ahead_rest(uint32_t n) {
+    const uint32_t at = isa.ahead->written();
+    const bool again = at == isa.ahead_asked;
+    isa.ahead_asked = at;
+    if (!again || !n || (n >> 31)) return;
+    const cpu_cycles_count_t cyc = (cpu_cycles_count_t)(CPU_CycleMax / 4); /* 0.25 ms */
+    CPU_Cycles -= cyc;
+    CPU_IODelayRemoved += cyc;
+}
 static Bitu isa8888_ahead_ask(Bitu port, Bitu iolen) {
-    if (isa.br && iolen == 4 && isa.ahead_on && port + 3u == isa.wide_last) return isa.ahead->state();
-    if (isa.br && iolen == 2 && port + 1u == isa.wide_last && !isa.trace_io && !isamem.on) {
+    if (wide_br() && iolen == 4 && isa.ahead_on && port + 3u == isa.wide_last) {
+        const uint32_t n = isa.ahead->state();
+        isa8888_ahead_rest(n);
+        return n;
+    }
+    if (wide_br() && iolen == 2 && port + 1u == isa.wide_last && !isa.trace_io && !isamem.on) {
         if (!isa.ahead) {
             const isa8888_ahead::calls c = { isa8888_wide_send, isa8888_ahead_byte, isa8888_ahead_look, isa8888_ahead_begin, NULL };
             isa.ahead = new isa8888_ahead;
@@ -783,21 +826,21 @@ static Bitu isa8888_ahead_ask(Bitu port, Bitu iolen) {
         }
     }
     Bitu v = 0;
-    for (Bitu i = 0; i < iolen; i++) v |= (isa8888_port_read(port + i, 1) & 0xFFu) << (8u * i);
+    for (Bitu i = 0; i < iolen; i++) v |= ((isagfx.br ? isa8888_gfx_read : isa8888_port_read)(port + i, 1) & 0xFFu) << (8u * i);
     return v;
 }
 
 /* What does not fit in one bus access goes as smaller ones, lowest port first. */
 static void isa8888_wide_write(Bitu port, Bitu val, Bitu iolen) {
-    if (!isa.br) return;
+    if (!wide_br()) return;
     const bool in = port + iolen - 1u <= isa.wide_last;
     if (in && !isa.trace_io) {
         if (isa.ahead_on && iolen == 4 && port + 3u == isa.wide_last) {
-            if (isa8888_owns_port(isa.br, (uint16_t)(val >> 16))) isa.ahead->wait_for((unsigned)(val >> 16) & 0xFFFFu, (unsigned)val & 0xFFu, (unsigned)(val >> 8) & 0xFFu);
+            if (isa8888_owns_port(wide_br(), (uint16_t)(val >> 16))) isa.ahead->wait_for((unsigned)(val >> 16) & 0xFFFFu, (unsigned)val & 0xFFu, (unsigned)(val >> 8) & 0xFFu);
             return;
         }
         isa8888_irq_used();
-        if (!(port & (iolen - 1u)) && (iolen == 4 ? isa.be.port_write32 != NULL : isa.be.port_write16 != NULL)) {
+        if (!(port & (iolen - 1u)) && (iolen == 4 ? wide_be().port_write32 != NULL : wide_be().port_write16 != NULL)) {
             if (isa.ahead_on) { isa.ahead->put((unsigned)port, (unsigned)iolen, (uint32_t)val); return; }
             isa8888_port_op &o = isa.post[isa.post_n++];
             o.port = (uint16_t)port;
@@ -814,6 +857,26 @@ static void isa8888_wide_write(Bitu port, Bitu val, Bitu iolen) {
         }
     }
     for (Bitu i = 0; i < iolen; i++) io_writehandlers[0][port + i](port + i, (val >> (8u * i)) & 0xFFu, 1);
+}
+
+/* the PicoGFX's ports next to a PicoGUS */
+static Bitu isa8888_gfx_read(Bitu port, Bitu /*iolen*/) {
+    if (!isagfx.br) return 0xFF;
+    if (isa.ahead_on) isa8888_ahead_drain();
+    isa8888_wide_flush();
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "GFX in  %03X ...", (unsigned)port); trace_line(m, false); }
+    const Bitu v = isa8888_io_read(isagfx.br, (uint16_t)port);
+    if (isa.trace_io) { sprintf(m, "GFX in  %03X = %02X", (unsigned)port, (unsigned)v); trace_line(m, false); }
+    return v;
+}
+static void isa8888_gfx_write(Bitu port, Bitu val, Bitu /*iolen*/) {
+    if (!isagfx.br) return;
+    if (isa.ahead_on) { isa.ahead->put((unsigned)port, 1, (uint32_t)(val & 0xFFu)); return; }
+    isa8888_wide_flush();
+    char m[64];
+    if (isa.trace_io) { sprintf(m, "GFX out %03X = %02X ...", (unsigned)port, (unsigned)val & 0xFFu); trace_line(m, false); }
+    isa8888_io_write(isagfx.br, (uint16_t)port, (uint8_t)val);
 }
 
 static Bitu isa8888_net_read(Bitu port, Bitu iolen) {
@@ -1841,7 +1904,8 @@ static void isa8888_tick_handler(void) {
     if (!isa.br) return;
     if (isa.ahead_on) {
         isa8888_ahead_say();
-        if (isa.ahead->busy()) return; /* the bridge is that thread's; card = generic needs no tick */
+        /* the bridge is that thread's now; card = generic needs no tick, and the PicoGFX next to a PicoGUS none either */
+        if (!isagfx.br && isa.ahead->busy()) return;
     }
     isa8888_wide_flush();
     sim_guest_watch();
@@ -1886,7 +1950,8 @@ static void isa8888_tick_handler(void) {
     isa8888_gus_hook_dma();
     if (isagus.br) isa8888_tick(isagus.br);
     if (isavid.br) isa8888_tick(isavid.br);
-    if (!isa.dead_reported && (isa8888_is_dead(isa.br) || (isagus.br && isa8888_is_dead(isagus.br)))) {
+    if (!isa.dead_reported && (isa8888_is_dead(isa.br) || (isagus.br && isa8888_is_dead(isagus.br)) ||
+                               (isagfx.br && !(isa.ahead_on && isa.ahead->busy()) && isa8888_is_dead(isagfx.br)))) {
         isa.dead_reported = true;
         LOG_MSG("ISA8888: bridge disabled. Close DOSBox-X and reboot before using the card again.");
     }
@@ -1914,6 +1979,8 @@ static void isa8888_stop(void) {
     isa8888_irq_unhook();
     isanet.rd.Uninstall();
     isanet.wr.Uninstall();
+    isagfx.rd.Uninstall();
+    isagfx.wr.Uninstall();
     isa8888_mem_stop();
     for (int i = 0; i < ISA8888_MAX_RANGES; i++) {
         isavid.rd[i].Uninstall();
@@ -2006,6 +2073,14 @@ static void isa8888_close_bridge(void) {
     isa8888_wide_flush();
     if (isa.posts) LOG_MSG("ISA8888: wide ports: %llu writes in %llu driver calls", isa.posts, isa.post_calls);
     isa.posts = isa.post_calls = 0;
+    if (isagfx.br) {
+        isa8888_stats st;
+        isa8888_get_stats(isagfx.br, &st);
+        LOG_MSG("ISA8888: PicoGFX: %llu port reads, %llu port writes, slowest %u us",
+                (unsigned long long)st.port_reads, (unsigned long long)st.port_writes, (unsigned)st.io_us_max);
+        isa8888_destroy(isagfx.br);
+        isagfx.br = NULL;
+    }
     isa8888_irq_close(); /* before the driver's handle goes */
     if (isamem.on) {
         isa8888_vga_flush();
@@ -2183,7 +2258,7 @@ static void isa8888_close_bridge(void) {
     if (isa.share) {
         isa8888_share_stats hs;
         isa8888_share_get_stats(isa.share, &hs);
-        LOG_MSG("ISA8888: one ISA8888 for the PicoGUS and the floppy: %u PicoGUS DMA uploads and %u floppy DMA transfers in turn; "
+        LOG_MSG("ISA8888: one ISA8888 for the PicoGUS and the cards next to it: %u PicoGUS DMA uploads and %u floppy DMA transfers in turn; "
                 "%u uploads waited for the floppy (%llu ms in all, longest %u ms), %u floppy accesses waited for an upload; "
                 "%u PicoGUS accesses while the floppy's DMA ran (%u spaced out), %u FDC status reads added before DMA%s",
                 (unsigned)hs.card_turns, (unsigned)hs.fdc_turns, (unsigned)hs.card_waits, (unsigned long long)hs.card_wait_ms,
@@ -2192,6 +2267,9 @@ static void isa8888_close_bridge(void) {
         if (hs.net_accesses)
             LOG_MSG("ISA8888: the network or video card on the same ISA8888: %u accesses, %u of them while the floppy's DMA ran, %u waited for a PicoGUS upload",
                     (unsigned)hs.net_accesses, (unsigned)hs.net_during_fdc, (unsigned)hs.net_waits);
+        if (hs.gfx_calls)
+            LOG_MSG("ISA8888: the PicoGFX on the same ISA8888: %u driver calls, %u of them while the floppy's DMA ran, %u waited for a PicoGUS upload (longest %u ms), %u let the other cards go first",
+                    (unsigned)hs.gfx_calls, (unsigned)hs.gfx_during_fdc, (unsigned)hs.gfx_waits, (unsigned)hs.gfx_wait_max_ms, (unsigned)hs.gfx_yields);
         isa8888_share_close(isa.share);
         isa.share = NULL;
         delete isa.share_mx;
@@ -2361,8 +2439,22 @@ static bool isa8888_start_floppy_too(Section_prop *section, int kind, const std:
     return false;
 }
 
-static void share_lock(void *m) { ((std::mutex *)m)->lock(); }
-static void share_unlock(void *m) { ((std::mutex *)m)->unlock(); }
+static void share_lock(void *m) {
+    isa_share_mutex *x = (isa_share_mutex *)m;
+    ++x->wanted;
+    x->m.lock();
+    --x->wanted;
+}
+static void share_unlock(void *m) { ((isa_share_mutex *)m)->m.unlock(); }
+/* the PicoGFX's side: after everyone who waits, but not for longer than 2 ms */
+static void share_lock_low(void *m) {
+    isa_share_mutex *x = (isa_share_mutex *)m;
+    if (x->wanted.load()) {
+        const std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+        while (x->wanted.load() && std::chrono::steady_clock::now() - from < std::chrono::milliseconds(2)) std::this_thread::yield();
+    }
+    x->m.lock();
+}
 
 /* ---- backend = sim, card = gus ---- */
 
@@ -2444,9 +2536,10 @@ static bool isa8888_share_start(Section_prop *section, isa8888_backend *card, ui
     }
     memset(&o, 0, sizeof(o));
     o.fdc_base = (uint16_t)base;
-    o.lock_ctx = isa.share_mx = new std::mutex;
+    o.lock_ctx = isa.share_mx = new isa_share_mutex;
     o.lock = share_lock;
     o.unlock = share_unlock;
+    o.lock_low = share_lock_low;
     if (isa8888_share_open(&isa.share, &isa.be, &o, card, &side, err, sizeof(err)) != 0) {
         if (floppy) ISA8888_FDC_Refuse(err);
         else LOG_MSG("ISA8888: %s", err);
@@ -2536,6 +2629,39 @@ static void isa8888_video_start(Section_prop *section, uint16_t alias, const isa
     }
     if (isavga.no_bios) isa8888_vga_take();
     LOG_MSG("ISA8888: video card on the same ISA8888: guest ports 3B0-3DF -> real %04X-%04X", (unsigned)alias + 0x7B0u, (unsigned)alias + 0x7DFu);
+}
+
+/* gfx ports, before the share: one range of 16, its window open (a config read,
+   so before any other access).  false = no PicoGFX, the reason is in the log. */
+static bool isa8888_gfx_check(Section_prop *section, uint16_t alias) {
+    std::string values;
+    isa8888_config_defaults(&isagfx.cfg, ISA8888_CARD_GENERIC);
+    isagfx.cfg.irq = isagfx.cfg.dma = -1;
+    if (isa8888_config_parse_ports(&isagfx.cfg, section->Get_string("gfx ports"), alias) != 0 || isagfx.cfg.n_ranges != 1 ||
+        isagfx.cfg.ranges[0].guest_last - isagfx.cfg.ranges[0].guest_first != 15) {
+        LOG_MSG("ISA8888: gfx ports: it takes the PicoGFX's 16 ports, such as 2a0-2af:86a0. No PicoGFX.");
+        return false;
+    }
+    if (!isa.sim && !ISA8888_WindowOpen(&isa.be, isagfx.cfg.ranges[0].host_first, 16, &values)) {
+        LOG_MSG("ISA8888: the PicoGFX's window %04X is not open (%s): set all the cards up once this boot (it8888ctl setup). No PicoGFX.",
+                (unsigned)isagfx.cfg.ranges[0].host_first, values.c_str());
+        return false;
+    }
+    return true;
+}
+/* for programs that use the card themselves, after isa8888_share_start */
+static bool isa8888_gfx_start(const isa8888_host &host) {
+    const isa8888_port_range &r = isagfx.cfg.ranges[0];
+    trace_line("creating the PicoGFX's bridge");
+    isagfx.br = isa8888_create(&isagfx.cfg, &isagfx.be, &host);
+    if (isagfx.br == NULL) {
+        LOG_MSG("ISA8888: could not create the PicoGFX's bridge");
+        return false;
+    }
+    isagfx.rd.Install(r.guest_first, isa8888_gfx_read, IO_MB, 16);
+    isagfx.wr.Install(r.guest_first, isa8888_gfx_write, IO_MB, 16);
+    LOG_MSG("ISA8888: PicoGFX on the same ISA8888: guest ports %03X-%03X -> real %04X-%04X", r.guest_first, r.guest_last, r.host_first, r.host_first + 15u);
+    return true;
 }
 
 /* gus = true with card = sb, before the Sound Blaster's bridge is made: checks
@@ -2995,7 +3121,15 @@ static void isa8888_start(Section *sec) {
         LOG_MSG("ISA8888: video card not used: %s. DOSBox-X's own video stays.", vga_why.c_str());
         video = false;
     }
-    const bool shared = (share || video) && isa8888_share_start(section, &be, alias, share);
+    bool gfx = *section->Get_string("gfx ports") != 0;
+    if (gfx && kind != ISA8888_CARD_GUS) {
+        LOG_MSG("ISA8888: gfx ports is for card = gus: a PicoGFX next to the PicoGUS (alone: card = generic). Not used.");
+        gfx = false;
+    }
+    if (gfx) gfx = isa8888_gfx_check(section, alias);
+    const bool shared = (share || video || gfx) && isa8888_share_start(section, &be, alias, share);
+    gfx = gfx && shared;
+    if (gfx) isa8888_share_gfx(isa.share, &isagfx.be);
     bool two_sound = section->Get_bool("gus");
     if (two_sound && kind != ISA8888_CARD_SB) {
         LOG_MSG("ISA8888: gus = true is for card = sb: a GUS next to the Sound Blaster. Not used.");
@@ -3037,7 +3171,7 @@ static void isa8888_start(Section *sec) {
     for (int i = 0; i < isa.cfg.n_ranges; i++) {
         const isa8888_port_range &r = isa.cfg.ranges[i];
         const Bitu count = (Bitu)(r.guest_last - r.guest_first) + 1u;
-        if (kind != ISA8888_CARD_VGA && !screen) { /* vga: when its BIOS starts; screen: not for the guest */
+        if (kind != ISA8888_CARD_VGA && (!screen || kind != ISA8888_CARD_GENERIC)) { /* vga: when its BIOS starts; screen: not for the guest */
             isa.rd[i].Install(r.guest_first, isa8888_port_read, iomask, count);
             isa.wr[i].Install(r.guest_first, isa8888_port_write, iomask, count);
         }
@@ -3045,27 +3179,30 @@ static void isa8888_start(Section *sec) {
                 r.guest_first, r.guest_last, r.host_first, (unsigned)(r.host_first + count - 1));
     }
     if (screen) {
-        if (kind != ISA8888_CARD_GENERIC || isa.cfg.ranges[0].guest_last - isa.cfg.ranges[0].guest_first != 15)
-            LOG_MSG("ISA8888: screen = picogfx not used: it takes card = generic and its 16 ports, such as 2a0-2af:86a0");
+        if (gfx) isa8888_picogfx_start(&isagfx.be, isagfx.cfg.ranges[0].host_first, screen_is == "record", section->Get_string("screen file"),
+                                       section->Get_string("screen try"));
+        else if (kind != ISA8888_CARD_GENERIC || isa.cfg.ranges[0].guest_last - isa.cfg.ranges[0].guest_first != 15)
+            LOG_MSG("ISA8888: screen = picogfx not used: it takes card = generic with its 16 ports, such as 2a0-2af:86a0, or card = gus with gfx ports");
         else isa8888_picogfx_start(&isa.be, isa.cfg.ranges[0].host_first, screen_is == "record", section->Get_string("screen file"),
                                    section->Get_string("screen try"));
     }
+    if (gfx && !screen) gfx = isa8888_gfx_start(host);
     const std::string wide = section->Get_string("wide ports");
     if (!wide.empty() && !screen) {
         unsigned a = 0, b = 0;
         char tail = 0;
-        if (kind != ISA8888_CARD_GENERIC || sscanf(wide.c_str(), "%x-%x%c", &a, &b, &tail) != 2 || b <= a || b > 0xFFFFu ||
-            !isa8888_owns_port(isa.br, (uint16_t)a) || !isa8888_owns_port(isa.br, (uint16_t)b)) {
-            LOG_MSG("ISA8888: wide ports = %s not used: it takes card = generic and one range inside ports", wide.c_str());
+        if ((kind != ISA8888_CARD_GENERIC && !gfx) || sscanf(wide.c_str(), "%x-%x%c", &a, &b, &tail) != 2 || b <= a || b > 0xFFFFu ||
+            !isa8888_owns_port(wide_br(), (uint16_t)a) || !isa8888_owns_port(wide_br(), (uint16_t)b)) {
+            LOG_MSG("ISA8888: wide ports = %s not used: it takes one range inside ports with card = generic, or inside gfx ports with card = gus", wide.c_str());
         } else {
             isa.wide_last = b;
             isa.wide.Install(a, isa8888_wide_write, IO_MW | IO_MD, b - a + 1u);
-            if (b - a >= 7u && (b & 3u) == 3u && isa.be.port_write32 && isa.cfg.irq < 0 && isa.cfg.dma < 0 && !isa8888_owns_port(isa.br, 0x330) && !hw_irq && !shared && !two_sound) {
+            if (b - a >= 7u && (b & 3u) == 3u && wide_be().port_write32 && (gfx || (isa.cfg.irq < 0 && isa.cfg.dma < 0 && !isa8888_owns_port(isa.br, 0x330) && !hw_irq && !shared && !two_sound))) {
                 isa.ahead_rd[0].Install(b - 1u, isa8888_ahead_ask, IO_MW, 1);
                 isa.ahead_rd[1].Install(b - 3u, isa8888_ahead_ask, IO_MD, 1);
             }
             LOG_MSG("ISA8888: guest ports %03X-%03X take 16-bit and 32-bit writes in one access%s", a, b,
-                    isa.be.port_batch ? ", many to a driver call" : "");
+                    wide_be().port_batch ? ", many to a driver call" : "");
         }
     }
     if (kind == ISA8888_CARD_VGA && isavga.no_bios) isa8888_vga_take();
@@ -3091,7 +3228,7 @@ static void isa8888_start(Section *sec) {
     if (two_sound) isa8888_gus_start(section, host);
     if (section->Get_bool("net")) {
         if (shared) isa8888_net_start(section, alias, host);
-        else LOG_MSG("ISA8888: net = true needs card=gus with floppy = true or video = true, and all of them on one ISA8888. No network card.");
+        else LOG_MSG("ISA8888: net = true needs card=gus with floppy = true, video = true or gfx ports, and all of them on one ISA8888. No network card.");
     }
     if (hw_irq && wired) { /* all the bridges are there now */
         if (!isa8888_irq_run()) {
@@ -3217,16 +3354,21 @@ void ISA8888_AddConfigSection(void) {
                       "sb: base-base+f, no AdLib: DOSBox-X's own OPL keeps 388h).");
 
     Pstring = secprop->Add_string("wide ports", Property::Changeable::OnlyAtStart, "");
-    Pstring->Set_help("card = generic: one range inside 'ports', hex, e.g. 2a8-2af, where a 16-bit or 32-bit write goes\n"
+    Pstring->Set_help("card = generic: one range inside 'ports' (or 'gfx ports'), hex, e.g. 2a8-2af, where a 16-bit or 32-bit write goes\n"
                       "to the bus as one access. The IT8888 makes byte cycles of it for an 8-bit card, lowest port\n"
                       "first, so it is only for a card where all these ports take the next byte of the same data, such\n"
                       "as PicoGFX. Two or four bytes then cost little more than one, and writes in a row go to the driver\n"
                       "together. Empty = byte by byte.");
 
+    Pstring = secprop->Add_string("gfx ports", Property::Changeable::OnlyAtStart, "");
+    Pstring->Set_help("card = gus: the 16 ports of a PicoGFX on the same ISA8888 (a backplane), hex, 2a0-2af:86a0. With\n"
+                      "screen = picogfx it shows the game while the PicoGUS plays its sound; without, programs use it\n"
+                      "themselves (set wide ports too). Pictures wait for the sound card. Empty = none.");
+
     const char *screens[] = { "", "picogfx", "record", 0 };
     Pstring = secprop->Add_string("screen", Property::Changeable::OnlyAtStart, "");
     Pstring->Set_values(screens);
-    Pstring->Set_help("picogfx: card = generic is a PicoGFX (PicoGUS firmware build 8, Pico Plus 2 firmware v0.8), and\n"
+    Pstring->Set_help("picogfx: card = generic, or gfx ports, is a PicoGFX (PicoGUS firmware build 8, Pico Plus 2 v0.8), and\n"
                       "whatever the DOS program shows is on its monitor too, in 256 colors at 320 pixels a line. The\n"
                       "guest does not see the card's ports then. record: only keep the pictures in screen file, the\n"
                       "card is not used. Empty = off.");

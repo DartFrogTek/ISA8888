@@ -30,6 +30,7 @@ $tests = @(
     @{ Name = "test_setup"; Src = @("tests/test_setup.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
     @{ Name = "test_find"; Src = @("tests/test_find.c", "cards/isa8888_find.c", "cards/isa8888_mem.c", "cards/isa8888_gf1.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
     @{ Name = "test_pnp"; Src = @("tests/test_pnp.c", "cards/isa8888_pnp.c", "cards/isa8888_find.c", "cards/isa8888_mem.c", "cards/isa8888_gf1.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
+    @{ Name = "test_ortec"; Src = @("tests/test_ortec.c", "cards/isa8888_ortec.c", "cards/isa8888_pnp.c", "cards/isa8888_find.c", "cards/isa8888_mem.c", "cards/isa8888_gf1.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
     @{ Name = "test_scsi"; Src = @("tests/test_scsi.c", "cards/isa8888_scsi.c"); Inc = @() },
     @{ Name = "test_scsi_disk"; Src = @("tests/test_scsi_disk.c", "cards/isa8888_scsi_disk.c", "cards/isa8888_scsi.c"); Inc = @() },
     @{ Name = "test_ide"; Src = @("tests/test_ide.c", "cards/isa8888_ide.c"); Inc = @() },
@@ -41,6 +42,7 @@ $tests = @(
     @{ Name = "test_irqwire"; Src = @("tests/test_irqwire.c"); Inc = @() },
     @{ Name = "test_recover"; Src = @("tests/test_recover.c", "hw/recover.c"); Inc = @() },
     @{ Name = "test_dosfront"; Src = @("tests/test_dosfront.c", "cards/isa8888_dosfront.c", "cards/isa8888_bridge.c", "hw/vdma8237.c"); Inc = @() },
+    @{ Name = "test_dosfront_d16"; Src = @("tests/test_dosfront_d16.c", "cards/isa8888_dosfront.c", "cards/isa8888_bridge.c", "hw/vdma8237.c"); Inc = @("cards") },
     @{ Name = "test_dosfront_pair"; Src = @("tests/test_dosfront_pair.c", "cards/isa8888_dosfront.c", "cards/isa8888_pair.c", "cards/isa8888_bridge.c", "hw/vdma8237.c", "backends/sim/isa8888_pair_sim.c", "backends/sim/isa8888_backend_sim.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @("cards") }
 )
 

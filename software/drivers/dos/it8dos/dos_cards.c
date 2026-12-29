@@ -30,6 +30,7 @@
 #include "../../../core/cards/isa8888_find.c"
 #include "../../../core/cards/isa8888_gf1.h"
 #include "../../../core/cards/isa8888_pnp.c"
+#include "../../../core/cards/isa8888_ortec.c"
 #include "../../../core/cards/isa8888_floppy.c"
 #include "../../../core/cards/isa8888_fdcgus.c"
 #include "../../../core/cards/isa8888_ne2k.c"
@@ -408,10 +409,11 @@ static void print_found(const isa8888_found *f) {
                               f->sb_cfg == ISA8888_SB_CFG_FIXED ? ": not right for the bridge, and it did not take new ones" : "");
   if (f->ne2k) say("  NE2000 at 300h (reads %02X)", f->ne2k_cr);
   if (f->picomem) say("  PicoMEM at 2A0h");
+  if (f->pgfx) say("  PicoGFX at 2A0h (version %u)", f->pgfx_ver);
   if (f->video)
     say("  video card: %s%s", f->video == ISA8888_VIDEO_VGA ? "VGA" : f->video == ISA8888_VIDEO_COLOR ? "CGA type" : "MDA or Hercules type",
         f->video_woken ? " (switched on now)" : "");
-  if (!f->fdc && !f->pgus && !f->gus && !f->sb && !f->ne2k && !f->picomem && !f->video)
+  if (!f->fdc && !f->pgus && !f->gus && !f->sb && !f->ne2k && !f->picomem && !f->pgfx && !f->video)
     say("  none");
 }
 
@@ -652,7 +654,8 @@ static void test_ne2k(void) {
 }
 
 static void usage(void) {
-  puts("it8dos test [disk=360k|360k-250|320k|320k-250|1200k] [sha=<first digits>] [out=<file>] [skip=fdc,gus,ne2k] [log=<file>] [sum=<file>]");
+  puts("it8dos test [disk=360k|360k-250|320k|320k-250|1200k] [sha=<first digits>] [out=<file>] [skip=fdc,gus,ne2k] [ortec=c000|d000] [log=<file>] [sum=<file>]");
+  puts("  ortec=: an Ortec card is fitted, with its memory there (its jumper); also for it8dos cards");
 }
 
 /* fd8888 (fd8888.c) has the floppy controller and answers this BIOS call */
@@ -673,7 +676,7 @@ int it8_cmd_cards(int argc, char **argv) {
   static isa8888_pnp pnp;
   static char hex[65];
   isa8888_svc_stats st;
-  u32 us;
+  u32 us, ortec = 0;
   int stopped, gus_ok, ne_ok;
 
   for (i = 2; i < argc; ++i) {
@@ -682,6 +685,7 @@ int it8_cmd_cards(int argc, char **argv) {
     if (!strcmp(argv[i], "pgus") && !testing) continue;   /* needed until 2026-12-26 */
     else if (!strcmp(argv[i], "vga")) vga = 1;           /* port 102h in place of the Plug and Play port */
     else if (!strcmp(argv[i], "scsi")) scsi = 1;         /* a SCSI card's wake-up port in place of the PicoGUS's own and the IDE ports */
+    else if (listing && v && !strncmp(argv[i], "ortec=", 6) && (ortec = isa8888_ortec_mem(v)) != 0) continue;   /* the user names it */
     else if (v && *v && !strncmp(argv[i], "log=", 4)) log = v;
     else if (testing && v && !strncmp(argv[i], "disk=", 5) && isa8888_fdc_geometry_by_name(v)) geom = v;
     else if (testing && v && *v && strlen(v) <= 64 && !strncmp(argv[i], "sha=", 4)) want_sha = v;
@@ -730,12 +734,25 @@ int it8_cmd_cards(int argc, char **argv) {
     goto done;
   }
   note("asking every card port");
-  if (isa8888_find_cards(B, it8_alias, opened, &f) ||
+  if (isa8888_find_cards(B, it8_alias, opened, &f)) {
+    result("cards that answer", "FAIL", "a card access was slow");
+  } else if (ortec && (i = isa8888_ortec_declare(&f, ortec)) != ISA8888_ORTEC_OK) {
+    print_found(&f);
+    result("Ortec card", "FAIL", i == ISA8888_ORTEC_PORTS_TAKEN ? "the card above at 2A0h has its ports 2A0h-2A2h too: take one of the two out"
+                                                               : "the BIOS of another card is inside its memory: take one of the two out");
+  } else if (
       ((opened & ISA8888_OPEN_PNP) && isa8888_pnp_setup(B, it8_alias, &f, &pnp)) || isa8888_sb16_config(B, it8_alias, &f)) {
     result("cards that answer", "FAIL", "a card access was slow");
   } else {
     print_pnp(&pnp);
     print_found(&f);
+    if (f.ortec) {
+      say("  Ortec card, as you said, not looked for: ports 292h-2A2h (%04X-%04X)", isa8888_setup_port(it8_alias, ISA8888_ORTEC_PORT),
+          isa8888_setup_port(it8_alias, ISA8888_ORTEC_PORT_LAST));
+      say("    its memory at %05lXh: DOS has no card memory through the ISA8888 yet", (unsigned long)f.ortec);
+      if ((opened & ISA8888_OPEN_PNP) && isa8888_ortec_pnp_clash(&pnp) >= 0)
+        say("    a Plug and Play card was switched on near its ports earlier in this boot: restart with the power off, then this first");
+    }
     /* only the DMA channels of the cards that answer, as `it8888ctl setup` on Windows */
     i = isa8888_found_channels(&f, CARDS_CHANNELS);
     if (i) {

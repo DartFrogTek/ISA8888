@@ -84,7 +84,7 @@ typedef uint64_t u64;
 
 /* ---- the low-memory segment: gus_ldr.asm ---- */
 
-#define P16_MAX   12u                 /* also in gus16.c */
+#include "gus_low.h"
 typedef struct gus_status {
   u32 version;
   u8 stopped, irq, dma, qpi;
@@ -120,7 +120,7 @@ typedef struct gus_status {
   u32 sb_starts, sb_card, sb_timed, sb_pauses, sb_away; /* sounds; their interrupts, by the card and by the clock; pauses for the floppy, the longest in ms */
   u32 m_starts;
   u8 irq2, dma2;                /* the GUS's next to that Sound Blaster, 0 = there is none */
-  u16 pad4;
+  u8 dma16, pad4;               /* the Sound Blaster's 16-bit channel for games, 0 = the 8-bit one */
   char last[80];                /* the last warning */
   /* for gus16.exe, the way in for programs with a 16-bit DOS extender */
   u32 p16_call;                 /* the real-mode address to call for an access, as QPI does; 0 = none */
@@ -129,6 +129,8 @@ typedef struct gus_status {
   u16 pad5;
   u32 p16_ports, p16_popfs;     /* its counts; the accesses are in rm_ports too */
   u32 dma_at;                         /* the memory for the card's DMA */
+  u32 sb_ff;                          /* looks at the card's interrupt that gave FFh */
+  u32 sb_w16, sb_ch5, sb_switch;      /* 16-bit sounds; over the card's DMA 5; changes of the channel */
 } gus_status;
 
 typedef char status_fits[sizeof(gus_status) <= 512u ? 1 : -1];
@@ -500,6 +502,19 @@ static int took(u32 t0, u16 where, u8 wr)
   return stopped ? -1 : 0;
 }
 
+/* A Sound Blaster 16's mixer wants a moment between the register's number and
+   its data (Linux's sb_mixer.c waits 10 us each time). */
+#define MIX_US 10u
+static u32 mix_at;                    /* the number was written then, | 1; 0 = long ago */
+static void mix_wait(u16 port)
+{
+  if (!mix_at || port != (u16)(alias + 0x225u))
+    return;
+  while (now32() - mix_at < MIX_US) {
+  }
+  mix_at = 0;
+}
+
 /* Before each access.  Everything here runs with interrupts off. */
 static int may(void)
 {
@@ -518,6 +533,7 @@ static int p_r8(void *c, uint16_t port, uint8_t *v)
   (void)c;
   if (!may())
     return -1;
+  mix_wait(port);
   t = now32();
   *v = hw_in8(port);
   return took(t, port, 0);
@@ -528,8 +544,11 @@ static int p_w8(void *c, uint16_t port, uint8_t v)
   (void)c;
   if (!may())
     return -1;
+  mix_wait(port);
   t = now32();
   hw_out8(port, v);
+  if (port == (u16)(alias + 0x224u))
+    mix_at = now32() | 1u;
   return took(t, port, 1);
 }
 static int p_r16(void *c, uint16_t port, uint16_t *v)
@@ -2088,6 +2107,10 @@ static void copy_stats(void)
     o->sb_pauses = s.sb_ring_pauses;
     o->sb_away = s.sb_ring_away_ms_max;
     o->sb_held = (u16)s.sb_ring_held;
+    o->sb_w16 = s.sb16_w16_starts;
+    o->sb_ch5 = s.sb16_ch5_starts;
+    o->sb_ff = s.sb_mixer_ff;
+    o->sb_switch = s.sb16_ch_switches;
   }
   if (is_sb && is_gus)
     isa8888_get_stats(isa8888_dosfront_bridge2(front), &s);
@@ -2190,11 +2213,11 @@ static void say_ports(const gus_status *s)
       (s->has & ISA8888_PGUS_JOY) ? "  joystick at 201h\n" : "");
 }
 
-/* What games look for.  D and H are the same channel: the card sends 16-bit
-   sound over the 8-bit one. */
-static void say_blaster(unsigned irq, unsigned dma, unsigned major)
+/* What games look for.  Without /dma16, D and H are the same channel: the card
+   sends 16-bit sound over the 8-bit one. */
+static void say_blaster(unsigned irq, unsigned dma, unsigned major, unsigned dma16)
 {
-  say("SET BLASTER=A220 I%u D%u%s T%u\n", irq, dma, major < 4u ? "" : dma == 1u ? " H1" : " H3",
+  say("SET BLASTER=A220 I%u D%u%s T%u\n", irq, dma, major < 4u ? "" : dma16 ? " H5" : dma == 1u ? " H1" : " H3",
       major < 2u ? 1u : major == 2u ? 3u : major == 3u ? 4u : 6u);
 }
 static int show_set(void)
@@ -2204,7 +2227,7 @@ static int show_set(void)
     return 1;
   if (!s->sb)
     return s->irq ? 0 : 3;
-  say_blaster(s->irq, s->dma, s->sb);
+  say_blaster(s->irq, s->dma, s->sb, s->dma16);
   return 2;
 }
 
@@ -2235,6 +2258,10 @@ static int show(void)
     say("MIDI interrupts     %u\n", s->f.midi_irqs);
   if (s->sb) {
     say("sounds started      %u, %u block ends told by the card, %u by the clock\n", s->sb_starts, s->sb_card, s->sb_timed);
+    if (s->sb_ff)
+      say("mixer 82h gave FFh  %u times\n", s->sb_ff);
+    if (s->dma16)
+      say("16-bit sounds       %u, %u of them over the card's DMA %u; the channel changed %u times\n", s->sb_w16, s->sb_ch5, s->dma16, s->sb_switch);
     if (s->sb_pauses || s->sb_held)
       say("paused              %u times for the floppy, for %u ms at most; %u sounds waited for it\n", s->sb_pauses, s->sb_away, s->sb_held);
     if (s->irq2)
@@ -2429,7 +2456,7 @@ static int is_set_up(int *open)
 /* ---- what the PicoGUS has in its present mode ---- */
 
 static isa8888_found pg;
-static u8 want_joy, want_sb, want_both;
+static u8 want_joy, want_sb, want_both, want_16;
 
 /* A Sound Blaster at 220h?  With its IRQ and DMA channel, if its mixer says. */
 static int sb_find(void)
@@ -2641,7 +2668,8 @@ static int dma_alloc(void)
   return 1;
 }
 
-static const struct { u16 first, n; } dma_ports[] = { { 0x00, 16 }, { 0x81, 3 }, { 0x87, 1 } };
+static const struct { u16 first, n; } dma_ports[] = { { 0x00, 16 }, { 0x81, 3 }, { 0x87, 1 }, { 0x8B, 1 }, { 0xC0, 32 } };
+static unsigned n_dma_ports = 3;      /* 5 with a 16-bit channel */
 
 static int catch_pm(u16 first, u16 n)
 {
@@ -2738,7 +2766,7 @@ static int catch_rm(const isa8888_config *cfg, unsigned n)
         qpi(0x1A09, (u16)k, &r);
       p16_add(cfg->ranges[i].guest_first, (u16)(cfg->ranges[i].guest_last - cfg->ranges[i].guest_first + 1u));
     }
-  for (i = 0; (is_gus || is_sb) && i < sizeof dma_ports / sizeof dma_ports[0]; ++i) {
+  for (i = 0; (is_gus || is_sb) && i < n_dma_ports; ++i) {
     for (k = 0; k < dma_ports[i].n; ++k)
       qpi(0x1A09, (u16)(dma_ports[i].first + k), &r);
     p16_add(dma_ports[i].first, dma_ports[i].n);
@@ -2859,7 +2887,8 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   want_joy = (u8)has_word((const char *)tail + 1, tail[0], "/joy");
   want_sb = (u8)has_word((const char *)tail + 1, tail[0], "/sb");
   want_both = (u8)has_word((const char *)tail + 1, tail[0], "/both");
-  want_sb |= want_both;
+  want_16 = (u8)has_word((const char *)tail + 1, tail[0], "/dma16");
+  want_sb |= want_both | want_16;
   if (tail[0] > 1u && !poll && !want_joy && !want_sb) {
     say("gus8888: a GUS, a Sound Blaster, or a PicoGUS in any mode but USB, on the ISA8888 for games on real DOS\n"
         "  it8dos setup         first, once after the PC was switched on\n"
@@ -2872,6 +2901,7 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
         "  gus8888 /p           load it without the card's real interrupt\n"
         "  gus8888 /joy         load it with the PicoGUS's joystick port\n"
         "  gus8888 /sb          load it for the Sound Blaster, with a GUS next to it\n"
+        "  gus8888 /dma16       the same for a Sound Blaster 16 whose 16-bit sound is to use DMA 5\n"
         "  gus8888 /both        load it for a GUS and a Sound Blaster in the same game\n"
         "  gus8888 /set         the SET BLASTER line, for a batch file\n"
         "To take it out, restart the PC.\n");
@@ -2961,6 +2991,11 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
         say("/both: the PicoGUS must be in GUS mode, next to a Sound Blaster card. it8dos mode gus changes it.\n");
         return 1;
       }
+      if (want_16 && (want_both || pg.sb_major != 4u || lo->st.mode == ISA8888_PGUS_MODE_SB)) {
+        say("/dma16: %s. 16-bit sound goes over the 8-bit channel.\n",
+            want_both ? "not with a GUS in the same game" : "this is no Sound Blaster 16");
+        want_16 = 0;
+      }
       is_gus = want_both;
       if (!sb_settings()) {
         say("The Sound Blaster's DMA channel must be 1 or 3.\n");
@@ -3020,6 +3055,10 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     be.ring_ready = t_ring_ready;
     cfgs[0].irq = irq_sb;
     cfgs[0].dma = dma_sb;
+    if (want_16) {                    /* the card is asked in its mixer first; if it says no, over the 8-bit one */
+      cfgs[0].dma16 = 5;
+      n_dma_ports = 5;
+    }
     cfgs[0].sb_ring = 1;              /* as DOSBox-X's defaults */
     cfgs[0].sb_mixer_restore = 1;
     cfgs[0].sb_clock_steer = 1;
@@ -3094,7 +3133,7 @@ front_end:
   for (cf = cfgs; cf <= cfg; ++cf)
     for (i = 0; i < (unsigned)cf->n_ranges; ++i)
       catch_add(cf->ranges[i].guest_first, (u16)(cf->ranges[i].guest_last - cf->ranges[i].guest_first + 1u));
-  for (i = 0; (is_gus || is_sb) && i < sizeof dma_ports / sizeof dma_ports[0]; ++i)
+  for (i = 0; (is_gus || is_sb) && i < n_dma_ports; ++i)
     catch_add(dma_ports[i].first, dma_ports[i].n);
   catch_add(0x60, 1);
   catch_add(0x40, 4);
@@ -3120,10 +3159,11 @@ front_end:
   dpmi_();
   key_vec0[2] = g_dx;
   key_vec0[3] = g_cx & 0xFFFFu;
-  lo->st.version = 8;
+  lo->st.version = ST_VERSION;
   lo->st.dma_at = dma_phys;
   lo->st.sb = is_sb ? pg.sb_major : 0;
   lo->st.sb_minor = pg.sb_minor;
+  lo->st.dma16 = svc.ch16;            /* 0 = not possible: the log line says why */
   if (is_gus || is_sb) {
     lo->st.irq = irq_card;
     lo->st.dma = dma_card;
@@ -3165,15 +3205,15 @@ front_end:
   else if (is_gus)
     say("The GUS on the ISA8888 is at 240h for games now, IRQ %u, DMA %u.\n", irq_card, dma_card);
   else if (is_sb)
-    say("The Sound Blaster (DSP %u.%02u) on the ISA8888 is at 220h for games now, IRQ %u, DMA %u, with AdLib at 388h.\n",
-        pg.sb_major, pg.sb_minor, irq_card, dma_card);
+    say("The Sound Blaster (DSP %u.%02u) on the ISA8888 is at 220h for games now, IRQ %u, DMA %u%s, with AdLib at 388h.\n",
+        pg.sb_major, pg.sb_minor, irq_card, dma_card, lo->st.dma16 ? " and 5" : "");
   else
     say("The PicoGUS on the ISA8888, in %s mode, is there for games now:\n", isa8888_pgus_mode_name(lo->st.mode));
   say_ports(&lo->st);
   if (!lo->st.qpi)
     say("Real-mode games will not find it: load JEMMEX and JLOAD QPIEMU.DLL first for those.\n");
   if (is_sb && !env_get("BLASTER"))
-    say_blaster(lo->st.irq, lo->st.dma, pg.sb_major);
+    say_blaster(lo->st.irq, lo->st.dma, pg.sb_major, lo->st.dma16);
   if (!is_gus || is_sb) {
     stay(low_lin);
     return 0;

@@ -3,6 +3,7 @@ rem gus8888.exe with Open Watcom (32-bit code behind a 16-bit loader).
 rem   build_watcom.bat          the program for the card
 rem   build_watcom.bat sim      gus8888s.exe, for DOSBox-X with its own GUS at 260h
 setlocal
+if "%WATCOM%"=="" if exist C:\WATCOM\H\stdio.h call "%~dp0..\it8dos\start_watcom_here.bat"
 cd /d "%~dp0"
 
 if "%WATCOM%"=="" (

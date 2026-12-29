@@ -26,6 +26,7 @@
 #   .\dev_gus_doom.ps1 -Net -Slot asm1083 -FloppySlot asm1083  # Doom or -App, with that NE2000 and its packet driver (INT 60h, IRQ 3)
 #   .\dev_gus_doom.ps1 -Video vga -Slot asm1083   # the picture on a video card on the same backplane, sound on the PicoGUS (add -Net, -FloppySlot, -App as above)
 #   .\dev_gus_doom.ps1 -Video cga -NoDoom         # another card type: a SerdaVision is switched to it first (-NoSwitch: leave the card as it is)
+#   .\dev_gus_doom.ps1 -PicoGfx          # the picture on a PicoGFX's own monitor, on the same backplane, sound on the PicoGUS (add -App, -Net, -FloppySlot as above)
 #   .\dev_gus_doom.ps1 -Joy              # with the PicoGUS's joystick port (201h): a gamepad in its own USB socket; Doom asks you to centre it
 #   .\dev_gus_doom.ps1 -Midi             # Doom's music out of the PicoGUS's MIDI jack (a synthesizer on it), its effects on the GUS
 #   .\dev_gus_doom.ps1 -NoDoom           # stop at the C:\> prompt
@@ -74,6 +75,7 @@ param(
     [string]$FloppySlot = "",  # also the real floppy as A:, on this ISA8888 (e.g. asm1083): another one, or the same as -Slot when both cards are on its backplane
     [switch]$Net,           # with -FloppySlot the same as -Slot: also an NE2000 at 300h on that backplane, packet driver loaded
     [ValidateSet("", "vga", "svga", "vgaxt", "ega", "egaxt", "cga", "colorplus", "pc1", "tandy", "hercules", "incolor", "mda")][string]$Video = "",  # a video card on the PicoGUS's ISA8888
+    [switch]$PicoGfx,       # a PicoGFX (2A0h) on the PicoGUS's ISA8888 shows the picture too
     [switch]$Joy,           # the joystick port of the PicoGUS, with a gamepad in its USB socket (needs it8888ctl pgus-set)
     [switch]$Midi,          # the MIDI port of the PicoGUS (330h); Doom's music goes there instead of the GUS
     [switch]$NoSwitch,      # -Video: do not run the SerdaVision's SVSET
@@ -198,8 +200,11 @@ $share = $false
 if ($FloppySlot) { $share = $(if ($DryRun) { $FloppySlot -eq $Slot } else { Test-IsaSameCard $ctl $FloppySlot $isa }) }
 if ($Video -and ($Emulated -or $SkipSetup)) { Say "-Video needs the bridge and its card setup: leave out -Emulated and -SkipSetup."; Finish }
 if ($Video -and $FloppySlot -and -not $share) { Say "-Video with the floppy: both on the PicoGUS's ISA8888 (-FloppySlot the same as -Slot)."; Finish }
+if ($PicoGfx -and ($Emulated -or $SkipSetup -or $Video)) { Say "-PicoGfx needs the bridge and its card setup, and is a monitor of its own: leave out -Emulated, -SkipSetup and -Video."; Finish }
+if ($PicoGfx -and -not $DryRun -and -not (Select-String -Path $dosbox -Pattern "gfx ports" -SimpleMatch -Quiet)) { Say "This DOSBox-X does not know -PicoGfx yet. Build it: software\emulators\dosbox-x\build.ps1"; Finish }
+if ($PicoGfx -and $FloppySlot -and -not $share) { Say "-PicoGfx with the floppy: both on the PicoGUS's ISA8888 (-FloppySlot the same as -Slot)."; Finish }
 if ($Net) {
-    if (-not $share -and -not $Video) { Say "-Net is for all three cards on one ISA8888: name it twice, for example -Slot asm1083 -FloppySlot asm1083. Or with -Video."; Finish }
+    if (-not $share -and -not $Video -and -not $PicoGfx) { Say "-Net is for all three cards on one ISA8888: name it twice, for example -Slot asm1083 -FloppySlot asm1083. Or with -Video or -PicoGfx."; Finish }
     $lack = @(@("NE2000.COM") + $(if ($App -eq "gusflop") { @("DHCP.EXE") } else { @() }) | Where-Object { -not (Test-Path (Join-Path $netDir $_)) })
     if ($lack.Count) { Say "-Net needs $($lack -join ' and ') in ${netDir}."; if (-not $DryRun) { Finish } }
 }
@@ -302,7 +307,7 @@ if ($Emulated) {
     Say "Setup skipped (-SkipSetup)."
 } else {
     # every card's ports at once; the cards this run uses have to answer
-    $need = @("gus") + $(if ($share) { "fdc" }) + $(if ($Net) { "ne2k-300" }) + $(if ($Video) { "video" }) | Where-Object { $_ }
+    $need = @("gus") + $(if ($share) { "fdc" }) + $(if ($Net) { "ne2k-300" }) + $(if ($Video) { "video" }) + $(if ($PicoGfx) { "picogfx" }) | Where-Object { $_ }
     $u = Use-IsaSetup $ctl $isa $boot $need { param($x) Say $x } $t -DryRun:$DryRun -PicoGus gus
     if (-not $u.Ok) { Say $u.Why; Say "Not started. (-Emulated still works.)"; Finish }
     if (-not $u.Fresh) { Say "Card setup already ran this boot ($boot), skipping it." }
@@ -483,6 +488,11 @@ if ($Video) {
                  "-set", "dos private area in umb=false")
     if (-not $floppyArgs) { $dbArgs += @("-set", "isa8888 slot=$(if ($isa.Slot) { $isa.Slot } else { $isa.Number })") }
     Say "The picture is on the video card's own monitor ($Video). The DOSBox-X window only takes the keyboard."
+}
+if ($PicoGfx) {
+    # surface: without a driver for the PC's graphics chip Windows draws OpenGL with the processor
+    $dbArgs += @("-set", "isa8888 gfx ports=2a0-2af:$('{0:x4}' -f ($script:Alias + 0x6A0))", "-set", "isa8888 screen=picogfx", "-set", "sdl output=surface")
+    Say "The picture is on the PicoGFX's own monitor too, and the sound comes out of the PicoGUS. The DOSBox-X window takes the keyboard."
 }
 if ($Net) {
     # mTCP's config file.  DHCP.EXE rewrites it, and a power-off just after that can leave it as zero bytes.

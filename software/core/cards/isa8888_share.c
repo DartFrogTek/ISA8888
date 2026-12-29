@@ -11,6 +11,9 @@
 #define SH_GIVEUP_US 30000000u  /* a turn that never ends */
 #define SH_KEEP_US   50000u     /* the turn after a track is kept this long for an upload that waits */
 #define SH_MSR       4u
+#define SH_GFX_PIECE 8u         /* writes; about 50 us on the bus */
+#define SH_QUIET_US  30u        /* the PicoGFX lets a run of accesses of another card end first... */
+#define SH_YIELD_US  1000u      /* ... but waits no longer than this */
 #define SH_MEM_PIECE 16u        /* bytes; a multiple of every access width */
 
 enum { TURN_NONE, TURN_CARD, TURN_FDC };
@@ -20,7 +23,7 @@ struct isa8888_share {
   isa8888_backend raw;
   isa8888_share_opts o;
   uint32_t card_buf;           /* the card's part of the buffer, from offset 0 */
-  /* all below: under the lock, except fdc_waited and net_waited */
+  /* all below: under the lock, except fdc_waited, net_waited and gfx_waited */
   int turn;
   int fdc_wants;               /* the floppy waits: no new turn for the card */
   int card_next;               /* an upload that waits (c_ready) has the next turn */
@@ -28,11 +31,13 @@ struct isa8888_share {
   uint64_t t_asked, t_kept;
   int hold;                    /* floppy armed, its FDC command not sent yet */
   uint64_t t_arm, t_last;
+  uint64_t t_other;            /* the last access of any card but the PicoGFX */
   int last;
   int stopped;
   uint32_t fin_retries, fin_cfg54, fin_cmdstat; /* the card's last finish */
   uint64_t fdc_waited;         /* us; the floppy side only (one thread at a time) */
   uint64_t net_waited;         /* us; the third card's side only */
+  uint64_t gfx_waited;         /* us; the PicoGFX's side only */
   isa8888_share_stats st;
 };
 
@@ -117,6 +122,7 @@ static int card_enter(isa8888_share *s)
 static int card_leave(isa8888_share *s, int rc, int last)
 {
   touched(s, last);
+  s->t_other = s->t_last;
   ul(s);
   return rc;
 }
@@ -408,6 +414,128 @@ static int n_busy(void *c)
   return b;
 }
 
+/* ---- the PicoGFX's side: another thread, last in line ---- */
+
+static void lk_low(isa8888_share *s) { (s->o.lock_low ? s->o.lock_low : s->o.lock)(s->o.lock_ctx); }
+static uint64_t g_now(void *c) { isa8888_share *s = (isa8888_share *)c; return raw_now(s) - s->gfx_waited; }
+
+/* Takes the lock for one driver call; -1 = stopped, not locked. */
+static int gfx_enter(isa8888_share *s)
+{
+  const uint64_t t0 = raw_now(s);
+  int waited = 0, yielded = 0;
+  lk_low(s);
+  while (!s->stopped) {
+    uint64_t t = raw_now(s);
+    uint32_t us;
+    if (s->turn == TURN_CARD) {
+      if (t - t0 > SH_GIVEUP_US) {
+        stop_locked(s);
+        break;
+      }
+      waited = 1;
+      us = 1000;
+    } else if (s->turn == TURN_FDC && s->hold && t - s->t_arm < SH_HOLD_US)
+      us = 20;
+    else if (!waited && s->turn == TURN_NONE && t - s->t_other < SH_QUIET_US && t - t0 < SH_YIELD_US) {
+      yielded = 1;
+      us = 5;
+    } else
+      break;
+    ul(s);
+    if (us < 1000u && s->raw.spin_us)
+      s->raw.spin_us(s->raw.ctx, us);
+    else
+      s->raw.sleep_ms(s->raw.ctx, 1);
+    lk_low(s);
+  }
+  if (!s->stopped && s->turn == TURN_FDC) {
+    ++s->st.gfx_during_fdc;
+    pace(s);
+  }
+  {
+    uint64_t w = raw_now(s) - t0;
+    s->gfx_waited += w;
+    if (waited) {
+      ++s->st.gfx_waits;
+      if (w / 1000u > s->st.gfx_wait_max_ms)
+        s->st.gfx_wait_max_ms = (uint32_t)(w / 1000u);
+    }
+  }
+  s->st.gfx_yields += (uint32_t)yielded;
+  if (s->stopped) {
+    ul(s);
+    return -1;
+  }
+  ++s->st.gfx_calls;
+  return 0;
+}
+static int gfx_leave(isa8888_share *s, uint64_t t0, int rc, int last)
+{
+  touched(s, last);
+  if (s->t_last - t0 >= SH_SLOW_US && (!s->raw.was_slow || s->raw.was_slow(s->raw.ctx))) {
+    stop_locked(s);
+    rc = -1;
+  }
+  ul(s);
+  return rc;
+}
+static int g_rd(void *c, uint16_t p, uint8_t *v)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  uint64_t t;
+  if (gfx_enter(s))
+    return -1;
+  t = raw_now(s);
+  return gfx_leave(s, t, s->raw.port_read(s->raw.ctx, p, v), LAST_CARD_RD);
+}
+static int g_wr(void *c, uint16_t p, uint8_t v)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  uint64_t t;
+  if (gfx_enter(s))
+    return -1;
+  t = raw_now(s);
+  return gfx_leave(s, t, s->raw.port_write(s->raw.ctx, p, v), LAST_CARD_WR);
+}
+static int g_wr16(void *c, uint16_t p, uint16_t v)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  uint64_t t;
+  if (gfx_enter(s))
+    return -1;
+  t = raw_now(s);
+  return gfx_leave(s, t, s->raw.port_write16(s->raw.ctx, p, v), LAST_CARD_WR);
+}
+static int g_wr32(void *c, uint16_t p, uint32_t v)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  uint64_t t;
+  if (gfx_enter(s))
+    return -1;
+  t = raw_now(s);
+  return gfx_leave(s, t, s->raw.port_write32(s->raw.ctx, p, v), LAST_CARD_WR);
+}
+static int g_batch(void *c, const isa8888_port_op *ops, unsigned n)
+{
+  isa8888_share *s = (isa8888_share *)c;
+  while (n) {
+    unsigned k;
+    uint64_t t;
+    int rc;
+    if (gfx_enter(s))
+      return -1;
+    k = s->turn == TURN_FDC ? 1u : n < SH_GFX_PIECE ? n : SH_GFX_PIECE;
+    t = raw_now(s);
+    rc = gfx_leave(s, t, s->raw.port_batch(s->raw.ctx, ops, k), LAST_CARD_WR);
+    if (rc != 0)
+      return rc;
+    ops += k;
+    n -= k;
+  }
+  return 0;
+}
+
 /* ---- the floppy's side ---- */
 
 static uint64_t f_now(void *c) { isa8888_share *s = (isa8888_share *)c; return raw_now(s) - s->fdc_waited; }
@@ -598,6 +726,22 @@ void isa8888_share_net(isa8888_share *s, isa8888_backend *net)
   net->stop_all = b_stop;
   net->was_slow = s->raw.was_slow ? b_was_slow : NULL;
   net->busy = n_busy;
+}
+
+void isa8888_share_gfx(isa8888_share *s, isa8888_backend *gfx)
+{
+  memset(gfx, 0, sizeof(*gfx));
+  gfx->ctx = s;
+  gfx->port_read = g_rd;
+  gfx->port_write = g_wr;
+  gfx->port_write16 = s->raw.port_write16 ? g_wr16 : NULL;
+  gfx->port_write32 = s->raw.port_write32 ? g_wr32 : NULL;
+  gfx->port_batch = s->raw.port_batch ? g_batch : NULL;
+  gfx->now_us = g_now;
+  gfx->sleep_ms = b_sleep;
+  gfx->spin_us = s->raw.spin_us ? b_spin : NULL;
+  gfx->stop_all = b_stop;
+  gfx->was_slow = s->raw.was_slow ? b_was_slow : NULL;
 }
 
 void isa8888_share_close(isa8888_share *s) { free(s); }

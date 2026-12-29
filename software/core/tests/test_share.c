@@ -7,6 +7,7 @@
    command, nothing after a stop. */
 #define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,16 +39,43 @@ static uint8_t nic[32];
 static int nic_wrote;               /* the last access was a write to it */
 static int card_armed;
 static unsigned nic_n, nic_bad;
+static int raw_real;
 static int is_nic(uint16_t p) { return p >= 0x8300u && p < 0x8320u; }
 static void nic_note(void)
 {
   ++nic_n;
   if (__atomic_load_n(&card_armed, __ATOMIC_SEQ_CST)) ++nic_bad;
 }
+/* a PicoGFX at 86A0h, on a thread of its own: what arrives, in order */
+static uint32_t gfx_sum, gfx_words;
+static unsigned gfx_bad, gfx_big, gfx_wrote_big, gfx_slow;
+static int is_gfx(uint16_t p) { return p >= 0x86A0u && p < 0x86B0u; }
+static void gfx_note(uint32_t v)
+{
+  uint64_t t = sim.now_us(sim.ctx);
+  if (__atomic_load_n(&card_armed, __ATOMIC_SEQ_CST)) ++gfx_bad;
+  gfx_sum = gfx_sum * 31u + v;
+  __atomic_add_fetch(&gfx_words, 1, __ATOMIC_SEQ_CST);
+  while (raw_real && sim.now_us(sim.ctx) - t < (gfx_slow ? gfx_slow : 5u)) { } /* its time on the bus */
+}
+static int r_wr32(void *c, uint16_t p, uint32_t v)
+{
+  if (!is_gfx(p)) return -1;
+  note(p);
+  nic_wrote = 1;
+  gfx_note(v);
+  last_end = sim.now_us(c);
+  return 0;
+}
 static int r_rd(void *c, uint16_t p, uint8_t *v)
 {
   int rc;
   note(p);
+  if (is_gfx(p)) {
+    if (__atomic_load_n(&card_armed, __ATOMIC_SEQ_CST)) ++gfx_bad;
+    nic_wrote = 0; sim.port_read(c, p, v); *v = 0x21; /* the simulated bridge sees a read */
+    last_end = sim.now_us(c); return 0;
+  }
   nic_wrote = 0;
   if (is_nic(p)) { nic_note(); *v = nic[p & 31]; last_end = sim.now_us(c); return 0; }
   rc = sim.port_read(c, p, v);
@@ -94,6 +122,15 @@ static int r_wr16(void *c, uint16_t p, uint16_t v)
 static int r_batch(void *c, const isa8888_port_op *o, unsigned n)
 {
   ++batches;
+  if (n && is_gfx(o->port)) {
+    if (n > gfx_big) gfx_big = n;
+    if (fdc_armed && n > 1u) ++gfx_wrote_big;
+    while (n--) {
+      if (r_wr32(c, o->port, o->value)) return -1;
+      ++o;
+    }
+    return 0;
+  }
   while (n--) {
     if (r_wr(c, o->port, (uint8_t)o->value)) return -1;
     ++o;
@@ -134,8 +171,21 @@ static uint32_t odd_off(void *c, uint32_t n) { (void)c; return n > 0x8000u ? 0xF
 static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static void lock_(void *c) { pthread_mutex_lock((pthread_mutex_t *)c); }
 static void unlock_(void *c) { pthread_mutex_unlock((pthread_mutex_t *)c); }
+static int mx_wanted;
+static void lock_first(void *c)
+{
+  __atomic_add_fetch(&mx_wanted, 1, __ATOMIC_SEQ_CST);
+  lock_(c);
+  __atomic_sub_fetch(&mx_wanted, 1, __ATOMIC_SEQ_CST);
+}
+static void lock_low(void *c)
+{
+  unsigned i;
+  for (i = 0; i < 100000u && __atomic_load_n(&mx_wanted, __ATOMIC_SEQ_CST); ++i) sched_yield();
+  lock_(c);
+}
 
-static isa8888_backend raw, card, fdc, net;
+static isa8888_backend raw, card, fdc, net, gfx;
 static isa8888_share *sh;
 
 static int open_all(int real_time, uint32_t slow_at)
@@ -147,16 +197,19 @@ static int open_all(int real_time, uint32_t slow_at)
   so.data = disk; so.data_len = sizeof(disk); so.gus_base = 0x8240; so.real_time = real_time; so.slow_at = slow_at;
   if (isa8888_fdc_sim_open(&sim, &so, err, sizeof(err))) { printf("  sim: %s\n", err); ++fails; return -1; }
   raw = sim;
-  raw.port_read = r_rd; raw.port_write = r_wr; raw.port_write16 = r_wr16; raw.port_batch = r_batch;
+  raw.port_read = r_rd; raw.port_write = r_wr; raw.port_write16 = r_wr16; raw.port_batch = r_batch; raw.port_write32 = r_wr32;
   raw.mem_read = r_mrd; raw.mem_write = r_mwr;
   raw.ddma_arm_read = r_arm; raw.ddma_arm_start = r_arm_start; raw.ddma_finish = r_fin;
   raw.spin_us = real_time ? r_spin : NULL;
   last_end = 0; min_gap = 1000000; fdc_armed = 0; batches = wide = 0; fin_dead = 0;
   card_armed = 0; nic_n = nic_bad = 0; big_during_fdc = wr_before_arm = 0; nic_wrote = 0;
   memset(&o, 0, sizeof(o));
-  o.fdc_base = 0x87F0; o.lock_ctx = &mx; o.lock = lock_; o.unlock = unlock_;
+  o.fdc_base = 0x87F0; o.lock_ctx = &mx; o.lock = lock_first; o.unlock = unlock_; o.lock_low = lock_low;
+  raw_real = real_time; gfx_sum = gfx_words = 0; gfx_bad = gfx_big = gfx_wrote_big = gfx_slow = 0;
   if (isa8888_share_open(&sh, &raw, &o, &card, &fdc, err, sizeof(err))) { printf("  share: %s\n", err); ++fails; return -1; }
+  card.port_write32 = NULL; /* the simulated PicoGUS has none */
   isa8888_share_net(sh, &net);
+  isa8888_share_gfx(sh, &gfx);
   return 0;
 }
 static void close_all(void) { isa8888_share_close(sh); isa8888_fdc_sim_close(&sim); }
@@ -229,6 +282,30 @@ static void *floppy_main(void *a)
   return NULL;
 }
 
+/* pictures without a pause, as isa8888_picogfx.cpp sends them */
+static int gfx_stop;
+static uint32_t gfx_sent_sum, gfx_sent, gfx_errs, gfx_late;
+static void *gfx_main(void *a)
+{
+  isa8888_port_op o[160];
+  uint32_t x = 1;
+  unsigned i;
+  (void)a;
+  while (!__atomic_load_n(&gfx_stop, __ATOMIC_SEQ_CST)) {
+    uint8_t v = 0;
+    uint64_t t0 = gfx.now_us(gfx.ctx);
+    for (i = 0; i < 160; ++i) {
+      x = x * 1664525u + 1013904223u;
+      o[i].port = 0x86AC; o[i].width = 4; o[i].reserved = 0; o[i].value = x;
+      gfx_sent_sum = gfx_sent_sum * 31u + x;
+    }
+    if (gfx.port_read(gfx.ctx, 0x86A1, &v) || v != 0x21 || gfx.port_batch(gfx.ctx, o, 160)) { ++gfx_errs; break; }
+    gfx_sent += 160;
+    if (gfx.now_us(gfx.ctx) - t0 > 15000u) ++gfx_late;   /* its clock leaves the waiting out */
+  }
+  return NULL;
+}
+
 static void gf1(isa8888_bridge *br, uint8_t reg, uint16_t v)
 {
   isa8888_io_write(br, 0x343, reg);
@@ -255,7 +332,7 @@ static void test_threads(int async)
   isa8888_fdc_sim_stats st;
   isa8888_share_stats ss;
   isa8888_stats bs;
-  pthread_t ft;
+  pthread_t ft, gt;
   unsigned ups = 0, i, bad = 0, busy = 0;
   if (open_all(1, 0)) return;
   f = floppy_new();
@@ -269,6 +346,8 @@ static void test_threads(int async)
   CHECK(br != NULL && f != NULL);
   if (!br || !f) return;
   fl_done = 0; fl_bad = 0; fl_sectors = async ? 54 : 18;
+  gfx_stop = 0; gfx_sent = gfx_sent_sum = gfx_errs = gfx_late = 0;
+  pthread_create(&gt, NULL, gfx_main, NULL);
   pthread_create(&ft, NULL, floppy_main, f);
   while (!__atomic_load_n(&fl_done, __ATOMIC_SEQ_CST)) {
     uint32_t a = (ups % 64u) * 512u;
@@ -317,6 +396,8 @@ static void test_threads(int async)
   }
   pthread_join(ft, NULL);
   isa8888_finish_upload(br);
+  __atomic_store_n(&gfx_stop, 1, __ATOMIC_SEQ_CST);
+  pthread_join(gt, NULL);
   isa8888_get_stats(br, &bs);
   CHECK(!isa8888_is_dead(br));
   isa8888_destroy(br);
@@ -329,6 +410,10 @@ static void test_threads(int async)
          ups, ss.card_waits, ss.card_wait_max_ms, ss.fdc_turns, ss.card_during_fdc, ss.paced, (unsigned)min_gap, ss.fdc_waits, ss.guard_reads);
   printf("  third card: %u accesses (%u during floppy DMA, %u waited for an upload), %u polls left out, %u of them slow by its own clock\n",
          ss.net_accesses, ss.net_during_fdc, ss.net_waits, busy, busy_long);
+  printf("  PicoGFX: %u writes in %u calls (%u during floppy DMA), %u waited for an upload (longest %u ms), %u let others go first, %u chunks slow by its own clock\n",
+         gfx_sent, ss.gfx_calls, ss.gfx_during_fdc, ss.gfx_waits, ss.gfx_wait_max_ms, ss.gfx_yields, gfx_late);
+  CHECK(gfx_errs == 0 && gfx_bad == 0 && gfx_words == gfx_sent && gfx_sum == gfx_sent_sum && gfx_sent > 1000u);
+  CHECK(gfx_big == 8 && gfx_wrote_big == 0 && ss.gfx_during_fdc > 0 && ss.gfx_waits > 0 && ss.gfx_yields > 0);
   CHECK(nic_n == ss.net_accesses && nic_bad == 0 && ss.net_during_fdc > 0);
   CHECK(!async || (ss.net_waits > 0 && busy > 0));
   CHECK(big_during_fdc == 0 && wr_before_arm == 0);
@@ -535,6 +620,47 @@ static void test_stuck(void)
   close_all();
 }
 
+/* A run of 300 writes to the sound card, with and without pictures going out;
+   and pictures while a program never leaves the card alone. */
+static void test_gfx_last(void)
+{
+  uint64_t t[2], t0;
+  uint32_t before;
+  unsigned k, i;
+  pthread_t gt;
+  isa8888_share_stats ss;
+  if (open_all(1, 0)) return;
+  gfx_stop = 0; gfx_sent = gfx_sent_sum = gfx_errs = gfx_late = 0;
+  for (k = 0; k < 2; ++k) {
+    if (k) { pthread_create(&gt, NULL, gfx_main, NULL); raw.sleep_ms(raw.ctx, 20); }
+    t[k] = 0;
+    for (i = 0; i < 6000; ++i) {
+      if (i % 300u == 0) raw.sleep_ms(raw.ctx, 3);
+      t0 = raw.now_us(raw.ctx);
+      CHECK(card.port_write(card.ctx, 0x8342, (uint8_t)i) == 0);
+      while (raw.now_us(raw.ctx) - t0 < 3u) { }
+      t[k] += raw.now_us(raw.ctx) - t0;
+    }
+  }
+  before = __atomic_load_n(&gfx_words, __ATOMIC_SEQ_CST);
+  t0 = raw.now_us(raw.ctx);
+  while (raw.now_us(raw.ctx) - t0 < 100000u) card.port_write(card.ctx, 0x8342, 1);
+  before = __atomic_load_n(&gfx_words, __ATOMIC_SEQ_CST) - before;
+  __atomic_store_n(&gfx_stop, 1, __ATOMIC_SEQ_CST);
+  pthread_join(gt, NULL);
+  printf("  6000 writes to the sound card: %u ms alone, %u ms with pictures; %u picture writes in 100 ms without a break\n",
+         (unsigned)(t[0] / 1000u), (unsigned)(t[1] / 1000u), (unsigned)before);
+  CHECK(t[1] < t[0] * 3u + 20000u && before >= 100u);
+
+  /* a call of 25 ms, and nothing after it */
+  gfx_slow = 25000;
+  CHECK(gfx.port_write32(gfx.ctx, 0x86AC, 5) != 0);
+  gfx_slow = 0;
+  isa8888_share_get_stats(sh, &ss);
+  CHECK(ss.stopped && card.port_write(card.ctx, 0x8342, 1) != 0 && gfx.port_write32(gfx.ctx, 0x86AC, 5) != 0);
+  close_all();
+}
+
 int main(int ac, char **av)
 {
   uint32_t i;
@@ -552,6 +678,7 @@ int main(int ac, char **av)
   test_threads(0);
   test_deferred();
   test_stuck();
+  test_gfx_last();
 
   /* the turn after a track is kept for an upload that asked, but not for good */
   if (open_all(0, 0) == 0) {
