@@ -14,6 +14,9 @@ typedef struct pgus_card {
   /* state */
   uint8_t q[16]; int qn, uart; uint64_t mpu_busy;
   uint8_t midi[4096]; int midi_n;
+  /* its intelligent mode: one track.  It asks (F0h), gets a time in 5 ms steps and an
+     event, plays that when the time has come, and asks again */
+  uint8_t mask, want_mask, play, ev[5]; int ev_n; uint64_t ev_t;
   uint8_t psg[256]; int psg_n;
   uint8_t cms_latch, saa_a[2], saa[2][32]; int saa_n;
   uint8_t opl_a, opl_r[256]; uint64_t opl_t; int opl_on;
@@ -29,6 +32,9 @@ static void pc_q(pgus_card *c, uint8_t v) { if (c->qn < 16) c->q[c->qn++] = v; }
 static uint8_t pc_disc(const pgus_card *c, uint32_t lba, int i)
 {
   static const char pvd[] = "\1CD001\1";
+#ifdef PC_SECTOR                      /* a disc elsewhere */
+  return lba < c->cd_start[1] ? PC_SECTOR(lba, i) : 0xEE;
+#endif
   if (c->cd_iso) return lba < c->cd_start[c->cd_n] ? c->cd_iso[lba * 2048u + (unsigned)i] : 0xEE;
   if (c->cd_bad && lba == 20) { static int flip; if (i == 7) return (uint8_t)++flip; }
   if (lba == 16) { if (i < 7) return (uint8_t)pvd[i]; if (i >= 40 && i < 72) return (uint8_t)("TEST DISC                       "[i - 40]); if (i == 80) return 0x10; if (i == 81) return 0x27; return 0; }
@@ -69,10 +75,10 @@ static void pc_command(pgus_card *c, uint64_t now)
     if (k && k <= c->cd_n + 1u) { b[1] = k <= c->cd_n && (c->cd_audio >> (k - 1u) & 1u) ? 0x10 : 0x14; b[2] = (uint8_t)k; pc_msf(b + 4, c->cd_start[k - 1u] + 150u); }
     pc_info(c, b, 8); break;
   case 0x0E:
-    t = (c->cmd[1] * 60u + c->cmd[2]) * 75u + c->cmd[3] - 150u;
+    t = ((uint32_t)c->cmd[1] * 60u + c->cmd[2]) * 75u + c->cmd[3] - 150u;
     for (k = 0; k + 1u < c->cd_n && t >= c->cd_start[k + 1u]; ++k) { }
     c->cd_play = 0;
-    if (c->cd_audio >> k & 1u) { c->cd_play = 1; c->cd_at = t; c->cd_end = (c->cmd[4] * 60u + c->cmd[5]) * 75u + c->cmd[6] - 150u; c->cd_when = now; }
+    if (c->cd_audio >> k & 1u) { c->cd_play = 1; c->cd_at = t; c->cd_end = ((uint32_t)c->cmd[4] * 60u + c->cmd[5]) * 75u + c->cmd[6] - 150u; c->cd_when = now; }
     else c->cd_err = 0x0E;
     pc_info(c, b, 0); break;
   case 0x0D: if (c->cd_play) { c->cd_play = c->cmd[1] >> 7 ? 1 : 2; c->cd_when = now; } pc_info(c, b, 0); break;
@@ -82,7 +88,7 @@ static void pc_command(pgus_card *c, uint64_t now)
     b[0] = 0x80; b[1] = c->cd_audio >> k & 1u ? 0x10 : 0x14; b[2] = (uint8_t)(k + 1u); b[3] = 1;
     pc_msf(b + 4, c->cd_at + 150u); pc_msf(b + 7, c->cd_at - c->cd_start[k]);
     pc_info(c, b, 11); break;
-  case 0x10: c->lba = (c->cmd[1] * 60u + c->cmd[2]) * 75u + c->cmd[3] - 150u; c->left = c->cmd[6]; c->pos = 0; break;
+  case 0x10: c->lba = ((uint32_t)c->cmd[1] * 60u + c->cmd[2]) * 75u + c->cmd[3] - 150u; c->left = c->cmd[6]; c->pos = 0; break;
   default: break;
   }
 }
@@ -94,11 +100,24 @@ static uint8_t pc_data(pgus_card *c)
   if (c->pos == 2048) { c->pos = 0; ++c->lba; if (--c->left == 0) pc_info(c, c->info, 0); if (c->cd_short) c->left = 0; }
   return v;
 }
+static void pc_smart(pgus_card *c, uint64_t now)
+{
+  int i;
+  if (!c->play || c->ev_n < 2 || (c->ev_n < 4 && c->ev[1] != 0xFC && (c->ev[1] & 0xE0u) != 0xC0u)) return;
+  if ((c->ev[1] & 0xE0u) == 0xC0u && c->ev_n < 3) return;
+  if (now < c->ev_t + c->ev[0] * 5000ul) return;
+  c->ev_t += c->ev[0] * 5000ul;
+  if (c->ev[1] == 0xFC) c->play = 0;
+  else for (i = 1; i < c->ev_n; ++i) if (c->midi_n < 4096) c->midi[c->midi_n++] = c->ev[i];
+  c->ev_n = 0;
+  pc_q(c, c->play ? 0xF0 : 0xFC);
+}
 static int pc_rd(pgus_card *c, uint16_t p, uint8_t *v, uint64_t now)
 {
   int i;
   if ((c->has & 0x01u) && c->mpu && (p & 0x3FEu) == c->mpu) {
     if (c->mpu_dead) return 0;
+    pc_smart(c, now);
     if (p & 1) { *v = (uint8_t)(0x3F | (c->qn ? 0 : 0x80) | (now < c->mpu_busy ? 0x40 : 0)); return 1; }
     *v = 0xFE;
     if (c->qn) { *v = c->q[0]; for (i = 1; i < c->qn; ++i) c->q[i - 1] = c->q[i]; --c->qn; }
@@ -136,14 +155,22 @@ static int pc_wr(pgus_card *c, uint16_t p, uint8_t v, uint64_t now)
 {
   if ((c->has & 0x01u) && c->mpu && (p & 0x3FEu) == c->mpu) {
     if (c->mpu_dead) return 0;
+    if (!(p & 1) && !c->uart) {
+      if (c->want_mask) { c->mask = v; c->want_mask = 0; }
+      else if (c->play && c->ev_n < 5) c->ev[c->ev_n++] = v;
+      return 1;
+    }
     if (!(p & 1)) { if (c->uart && c->midi_n < 4096) c->midi[c->midi_n++] = v; if (c->uart) c->mpu_busy = now + 100; return 1; }
     if (c->uart && v != 0xFF) return 1;
     if (v == 0xFF) { c->mpu_busy = now + (c->uart ? 33000 : 14000); c->qn = 0; if (c->uart) { c->uart = 0; return 1; } }
+    if (v == 0xFF || v == 0x05) c->play = 0;
     if (v == 0x3F) c->uart = 1;
+    if (v == 0xEC) c->want_mask = 1;
     pc_q(c, 0xFE);
     if (v == 0xAC) pc_q(c, 0x15);
     if (v == 0xAD) pc_q(c, 0x01);
     if (v == 0xAF) pc_q(c, 100);
+    if (v == 0x0A && (c->mask & 1)) { c->play = 1; c->ev_n = 0; c->ev_t = now; pc_q(c, 0xF0); }
     return 1;
   }
   if ((c->has & 0x02u) && c->joy && p == 0x201) { c->trig = now; return 1; }

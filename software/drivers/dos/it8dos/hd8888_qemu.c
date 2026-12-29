@@ -1,0 +1,98 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * HD_QEMU: a card for hd8888q.exe in QEMU, included by it8tsr.h.  QEMU has no
+ * 5380, so the UDS-IS11 is core/tests/scsi_card.h, asleep as after power-on, on
+ * an ISA8888 at 9000h.  Its disk is QEMU's second hard disk (BIOS drive 81h)
+ * from sector HDQ_AT on, so that DOS sees no partition table there itself.
+ * HD_QEMU=n with n > 1: the access after n of them takes 50 ms, as a card that hangs.
+ */
+#define IT8TSR_CFG
+#define IT8TSR_NO_PCI
+#define HDQ_AT 64ul
+u16 it8_alias = 0x9000u;
+static void say(const char *m);
+
+#pragma pack(push, 1)
+static struct { u8 len, zero; u16 n; u16 off, seg; u32 lba, high; } hq_ask = { 16, 0, 1, 0, 0, 0, 0 };
+#pragma pack(pop)
+/* QEMU is slow at data in the 4 KB page of code that runs, so there is a page between them */
+u8 hq_apart[4096] = { 1 };
+u8 hq_front[8192 + sizeof(hd_front)] = { 1 };
+#define front (*(hd_front *)(hq_front + 4096))
+static u8 hq_sec[512];
+static u32 hq_lba = 0xFFFFFFFFul;
+static u8 hq_dirty;
+static u32 hq_lost[2];                /* the CPU's counts the PC's own disk took: not the card's */
+extern int hq_int13(unsigned fn, void *ask);
+#pragma aux hq_int13 = ".386" "push ds" "pushad" "mov dl,81h" "int 13h" "popad" "pop ds" "mov ax,0" "adc ax,0" parm [ax] [si] value [ax];
+
+static void hq_io(int wr) {
+  u32 a[2], b[2];
+  rdtsc_to(a);
+  hq_ask.off = FP_OFF(hq_sec);
+  hq_ask.seg = FP_SEG(hq_sec);
+  hq_ask.lba = hq_lba + HDQ_AT;
+  hq_int13(wr ? 0x4300u : 0x4200u, &hq_ask);
+  rdtsc_to(b);
+  hq_lost[0] += b[0] - a[0];
+}
+static u8 *hq_at(u32 lba, u32 at) {
+  lba += at >> 9;
+  if (lba != hq_lba) {
+    if (hq_dirty)
+      hq_io(1);
+    hq_dirty = 0;
+    hq_lba = lba;
+    hq_io(0);
+  }
+  return hq_sec + ((unsigned)at & 511u);
+}
+static void hq_put(u32 lba, u32 at, u8 v) {
+  *hq_at(lba, at) = v;
+  hq_dirty = 1;
+  if (((unsigned)at & 511u) == 511u) {
+    hq_io(1);
+    hq_dirty = 0;
+  }
+}
+#define SC_GET(c, lba, at) (*hq_at((lba), (at)))
+#define SC_PUT(c, lba, at, v) hq_put((lba), (at), (v))
+#include "../../../core/tests/scsi_card.h"
+static scsi_card hq;
+
+static int hq_on(u16 p) { return !hq.asleep && p >= 0x9340u && p <= 0x934Fu; }
+static void hq_hang(void) {
+  static u8 hung;
+  if (HD_QEMU > 1 && !hung && st.accesses >= HD_QEMU) {
+    u32 t = now32();
+    hung = 1;
+    while (now32() - t < 50000ul) {
+    }
+  }
+}
+static u8 hw_in8(u16 p) { hq_hang(); return hq_on(p) ? sc_read(&hq, (int)(p - 0x9340u)) : 0xFF; }
+static u16 hw_in16(u16 p) { return hq_on(p) ? sc_read16(&hq, (int)(p - 0x9340u)) : 0xFFFF; }
+static void hw_out8(u16 p, u8 v) {
+  sc_key(&hq, (u16)(p & 0x7FFu), v);
+  if (hq_on(p))
+    sc_write(&hq, (int)(p - 0x9340u), v);
+}
+static void hw_out16(u16 p, u16 v) { if (hq_on(p)) sc_write16(&hq, (int)(p - 0x9340u), v); }
+#define hw_in32(p) 0ul
+static void hw_out32(u16 p, u32 v) { (void)p; (void)v; }
+
+static int hd_qemu(void) {
+  static u8 par[0x42];
+  par[0] = 0x1A;
+  if (hq_int13(0x4800u, par)) {
+    say("QEMU has no second hard disk.\r\n");
+    return 0;
+  }
+  memset(&hq, 0, sizeof hq);
+  hq.drives = 1u << 2;
+  hq.asleep = hq.wide = hq.drops = hq.early_irq = hq.attention = 1;
+  hq.refuse = 50;
+  hq.disk = hq_sec;
+  hq.blocks = *(u32 *)(par + 16) - HDQ_AT;
+  return 1;
+}

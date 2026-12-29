@@ -19,35 +19,57 @@ if not exist %TO%\COMMAND.COM (
   exit /b 1
 )
 set MISSING=
-for %%f in (gus8888.exe gustest.exe gusload.bat HDPMI32i.EXE JEMMEX.EXE JLOAD.EXE QPIEMU.DLL) do if not exist dist\%%f (
+for %%f in (gus8888.exe gustest.exe gusflop.exe gusflop4.exe pgtest.exe pgtest4.exe sbtest.exe sbtest4.exe gus16.exe gustest2.exe sbtest2.exe dos4gw.exe gusload.bat HDPMI32i.EXE JEMMEX.EXE JLOAD.EXE QPIEMU.DLL) do if not exist dist\%%f (
   echo Missing: dist\%%f
   set MISSING=1
 )
-for %%f in (it8dos.exe fd8888.exe) do if not exist ..\it8dos\dist\%%f (
+for %%f in (it8dos.exe fd8888.exe ne8888.exe nettest.exe hd8888.exe hdtest.exe cd8888.exe cdtest.exe) do if not exist ..\it8dos\dist\%%f (
   echo Missing: ..\it8dos\dist\%%f
   set MISSING=1
 )
 if defined MISSING exit /b 1
 
-for %%f in (gus8888.exe gustest.exe gusload.bat HDPMI32i.EXE JEMMEX.EXE JLOAD.EXE QPIEMU.DLL) do (
+for %%f in (gus8888.exe gustest.exe gusflop.exe gusflop4.exe pgtest.exe pgtest4.exe sbtest.exe sbtest4.exe gus16.exe gustest2.exe sbtest2.exe dos4gw.exe gusload.bat HDPMI32i.EXE JEMMEX.EXE JLOAD.EXE QPIEMU.DLL) do (
   copy /y dist\%%f %TO%\ >nul
   if errorlevel 1 goto fail
 )
-for %%f in (it8dos.exe fd8888.exe) do (
+for %%f in (it8dos.exe fd8888.exe ne8888.exe nettest.exe hd8888.exe hdtest.exe cd8888.exe cdtest.exe) do (
   copy /y ..\it8dos\dist\%%f %TO%\ >nul
   if errorlevel 1 goto fail
 )
-for %%f in (doomgus.bat regress.bat) do (
+for %%f in (doomgus.bat regress.bat pgmode.bat) do (
   copy /y %%f %TO%\ >nul
   if errorlevel 1 goto fail
 )
 
+rem for games with a 16-bit DOS extender: from HX, like HDPMI32i.EXE
+if exist dist\HDPMI16i.EXE copy /y dist\HDPMI16i.EXE %TO%\ >nul
+if not exist %TO%\HDPMI16i.EXE echo No dist\HDPMI16i.EXE: games with a 16-bit DOS extender will not find the card.
+
+rem not ours, so it is not here: gives the PicoGUS's CD-ROM drive its letter
+if exist dist\SHSUCDX.COM copy /y dist\SHSUCDX.COM %TO%\ >nul
+if not exist %TO%\SHSUCDX.COM echo No dist\SHSUCDX.COM: pgmode sb tests the CD-ROM drive without a drive letter.
+
 set HDD=..\..\..\testbed\hdd
+copy /y %HDD%\apps\pgplay\c\PGPLAY.COM %TO%\ >nul
+if errorlevel 1 goto fail
 if not exist %HDD%\doom\DOOM.EXE goto nodoom
 xcopy /e /i /y /q %HDD%\doom %TO%\DOOM >nul
 if errorlevel 1 goto fail
 copy /y %HDD%\doom\DOOMGUSM.CFG %TO%\DOOM\DEFAULT.CFG >nul
 if errorlevel 1 goto fail
+rem for pgmode: music on the AdLib (2) or the MIDI port (8), effects on the PC speaker
+powershell -NoProfile -Command "$t=Get-Content '%HDD%\doom\DOOMGUSM.CFG'; foreach ($m in @(@('DOOMADL',2),@('DOOMMID',8))) { $t -replace '^(snd_sfxdevice\s+)\d+','${1}1' -replace '^(snd_musicdevice\s+)\d+',('${1}'+$m[1]) -replace '^(snd_mport\s+)-?\d+','${1}816' | Set-Content -Encoding ASCII ('%TO%\DOOM\'+$m[0]+'.CFG') }"
+if errorlevel 1 goto fail
+if not exist %TO%\DOOM\DOOMMID.CFG goto fail
+rem effects on a Sound Blaster, music on its AdLib part; DOOMSBG: with a GUS next to it
+powershell -NoProfile -Command "$t=Get-Content '%HDD%\doom\DOOMSBM.CFG'; $t -replace '^(snd_sbdma\s+)\d+','${1}3' | Set-Content -Encoding ASCII '%TO%\DOOM\DOOMSBG.CFG'"
+if errorlevel 1 goto fail
+if not exist %TO%\DOOM\DOOMSBG.CFG goto fail
+rem effects on that Sound Blaster, music on the GUS
+powershell -NoProfile -Command "$t=Get-Content '%TO%\DOOM\DOOMSBG.CFG'; $t -replace '^(snd_musicdevice\s+)\d+','${1}5' | Set-Content -Encoding ASCII '%TO%\DOOM\DOOMTWO.CFG'"
+if errorlevel 1 goto fail
+if not exist %TO%\DOOM\DOOMTWO.CFG goto fail
 goto duke
 :nodoom
 echo No Doom in %HDD%\doom. The GUS patches of the other games are there too.
@@ -86,6 +108,7 @@ if defined CFG goto hascfg
 >%TO%\CONFIG.SYS echo FILES=40
 >>%TO%\CONFIG.SYS echo BUFFERS=20
 >>%TO%\CONFIG.SYS echo STACKS=18,512
+>>%TO%\CONFIG.SYS echo LASTDRIVE=Z
 echo CONFIG.SYS written.
 goto done
 :hascfg
@@ -95,6 +118,7 @@ if errorlevel 1 echo Please put the line STACKS=18,512 into %TO%\%CFG%: Duke Nuk
 :done
 echo Done. Start the PC from %TO% and type: regress
 echo For Doom alone: doomgus
+echo For the PicoGUS as AdLib, Tandy and CMS, MIDI or Sound Blaster, or another Sound Blaster, alone or with a GUS: pgmode
 exit /b 0
 
 :fail

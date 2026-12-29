@@ -61,25 +61,46 @@ wcl -q -ml -3 -bt=dos -lr -k8192 -fe=%EXE% ^
 if errorlevel 1 goto fail
 
 echo Building %DISTDIR%\fd8888.exe...
-wcl -q -c -ml -3 -s -os -bt=dos -fo=%OBJDIR%\fd8888.obj -fr=%ERRDIR%\fd8888.err fd8888.c
+rem it8trans.lnk: the code that does not stay in memory comes last (it8trans.h)
+wcl -q -c -ml -3 -s -os -zc -bt=dos -fo=%OBJDIR%\fd8888.obj -fr=%ERRDIR%\fd8888.err fd8888.c
 if errorlevel 1 goto fail
-wcl -q -ml -3 -bt=dos -lr -k2048 -fe=%DISTDIR%\fd8888.exe %OBJDIR%\fd8888.obj
+wlink op q,stack=2048 system dos file %OBJDIR%\fd8888.obj name %DISTDIR%\fd8888.exe @it8trans.lnk
+if errorlevel 1 goto fail
+echo Building %DISTDIR%\ne8888.exe and its test...
+wcl -q -c -ml -3 -s -os -zu -zc -bt=dos -fo=%OBJDIR%\ne8888.obj -fr=%ERRDIR%\ne8888.err ne8888.c
+if errorlevel 1 goto fail
+wlink op q,stack=1024 system dos file %OBJDIR%\ne8888.obj name %DISTDIR%\ne8888.exe @it8trans.lnk
+if errorlevel 1 goto fail
+wcl -q -ml -2 -s -zu -bt=dos -lr -fo=%OBJDIR%\nettest.obj -fr=%ERRDIR%\nettest.err -fe=%DISTDIR%\nettest.exe nettest.c
+if errorlevel 1 goto fail
+echo Building %DISTDIR%\hd8888.exe and its test...
+wcl -q -c -ml -3 -s -os -zu -zc -bt=dos -fo=%OBJDIR%\hd8888.obj -fr=%ERRDIR%\hd8888.err hd8888.c
+if errorlevel 1 goto fail
+wlink op q,stack=2048 system dos file %OBJDIR%\hd8888.obj name %DISTDIR%\hd8888.exe @it8trans.lnk
+if errorlevel 1 goto fail
+wcl -q -ml -2 -bt=dos -lr -fo=%OBJDIR%\hdtest.obj -fr=%ERRDIR%\hdtest.err -fe=%DISTDIR%\hdtest.exe hdtest.c
+if errorlevel 1 goto fail
+echo Building %DISTDIR%\cd8888.exe and its test...
+wcl -q -c -ml -3 -s -os -zu -zc -bt=dos -fo=%OBJDIR%\cd8888.obj -fr=%ERRDIR%\cd8888.err cd8888.c
+if errorlevel 1 goto fail
+wlink op q,stack=2048 system dos file %OBJDIR%\cd8888.obj name %DISTDIR%\cd8888.exe @it8trans.lnk
+if errorlevel 1 goto fail
+wcl -q -ml -3 -s -k4096 -bt=dos -lr -fo=%OBJDIR%\cdtest.obj -fr=%ERRDIR%\cdtest.err -fe=%DISTDIR%\cdtest.exe cdtest.c
 if errorlevel 1 goto fail
 if /I "%1"=="sim" goto sim
 
 echo.
-echo Build OK: %EXE% and %DISTDIR%\fd8888.exe
+echo Build OK: %EXE%, and fd8888.exe, ne8888.exe, nettest.exe, hd8888.exe, hdtest.exe, cd8888.exe and cdtest.exe in %DISTDIR%
 goto done
 
 :sim
 rem fd8888 with a simulated card, to be run in an emulator (fd8888_sim.c)
 if not exist %OBJDIR%\sim mkdir %OBJDIR%\sim
 for %%f in (fd8888 dos_sim dos_io dos_pci) do (
-  wcl -q -c -ml -3 -s -os -bt=dos -dFD_SIM -fo=%OBJDIR%\sim\%%f.obj -fr=%ERRDIR%\sim_%%f.err %%f.c
+  wcl -q -c -ml -3 -s -os -zc -bt=dos -dFD_SIM -fo=%OBJDIR%\sim\%%f.obj -fr=%ERRDIR%\sim_%%f.err %%f.c
   if errorlevel 1 goto fail
 )
-wcl -q -ml -3 -bt=dos -lr -k2048 -fe=%DISTDIR%\fd8888s.exe ^
-  %OBJDIR%\sim\fd8888.obj %OBJDIR%\sim\dos_sim.obj %OBJDIR%\sim\dos_io.obj %OBJDIR%\sim\dos_pci.obj
+wlink op q,stack=2048 system dos file %OBJDIR%\sim\fd8888.obj,%OBJDIR%\sim\dos_sim.obj,%OBJDIR%\sim\dos_io.obj,%OBJDIR%\sim\dos_pci.obj name %DISTDIR%\fd8888s.exe @it8trans.lnk
 if errorlevel 1 goto fail
 echo.
 echo Build OK: %DISTDIR%\fd8888s.exe
@@ -92,6 +113,12 @@ if exist %ERRDIR%\*.err del /q %ERRDIR%\*.err
 if exist %OBJDIR%\sim\*.obj del /q %OBJDIR%\sim\*.obj
 if exist %DISTDIR%\it8dos.exe del /q %DISTDIR%\it8dos.exe
 if exist %DISTDIR%\fd8888.exe del /q %DISTDIR%\fd8888.exe
+if exist %DISTDIR%\ne8888.exe del /q %DISTDIR%\ne8888.exe
+if exist %DISTDIR%\nettest.exe del /q %DISTDIR%\nettest.exe
+if exist %DISTDIR%\hd8888.exe del /q %DISTDIR%\hd8888.exe
+if exist %DISTDIR%\hdtest.exe del /q %DISTDIR%\hdtest.exe
+if exist %DISTDIR%\cd8888.exe del /q %DISTDIR%\cd8888.exe
+if exist %DISTDIR%\cdtest.exe del /q %DISTDIR%\cdtest.exe
 if exist %DISTDIR%\fd8888s.exe del /q %DISTDIR%\fd8888s.exe
 rem Remove common accidental source-dir outputs from the old one-line build.
 if exist *.obj del /q *.obj

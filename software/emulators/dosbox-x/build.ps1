@@ -171,6 +171,17 @@ if (Select-String -Path $vcx -Pattern "isa8888_scsi.cpp" -SimpleMatch -Quiet) {
     } finally { Pop-Location }
     Say "SCSI build entries applied"
 }
+# the PicoGFX as a second monitor (2026-12-27): one hook after each picture
+if (Select-String -Path $vcx -Pattern "isa8888_picogfx.cpp" -SimpleMatch -Quiet) {
+    Say "screen hook already applied"
+} else {
+    Push-Location $dbx
+    try {
+        git apply --ignore-whitespace (Join-Path $here "patches\dosbox-x-screen.patch")
+        if ($LASTEXITCODE -ne 0) { throw "patches\dosbox-x-screen.patch did not apply" }
+    } finally { Pop-Location }
+    Say "screen hook applied"
+}
 # isa8888_scsi.cpp and isa8888_scsi.c both made isa8888_scsi.obj, and one of them
 # was missing at the link: trees patched on 2026-12-27 before that was found
 $text = [IO.File]::ReadAllText($vcx)
@@ -188,6 +199,10 @@ $files = @(
     @{ Src = Join-Path $here "glue\isa8888_fdc.cpp";                          Dst = "isa8888_fdc.cpp" },
     @{ Src = Join-Path $here "glue\isa8888_cd.cpp";                           Dst = "isa8888_cd.cpp" },
     @{ Src = Join-Path $here "glue\isa8888_scsi.cpp";                         Dst = "isa8888_scsi.cpp" },
+    @{ Src = Join-Path $here "glue\isa8888_picogfx.cpp";                      Dst = "isa8888_picogfx.cpp" },
+    @{ Src = Join-Path $here "glue\picogfx\pgfx_pack.h";                      Dst = "picogfx\pgfx_pack.h" },
+    @{ Src = Join-Path $here "glue\picogfx\pgfx_code.h";                      Dst = "picogfx\pgfx_code.h" },
+    @{ Src = Join-Path $here "glue\picogfx\pgfx_protocol.h";                  Dst = "picogfx\pgfx_protocol.h" },
     @{ Src = Join-Path $core "cards\isa8888_bridge.c";                       Dst = "isa8888_bridge.c" },
     @{ Src = Join-Path $core "cards\isa8888_bridge.h";                       Dst = "isa8888_bridge.h" },
     @{ Src = Join-Path $core "cards\isa8888_gf1.h";                          Dst = "isa8888_gf1.h" },

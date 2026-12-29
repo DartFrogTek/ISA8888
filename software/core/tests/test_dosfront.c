@@ -2,6 +2,8 @@
 /* isa8888_dosfront with a small simulated GF1: a game that uploads by DMA and
    takes the card's interrupts, through caught port accesses only. */
 #include "../cards/isa8888_dosfront.h"
+#include "../cards/isa8888_pgus.h"
+#include "pgus_card.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -360,8 +362,120 @@ static void test_ports(void)
   end(p);
 }
 
+/* ---- a PicoGUS without its GUS: ports only, and the MIDI port's own interrupt ---- */
+typedef struct pg {
+  pgus_card c;
+  uint64_t us;
+  isa8888_dosfront *f;
+  int open, irqs, over, ack, ev, other;
+  unsigned wrong;
+} pg;
+static int pg_rd(void *x, uint16_t p, uint8_t *v) { pg *g = (pg *)x; g->us += 2; *v = 0xFF; (void)pc_rd(&g->c, p & 0x3FFu, v, g->us); return 0; }
+static int pg_wr(void *x, uint16_t p, uint8_t v) { pg *g = (pg *)x; g->us += 2; if (!pc_wr(&g->c, p & 0x3FFu, v, g->us)) ++g->wrong; return 0; }
+static uint64_t pg_us(void *x) { return ((pg *)x)->us += 1; }
+static void pg_sleep(void *x, uint32_t ms) { ((pg *)x)->us += (uint64_t)ms * 1000u; }
+static int pg_open(void *x, unsigned irq) { CHECK(irq == 9, "irq %u", irq); return ((pg *)x)->open; }
+static const uint8_t pg_tune[][4] = {   /* a chord on, then off */
+  {1, 0x90, 60, 100}, {0, 0x90, 64, 100}, {0, 0x90, 67, 100}, {20, 0x90, 60, 0}, {0, 0x90, 64, 0}, {0, 0x90, 67, 0}, {2, 0xFC, 0, 0}
+};
+static void pg_call(void *x, unsigned irq)      /* the game's handler */
+{
+  pg *g = (pg *)x;
+  uint8_t v;
+  int i;
+  (void)irq;
+  ++g->irqs;
+  if (isa8888_dosfront_in(g->f, 0x331, 1) & 0x80) return;
+  v = (uint8_t)isa8888_dosfront_in(g->f, 0x330, 1);
+  if (v == 0xFE) g->ack = 1;
+  else if (v == 0xFC) g->over = 1;
+  else if (v == 0xF0 && g->ev < 7) { for (i = 0; i < (g->ev == 6 ? 2 : 4); ++i) isa8888_dosfront_out(g->f, 0x330, 1, pg_tune[g->ev][i]); ++g->ev; }
+  else ++g->other;
+}
+static void pg_mem(void *x, uint32_t phys, uint8_t *d, uint32_t n) { (void)x; (void)phys; memset(d, 0, n); }
+static void pg_ms(pg *g, int n) { while (n--) { g->us += 1000; isa8888_dosfront_tick(g->f); } }
+static void pg_cmd(pg *g, uint8_t v)
+{
+  g->ack = 0;
+  isa8888_dosfront_out(g->f, 0x331, 1, v);
+  pg_ms(g, 20);
+  CHECK(g->ack, "command %02X has its interrupt", v);
+}
+static void test_pgus(void)
+{
+  static pg g;
+  isa8888_config cfg;
+  isa8888_backend be;
+  isa8888_dosfront_env e;
+  isa8888_dosfront_stats st;
+  int i, n[4] = {0, 0, 0, 0};
+  uint64_t t0;
+  memset(&be, 0, sizeof be);
+  memset(&e, 0, sizeof e);
+  g.us = 1000000;
+  g.c.has = 0x1F; g.c.mpu = 0x330; g.c.tandy = 0x2C0; g.c.cms = 0x220; g.c.opl = 0x388; g.c.joy = g.c.pad = 1;
+  be.ctx = e.ctx = &g;
+  be.port_read = pg_rd; be.port_write = pg_wr; be.now_us = pg_us; be.sleep_ms = pg_sleep;
+  e.irq_open = pg_open; e.irq_call = pg_call; e.mem_read = pg_mem; e.guest_us = pg_us;
+  isa8888_config_defaults(&cfg, ISA8888_CARD_GENERIC);
+  cfg.irq = cfg.midi_irq = 9;
+  CHECK(!isa8888_dosfront_create(&cfg, &be, &e), "one IRQ for both is refused");
+  cfg.irq = -1;
+  isa8888_config_parse_ports(&cfg, "330-331,201,c0-c7:82c0,2c0-2c7:82c0,220-22f,388-38b:8788", ALIAS);
+  g.f = isa8888_dosfront_create(&cfg, &be, &e);
+  CHECK(g.f != NULL, "create");
+  CHECK(isa8888_dosfront_owns(g.f, 0xC0) && isa8888_dosfront_owns(g.f, 0x389) && !isa8888_dosfront_owns(g.f, 0x02) && !isa8888_dosfront_owns(g.f, 0x83),
+        "its ports, and not the DMA chip's");
+  isa8888_dosfront_out(g.f, 0xC0, 1, 0x8C);
+  isa8888_dosfront_out(g.f, 0x2C0, 1, 0x1A);
+  CHECK(g.c.psg_n == 2 && g.c.psg[0] == 0x8C && g.c.psg[1] == 0x1A, "Tandy at C0h and 2C0h");
+  isa8888_dosfront_out(g.f, 0x221, 1, 0x14);
+  isa8888_dosfront_out(g.f, 0x220, 1, 0x01);
+  CHECK(g.c.saa[0][0x14] == 1, "CMS");
+  isa8888_dosfront_out(g.f, 0x388, 1, 0xA0);
+  isa8888_dosfront_out(g.f, 0x389, 1, 0x57);
+  CHECK(g.c.opl_r[0xA0] == 0x57, "AdLib");
+
+  /* a game counts how long each axis stays high */
+  isa8888_dosfront_out(g.f, 0x201, 1, 0);
+  t0 = g.us;
+  while (g.us - t0 < 3000) { uint8_t v = (uint8_t)isa8888_dosfront_in(g.f, 0x201, 1); for (i = 0; i < 4; ++i) n[i] += v >> i & 1; g.us += 10; }
+  CHECK(n[0] > 35 && n[0] < 60 && n[3] == n[0], "the sticks: %d %d", n[0], n[3]);
+
+  /* MIDI: with the interrupt shut nothing is lost and nothing is called */
+  isa8888_dosfront_out(g.f, 0x331, 1, 0xFF);
+  pg_ms(&g, 30);
+  CHECK(g.irqs == 0, "shut");
+  g.open = 1;
+  pg_ms(&g, 3);
+  CHECK(g.irqs == 1 && g.ack, "then it comes, once (%d)", g.irqs);
+  pg_ms(&g, 50);
+  CHECK(g.irqs == 1, "and not again");
+  pg_cmd(&g, 0xEC);
+  isa8888_dosfront_out(g.f, 0x330, 1, 1);
+  pg_cmd(&g, 0xB8);
+  pg_cmd(&g, 0x0A);
+  for (i = 0; i < 400 && !g.over; ++i) pg_ms(&g, 1);
+  CHECK(g.over && g.ev == 7 && !g.other, "the tune: over %d, %d events, %d other bytes", g.over, g.ev, g.other);
+  CHECK(g.c.midi_n == 18 && g.c.midi[7] == 67 && g.c.midi[17] == 0, "%d MIDI bytes", g.c.midi_n);
+  CHECK(i > 80 && i < 150, "in %d ms", i);
+  isa8888_dosfront_get_stats(g.f, &st);
+  CHECK(st.midi_irqs == (uint32_t)g.irqs && st.irqs == 0 && !st.reentered && !g.wrong, "counts: %u %u %u %u",
+        (unsigned)st.midi_irqs, (unsigned)st.irqs, (unsigned)st.reentered, g.wrong);
+  /* UART mode: bytes straight through, no interrupt */
+  pg_cmd(&g, 0x3F);
+  i = g.irqs;
+  g.c.midi_n = 0;
+  isa8888_dosfront_out(g.f, 0x330, 1, 0x90);
+  isa8888_dosfront_out(g.f, 0x330, 1, 60);
+  pg_ms(&g, 5);
+  CHECK(g.c.midi_n == 2 && g.irqs == i, "UART");
+  isa8888_dosfront_destroy(g.f);
+}
+
 int main(void)
 {
+  test_pgus();
   test_ports();
   test_small(0);
   test_small(1);

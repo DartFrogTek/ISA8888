@@ -24,9 +24,9 @@ envseg  dw 0                            ; +6
 old2f   dd 0                            ; +8
 keepoff dw offset keep                  ; +12  real mode: stay resident
 paras   dw 0                            ; +14  paragraphs to keep
-my2f    dw offset new2f, 0              ; +16
+my2f    dw offset new2f, 0              ; +16, +18: where gus16's part of `status` is
 qpi     dd 0                            ; +20  QPIEMU's entry
-status  db 640 dup (0)                  ; +24  the numbers, and a stack for `keep`
+status  db 720 dup (0)                  ; +24  the numbers, and a stack for `keep`
 
 new2f:  cmp ax, LOW_ID
         jne short chain

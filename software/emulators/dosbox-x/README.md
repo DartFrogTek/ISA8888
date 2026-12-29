@@ -12,6 +12,8 @@ Passes one ISA card's port I/O, 8237 DMA and IRQ from a game running in DOSBox-X
 | `patches/dosbox-x-core.patch`, `patches/dosbox-x-share.patch`, `patches/dosbox-x-pair.patch`, `patches/dosbox-x-bootcard.patch`, `patches/dosbox-x-legacyboot.patch` | build lists for the IT8888 config values and for two cards on one ISA8888, and the hooks for `boot card` and the PicoMEM | GPL-2.0-or-later |
 | `glue/isa8888.cpp` | DOSBox-X side: config, I/O handlers, DMA channel, PIC, 1 ms tick | GPL-2.0-or-later |
 | `glue/isa8888_fdc.cpp` | `card = fdc`: the real floppy as A: (a DOSBox-X disk), `ISAFLOP.COM` on Z: | GPL-2.0-or-later |
+| `patches/dosbox-x-screen.patch` | one hook after each picture, for `screen = picogfx` | GPL-2.0-or-later |
+| `glue/isa8888_picogfx.cpp`, `glue/picogfx/` | `screen = picogfx`: the DOS screen on a PicoGFX's own monitor; the headers are copies from the PicoGFX-ISA repository | GPL-2.0-or-later |
 | `glue/isa8888_scsi.cpp` | the disk on a SCSI card, `ISASCSI.COM` | GPL-2.0-or-later |
 | `glue/isa8888_cd.cpp` | the PicoGUS's CD-ROM drive for DOSBox-X's MSCDEX | GPL-2.0-or-later |
 | `software/core/cards`, `software/core/backends` | all bridge logic, copied into `upstream/src/hardware` by `build.ps1` | MIT |

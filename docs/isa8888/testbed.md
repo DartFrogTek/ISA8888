@@ -257,11 +257,24 @@ The UDS-IS11 has holes for a 50-pin header (CON1, pin 1 is the square one). With
 
 If `scsi-test` finds drives that "left the bus early", at IDs that change from run to run, look at `bluescsi.ini` and `log.txt` on the SD card. A line `InitiatorMode=1`, left from imaging a drive, overrides the jumpers: the BlueSCSI then looks for drives itself. In the quiet second DB0, DB7, DBP and SEL are on. Remove the line, then switch the power off and on.
 
+## 16-bit DMA
+
+**Passed on the M93p on 2026-12-29 with a CT2230 on the backplane, playing and recording.** `it8888ctl dma16-test` uses DMA channel 5 with a Sound Blaster 16 at 220h whose mixer register 81h takes a 16-bit channel, such as the CT2230. The card needs DRQ5 (D11) and DACK5# (D10): an open DRQ5 can freeze the PC. Close everything else that uses the card.
+
+```powershell
+.\it8888ctl.exe setup
+.\it8888ctl.exe dma16-test check                # no transfer
+.\it8888ctl.exe dma16-test play                 # four beeps: low (440 Hz) or high (880 Hz)?
+.\it8888ctl.exe dma16-test record heard=high    # what you heard; must end with DMA16 RECORD: PASS
+```
+
+The IT8888's datasheet does not say if channels 5 to 7 count bytes or words. On channel 5 it counts words, and the address registers take the address shifted right by one, as on an AT: the beeps were high, and 4096 recorded words were at the shifted place and nowhere else. Channels 6 and 7 were not tried. To compare the pitch: `[console]::Beep(440,400)` and `[console]::Beep(880,400)` in PowerShell. The buffer has the low tone where a byte address points and the high one where the same registers, read as on an AT, point. `record` writes to the buffer, so it runs last and needs to know what you heard. At the end the card's DMA setting and the driver's channel list are put back.
+
 ## IDE on a sound card
 
 **Simulation only so far (2026-12-26).** `it8888ctl ide-test` is for the IDE header of a sound card such as the CT2940. It switches that part of the card on at 1E8h and 3EEh without an interrupt, names the drives on it, and reads the start of each one twice: a hard disk, or a CD drive with a data CD in it. It only reads.
 
-IDE's data port moves 16 bits at a time, so the card needs all 16 data lines: put it straight into the ISA8888's own slot. The [male-to-male connector](#two-cards-on-one-isa8888) carries only the 8-bit part. If it gets the 16-bit part too, IDE needs from that at least SBHE# (C1), SD8 to SD15 (C11 to C18), IOCS16# (D2) and ground (D18).
+IDE's data port moves 16 bits at a time, so the card needs all 16 data lines: put it straight into the ISA8888's own slot, or on a backplane whose [male-to-male connector](#two-cards-on-one-isa8888) has the 16-bit part. IDE needs from that at least SBHE# (C1), SD8 to SD15 (C11 to C18), IOCS16# (D2) and ground (D18).
 
 ```powershell
 .\it8888ctl.exe setup             # not `setup scsi`, which closes the IDE ports
@@ -361,7 +374,9 @@ A third card can sit on the same backplane. On the M93p on 2026-12-23, with an N
 - `dev_ne2k_prom.ps1`: the NE2000 answered at 300h with the same station address as in a slot of its own.
 - `one_card.ps1`, with the NE2000 fitted but not used: all 720 sectors the same as known-good, 80 uploads and 1196 PicoGUS checks during floppy DMA with none bad.
 
-The male-to-male connector carries only the 8-bit part of the slot, so the NE2000, a 16-bit card, ran as an 8-bit one. Its chip is a Realtek RTL8019 type (page 0 registers 0Ah and 0Bh read 50h 70h), which checks the slot width at reset. The last PROM bytes read 42h 42h there and 57h 57h in a 16-bit slot. With `dev_ne2k_prom.ps1`, only the PROM read has been tested this way. The script's other tests move bytes in an 8-bit slot too, but have not run on the card that way yet. [DOSBox-X](dosbox-x.md#three-cards-on-one-isa8888) has: `-App gusflop -Net` used all three cards at once and passed on 2026-12-23.
+**The 16-bit part (2026-12-29).** The connector on the M93p now has it too, and the NE2000 passed `dev_ne2k_prom.ps1 -Ram` through it with 16-bit transfers, 96 of 96 words. If you make one from PC-XT protoboards: such a board joins its GND fingers (B1, B10, B31) and its +5V fingers (B3, B29) to each other. In a connector where a board sits turned around, or on the 16-bit part, those fingers are signals, so cut the joins first. Here they tied SD6 to SA2 and SA0 to SA9 (empty ports read `BF`). A saw cut close to C18 can also open SD15.
+
+Before that, with the 8-bit part only: the connector carried only the 8-bit part of the slot, so the NE2000, a 16-bit card, ran as an 8-bit one. Its chip is a Realtek RTL8019 type (page 0 registers 0Ah and 0Bh read 50h 70h), which checks the slot width at reset. The last PROM bytes read 42h 42h there and 57h 57h in a 16-bit slot. With `dev_ne2k_prom.ps1`, only the PROM read has been tested this way. The script's other tests move bytes in an 8-bit slot too, but have not run on the card that way yet. [DOSBox-X](dosbox-x.md#three-cards-on-one-isa8888) has: `-App gusflop -Net` used all three cards at once and passed on 2026-12-23.
 
 ## DMA channels without a power-off
 

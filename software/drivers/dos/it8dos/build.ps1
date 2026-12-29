@@ -60,7 +60,13 @@ function Install-Watcom([string]$dir) {
 }
 
 # Which folder: -Watcom, else the saved one, else ask.
-if (-not $Watcom -and (Test-Path $saved)) { $Watcom = (Get-Content $saved -TotalCount 1).Trim() }
+if (-not $Watcom -and (Test-Path $saved)) {
+    # Switching the PC off right after a build can leave this file empty or
+    # full of zero bytes: ask again then.
+    $line = [string](Get-Content $saved -TotalCount 1)
+    if ($line.Trim() -and $line -notmatch '[\x00-\x1f]') { $Watcom = $line.Trim() }
+    else { Write-Host "The saved Open Watcom folder in $saved is damaged." }
+}
 if (-not $Watcom) {
     $Watcom = Read-Host "Open Watcom folder (Enter = $defaultDir)"
     if (-not $Watcom) { $Watcom = $defaultDir }

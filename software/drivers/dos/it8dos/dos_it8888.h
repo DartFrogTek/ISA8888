@@ -171,6 +171,8 @@ void it8_out32(u16 port, u32 v);
 
 /* PCI config */
 int it8_pci_find(u16 vendor, u16 device, IT8_PCI_DEV *out);
+int it8_pci_find_n(u16 vendor, u16 device, unsigned n, IT8_PCI_DEV *out);   /* the n-th one, from 1 */
+int it8_find_card(IT8_PCI_DEV *out);   /* the IT8888 that it8_card names; says so if there is none (dos_svc.c) */
 u32 it8_pci_read(u8 bus, u8 dev, u8 fn, u8 off, u8 width);
 void it8_pci_write(u8 bus, u8 dev, u8 fn, u8 off, u8 width, u32 val);
 IT8_STATUS it8_enable_command_bits(IT8_CONTEXT *ctx);
@@ -226,11 +228,15 @@ int it8_cmd_path(void);
 int it8_cmd_gussetup(void);
 int it8_cmd_gusup(int argc, char **argv);
 int it8_cmd_clock(void);
+int it8_cmd_dma(void);                  /* 128 KB below 16 MB for gus8888: it8dma.h */
 
 /* the high alias block (dos_pci.c): card port P is at P + it8_alias, the
    IT8888's DDMA registers at it8_alias + 380h.  8000h unless -a / IT8ALIAS
    gives another 4 KB block (a PC whose root bus owns no 8000-8FFF). */
 extern u16 it8_alias;
+/* which ISA8888, counted from 1 in the order of their PCI places (-c n).  The
+   second one's port block is 9000h, and so on, unless -a gives another. */
+extern unsigned it8_card;
 
 /* helpers */
 void it8_zero_context(IT8_CONTEXT *ctx);

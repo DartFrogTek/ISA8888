@@ -9,6 +9,12 @@
 #include <stdint.h>
 #include <string.h>
 
+/* byte `at` of the transfer that starts at sector lba: a caller with no room for a disk in memory has its own */
+#ifndef SC_GET
+#define SC_GET(c, lba, at) ((c)->disk[(size_t)(lba) * 512u + (at)])
+#define SC_PUT(c, lba, at, v) ((c)->disk[(size_t)(lba) * 512u + (at)] = (v))
+#endif
+
 enum { SC_FREE = 0, SC_SELECTED, SC_BYTE, SC_ACKED };
 #define SC_SEL (1ul << 9)
 #define SC_BSY (1ul << 10)
@@ -54,7 +60,7 @@ typedef struct scsi_card {
   int dma;                    /* 1 = from the drive, 2 = to it: waits for the block count */
   int run, irq, end, sent;    /* the buffer has the bus; the 5380's calls */
   uint8_t left, buf[128];     /* blocks still to come over the bus */
-  int tear;
+  int tear, torn_rst;
   int have;                   /* bytes in the buffer */
   uint32_t through, touched;  /* bytes through the buffer; accesses that were not allowed */
 } scsi_card;
@@ -78,7 +84,7 @@ static uint8_t sc_in(const scsi_card *c)
     case 0x25: { uint32_t l = c->blocks - 1; return c->at < 4 ? (uint8_t)(l >> (24 - 8 * c->at)) : c->at == 6 ? 2 : 0; }
     default: {
       uint32_t lba = sc_lba(c);
-      if (c->disk) return lba + c->at / 512 < c->blocks ? c->disk[(size_t)lba * 512u + c->at] : 0xEE;
+      if (c->disk) return lba + c->at / 512 < c->blocks ? SC_GET(c, lba, c->at) : 0xEE;
       return sc_block(lba + c->at / 512, c->at % 512);
     }
   }
@@ -171,7 +177,7 @@ static void sc_run(scsi_card *c)
     case SC_BYTE:
       if (!(b & SC_ACK)) return;
       if (c->phase == 0x18) c->msg = (uint8_t)b;
-      if (c->phase == 0 && !c->lose && sc_lba(c) + c->at / 512 < c->blocks) c->disk[(size_t)sc_lba(c) * 512u + c->at] = (uint8_t)b;
+      if (c->phase == 0 && !c->lose && sc_lba(c) + c->at / 512 < c->blocks) SC_PUT(c, sc_lba(c), c->at, (uint8_t)b);
       if (c->phase == 8) {
         if (c->at < 10) c->cdb[c->at] = (uint8_t)b;
         if (!c->at) c->n = (b & 0xE0) ? 10 : 6;
@@ -201,7 +207,7 @@ static void sc_pump(scsi_card *c)
     v = c->dma == 1 ? sc_in(c) : c->buf[i];
     if (c->buf_bad && ++c->through % (uint32_t)c->buf_bad == 0) v ^= 0x20;
     if (c->dma == 1) c->buf[i] = v;
-    else if (!c->lose && sc_lba(c) + c->at / 512 < c->blocks) c->disk[(size_t)sc_lba(c) * 512u + c->at] = v;
+    else if (!c->lose && sc_lba(c) + c->at / 512 < c->blocks) SC_PUT(c, sc_lba(c), c->at, v);
     if (++c->at >= c->n) sc_after(c);
   }
   c->have = c->dma == 1 ? 128 : 0;
@@ -284,7 +290,7 @@ static uint8_t sc_read(scsi_card *c, int off)
   if (c->run) { ++c->touched; return 0xFF; }
   sc_run(c);
   b = sc_bus(c);
-  if (r == 4 && c->tear && !(c->icr & 0x8C)) { --c->tear; return 0x60; }   /* BSY and REQ, in no phase */
+  if (r == 4 && c->tear && !(c->icr & 0x8C)) { --c->tear; return c->torn_rst ? 0x80 : 0x60; }   /* the reset line; BSY and REQ, in no phase */
   if (r == 4 && c->spikes && ++c->looks % (uint32_t)c->spikes == 0) b |= SC_BSY;
   switch (r) {
     case 0: case 6: return (uint8_t)b;

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * gus8888 - a sound card behind the ISA8888 (a Gravis UltraSound or a PicoGUS
- * in GUS mode) for games on real DOS, a resident program.
+ * gus8888 - a sound card behind the ISA8888 (a Gravis UltraSound, a Sound
+ * Blaster, or a PicoGUS in any mode but USB) for games on real DOS, a resident
+ * program.
  *
  *   it8dos setup            once per boot
  *   gus8888                 load it (gusload.bat loads what it needs first)
@@ -16,6 +17,14 @@
  *   gus8888 /c=DOOM         one line, PASS or FAIL, on what it did since the
  *                           last /k or /c
  *   gus8888 /p              load it, and do not use the card's real interrupt
+ *   gus8888 /joy            load it, with the PicoGUS's joystick port
+ *   gus8888 /sb             load it for the Sound Blaster, with a GUS next to it
+ *   gus8888 /set            the SET BLASTER line for a batch file; exit code 2 for
+ *                           a Sound Blaster, 0 for a GUS, 3 for ports only
+ *
+ * A PicoGUS says which mode it is in (`it8dos mode` changes it), and the ports of
+ * that mode are caught: GUS, AdLib, Tandy and CMS, and its MIDI port in all of them.
+ * All but the GUS and the Sound Blaster are port accesses only, without DMA.
  *
  * A game talks to a GUS at 240h, to the PC's DMA chip, and waits for IRQ 5.
  * The card is at 8240h, its DMA goes through the IT8888, and its interrupt
@@ -54,6 +63,9 @@
 #include "../../../core/include/isa8888/it8888_cfg.h"
 #include "../../../core/cards/isa8888_bridge.h"
 #include "../../../core/cards/isa8888_dosfront.h"
+#include "../../../core/cards/isa8888_pair.h"
+#include "../../../core/cards/isa8888_find.h"
+#include "../../../core/cards/isa8888_pgus.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -63,13 +75,16 @@ typedef uint64_t u64;
 #define SLOW_US   20000u
 #define TICK_HZ   1024u
 #define RTC_US    977u                /* 1 / TICK_HZ */
+#define SB_LAG_US 3000u                /* the card plays this far behind the game's DMA chip, which looks at each tick */
 #define PIO_MAX   256u                /* uploads up to this size without DMA */
+#define SLICE_US  800u                /* a larger one that the CPU sends: this long at a tick, then as long a rest */
 #define LOW_ID    0xD888u
 #define HEAP      (3500u * 1024u)
 #define JOB_STACK 16384u
 
 /* ---- the low-memory segment: gus_ldr.asm ---- */
 
+#define P16_MAX   12u                 /* also in gus16.c */
 typedef struct gus_status {
   u32 version;
   u8 stopped, irq, dma, qpi;
@@ -97,18 +112,34 @@ typedef struct gus_status {
   u8 each, pad2;                /* a key for every round of playing, 0 = none */
   u16 freed;                    /* times the timer was in service for good: timer_free() */
   u32 w_came, w_nobody, w_missed, m_wire; /* it came; the card had nothing; the card asked and it did not come */
+  u8 mode, has;                 /* the PicoGUS's mode, 0 = a GUS that is none; ISA8888_PGUS_* that are caught */
+  u16 pad3;
+  u32 m_ports;                  /* accesses at the last /k or /c */
+  u8 sb, sb_minor;              /* a Sound Blaster is played: its DSP version */
+  u16 sb_held;                  /* starts that waited for the floppy */
+  u32 sb_starts, sb_card, sb_timed, sb_pauses, sb_away; /* sounds; their interrupts, by the card and by the clock; pauses for the floppy, the longest in ms */
+  u32 m_starts;
+  u8 irq2, dma2;                /* the GUS's next to that Sound Blaster, 0 = there is none */
+  u16 pad4;
   char last[80];                /* the last warning */
+  /* for gus16.exe, the way in for programs with a 16-bit DOS extender */
+  u32 p16_call;                 /* the real-mode address to call for an access, as QPI does; 0 = none */
+  u16 p16[P16_MAX][2];          /* the ports: first, how many */
+  u8 p16_n, p16_on;             /* that program is loaded */
+  u16 pad5;
+  u32 p16_ports, p16_popfs;     /* its counts; the accesses are in rm_ports too */
+  u32 dma_at;                         /* the memory for the card's DMA */
 } gus_status;
 
-typedef char status_fits[sizeof(gus_status) <= 400u ? 1 : -1];
+typedef char status_fits[sizeof(gus_status) <= 512u ? 1 : -1];
 
 typedef struct low {
   char sig[4];
   u16 psp, env;
   u32 old2f;
-  u16 keep, paras, my2f, pad;
+  u16 keep, paras, my2f, p16_at;
   u32 qpi;
-  gus_status st;                /* at most 400 bytes: a small stack is above it */
+  gus_status st;                /* at most 512 bytes: a small stack is above it */
 } low;
 
 /* ---- gus_pm.asm ---- */
@@ -213,7 +244,11 @@ static u8 bus, dev, fn;
 static u16 alias = 0x8000u;
 static u8 *dma;
 static u32 dma_phys;
-static u8 dma_card = 1, irq_card = 5;
+static u8 dma_card = 1, irq_card = 5;     /* of the GUS, or of a Sound Blaster alone */
+static u8 dma_sb, irq_sb;                 /* of a Sound Blaster next to a GUS */
+static u8 is_gus = 1;                   /* its GUS is the one to play, not only ports */
+static u8 is_sb;                        /* a Sound Blaster is.  Both: two cards in one game */
+#define MIDI_IRQ 9u                   /* the IRQ 2 of an old PC */
 static int stopped;
 static int in_tick;
 static int in_call;                   /* a handler of the game is running */
@@ -370,6 +405,13 @@ static u32 now32(void)
   return (u32)(t >> 32) * tsc_mult + (u32)(((u64)(u32)t * tsc_mult) >> 32);
 }
 
+static uint64_t f_us(void *c)         /* the same without its end after 71 minutes */
+{
+  u64 t = tsc();
+  (void)c;
+  return (t >> 32) * tsc_mult + (((u64)(u32)t * tsc_mult) >> 32);
+}
+
 static u32 bios_ticks(void) { return *(volatile u32 *)LIN(0x46C); }
 static void wait_tick(void)
 {
@@ -432,10 +474,19 @@ static void cfg_wr(u8 off, u8 w, u32 v)
 }
 #endif
 
-static int took(u32 t0, u16 where)
+/* ---- the other drivers on this ISA8888 (it8share.h) ---- */
+
+typedef volatile struct it8_share *it8sh_t;
+#define IT8SH_FAR
+static u32 it8sh_tsc(void) { return (u32)tsc(); }
+#include "../it8dos/it8share.h"
+#include "../it8dos/it8dma.h"
+
+static int took(u32 t0, u16 where, u8 wr)
 {
   u32 us = now32() - t0;
   gus_status *s = &lo->st;
+  it8sh_touch((u8)(IT8SH_LAST_SND | wr));
   s->accesses++;
   if (us > s->max_us)
     s->max_us = us;
@@ -444,86 +495,103 @@ static int took(u32 t0, u16 where)
     s->stopped = 1;
     s->slow_us = us;
     s->slow_port = where;
+    sh->stopped = 1;
   }
   return stopped ? -1 : 0;
+}
+
+/* Before each access.  Everything here runs with interrupts off. */
+static int may(void)
+{
+  if (sh->stopped)
+    stopped = 1;
+  if (stopped)
+    return 0;
+  if (!((sh->turn & IT8SH_LONG) && (sh->last & IT8SH_LAST_SND)))
+    it8sh_pace();                     /* our own DMA, and nobody else's access before */
+  return 1;
 }
 
 static int p_r8(void *c, uint16_t port, uint8_t *v)
 {
   u32 t;
   (void)c;
-  if (stopped)
+  if (!may())
     return -1;
   t = now32();
   *v = hw_in8(port);
-  return took(t, port);
+  return took(t, port, 0);
 }
 static int p_w8(void *c, uint16_t port, uint8_t v)
 {
   u32 t;
   (void)c;
-  if (stopped)
+  if (!may())
     return -1;
   t = now32();
   hw_out8(port, v);
-  return took(t, port);
+  return took(t, port, 1);
 }
 static int p_r16(void *c, uint16_t port, uint16_t *v)
 {
   u32 t;
   (void)c;
-  if (stopped)
+  if (!may())
     return -1;
   t = now32();
   *v = hw_in16(port);
-  return took(t, port);
+  return took(t, port, 0);
 }
 static int p_w16(void *c, uint16_t port, uint16_t v)
 {
   u32 t;
   (void)c;
-  if (stopped)
+  if (!may())
     return -1;
   t = now32();
   hw_out16(port, v);
-  return took(t, port);
+  return took(t, port, 1);
 }
 static int p_w32(void *c, uint16_t port, uint32_t v)
 {
   u32 t;
   (void)c;
-  if (stopped)
+  if (!may())
     return -1;
   t = now32();
   hw_out32(port, v);
-  return took(t, port);
+  return took(t, port, 1);
 }
 static int p_cfr(void *c, uint8_t off, uint8_t w, uint32_t *v)
 {
   u32 t;
   (void)c;
-  if (stopped)
+  if (!may())
     return -1;
   t = now32();
   *v = cfg_rd32(bus, dev, fn, off) >> ((off & 3u) * 8u);
   if (w < 4)
     *v &= w == 2 ? 0xFFFFu : 0xFFu;
-  return took(t, off);
+  return took(t, off, 0);
 }
 static int p_cfw(void *c, uint8_t off, uint8_t w, uint32_t v)
 {
   u32 t;
   (void)c;
-  if (stopped)
+  if (!may())
     return -1;
   t = now32();
   cfg_wr(off, w, v);
-  return took(t, off);
+  return took(t, off, 1);
 }
 static uint32_t p_ticks(void *c) { (void)c; return now32(); }
 static int p_dmaw(void *c, uint32_t off, const uint8_t *data, uint32_t n)
 {
   (void)c;
+#ifdef GUS_QEMU
+  if (sbe.ctx)
+    s_advance((sim_ctx *)sbe.ctx);    /* what the card took so far was the old data */
+#endif
   memcpy(dma + off, data, n);
   return 0;
 }
@@ -594,6 +662,144 @@ static int f_job_done(void *c, int wait)
   return 1;
 }
 
+/* ---- turns: one armed DMA channel at a time ----
+
+   All of this runs in interrupts and caught accesses, perhaps inside
+   fd8888's wait for a track.  So nothing here waits for the floppy. */
+
+static int my_turn(void)              /* a DMA of ours is armed, for one upload or for as long as a Sound Blaster plays */
+{
+  u8 t = sh->turn & (u8)~IT8SH_LONG;
+  return t != IT8SH_NONE && t != IT8SH_FDC;
+}
+static int (*svc_arm)(void *, unsigned, uint32_t, uint64_t);
+static int (*svc_finish)(void *, int *);
+
+static int t_ready(void *c)           /* arm_ready, as in core/cards/isa8888_share.c */
+{
+  int ready = sh->turn == IT8SH_NONE && (!sh->wants || sh->next);
+  (void)c;
+  if (!ready && sh->turn == IT8SH_FDC && !sh->next)
+    sh->deferred++;
+  if (ready || sh->turn == IT8SH_FDC)
+    sh->next = 1;                     /* else the floppy waits for the last upload: it is next */
+  sh->kept_tsc = it8sh_tsc();
+  return ready;
+}
+static int t_stuck(void *c)
+{
+  (void)c;
+  if (sh->turn == IT8SH_NONE)
+    return 0;
+  sh->by_cpu++;
+  sh->next = 0;
+  return 1;
+}
+static int t_arm(void *c, unsigned ch, uint32_t n, uint64_t deadline)
+{
+  uint8_t v;
+  int rc;
+  if (sh->turn != IT8SH_NONE)
+    return -1;
+  sh->next = 0;
+  if (sh->guard && (sh->last & IT8SH_LAST_WR)) {
+    sh->guard_reads++;
+    if (p_r8(NULL, sh->guard, &v))
+      return -1;
+  }
+  sh->turn = (u8)(1u + ch);
+  rc = svc_arm(c, ch, n, deadline);
+  if (rc)
+    sh->turn = IT8SH_NONE;
+  return rc;
+}
+static int sb_guard(void);
+static int t_finish(void *c, int *gone)
+{
+  int rc;
+  if (!my_turn()) {
+    if (gone)
+      *gone = 0;
+    return 0;                         /* it would end the floppy's */
+  }
+  if ((sh->turn & IT8SH_LONG) && sb_guard())
+    return -1;
+  rc = svc_finish(c, gone);
+  sh->turn = IT8SH_NONE;
+  sh->kept_tsc = it8sh_tsc();
+  return rc;
+}
+
+/* A Sound Blaster's DMA stays armed while the card plays.  When the floppy waits
+   for its turn, the core pauses the card, and it plays on when the floppy has
+   been quiet for a while: not in the short gaps between two tracks. */
+#define QUIET_US 150000u
+static int (*svc_ring)(void *, unsigned, uint32_t);
+static u32 fdc_at;                    /* the floppy was last at it, | 1; 0 = never */
+
+static void fdc_note(void)
+{
+  if (sh->turn == IT8SH_FDC || sh->wants)
+    fdc_at = now32() | 1u;
+}
+/* The access before an arm or a finish is a read, whoever made the last one. */
+static int sb_guard(void)
+{
+  uint8_t v;
+  return (sh->last & IT8SH_LAST_WR) ? p_r8(NULL, (u16)(alias + 0x22Cu), &v) : 0;
+}
+static int t_wanted(void *c) { (void)c; return sh->wants; }
+static int t_ring_ready(void *c)
+{
+  (void)c;
+  fdc_note();
+  return sh->turn == IT8SH_NONE && !(fdc_at && now32() - fdc_at < QUIET_US);
+}
+static int t_ring(void *c, unsigned ch, uint32_t n)
+{
+  int rc;
+  if (sh->turn != IT8SH_NONE || sb_guard())
+    return -1;
+  sh->turn = (u8)(1u + ch);
+  rc = svc_ring(c, ch, n);
+  sh->turn = rc ? IT8SH_NONE : (u8)((1u + ch) | IT8SH_LONG);
+  return rc;
+}
+
+/* The block of an older driver, or a new one. */
+static int share_open(void)
+{
+  rm_regs r;
+  u32 m;
+  memset(&r, 0, sizeof r);
+  r.eax = 0x5200;                     /* DOS's list of its memory blocks */
+  if (rm_int(0x21, &r))
+    return 0;
+  for (m = *(u16 *)LIN(((u32)r.es << 4) + (r.ebx & 0xFFFFu) - 2u); m && m < 0xFFFFu;) {
+    const u8 *h = (const u8 *)LIN(m << 4);
+    if (h[0] != 'M' && h[0] != 'Z')
+      break;
+    if (*(const u16 *)(h + 1) == IT8SH_OWNER && !memcmp(h + 8, IT8SH_NAME, 8) && !memcmp(h + 16, IT8SH_NAME, 8)) {
+      sh = (it8sh_t)LIN((m + 1u) << 4);
+      return sh->version == IT8SH_VERSION;
+    }
+    if (h[0] == 'Z')
+      break;
+    m += *(const u16 *)(h + 3) + 1u;
+  }
+  memset(&r, 0, sizeof r);
+  r.eax = 0x4800;
+  r.ebx = IT8SH_PARAS;
+  if (rm_int(0x21, &r) || (r.flags & 1u))
+    return 0;
+  m = (r.eax & 0xFFFFu) << 4;
+  *(u16 *)LIN(m - 15u) = IT8SH_OWNER;
+  memcpy(LIN(m - 8u), IT8SH_NAME, 8);
+  sh = (it8sh_t)LIN(m);
+  it8sh_init(tsc_mult);
+  return 1;
+}
+
 /* ---- the PC around the card (isa8888_dosfront) ---- */
 
 /* The time from an entry to its end, without the game's handlers inside. */
@@ -611,9 +817,30 @@ static unsigned level;                /* handlers at work */
 static void hold(u8 why);
 static void release(u8 why);
 
+/* The MIDI port's interrupt.  Only for a game that has taken it over: the BIOS
+   takes an interrupt that nobody expects for a fault, and may shut off another
+   one that is at work.  Games written for IRQ 2 open that and not IRQ 9, so its
+   mask does not count. */
+static u32 midi_vec[2];               /* the real-mode vectors 0Ah and 71h with no game */
+static u32 midi_now(unsigned i) { return *(volatile u32 *)LIN(i ? 0x71u * 4u : 0x0Au * 4u); }
+static int midi_open(void)
+{
+  return (midi_now(0) != midi_vec[0] || midi_now(1) != midi_vec[1]) && !(in8(0x21) & 4u);
+}
+/* The BIOS's handler for IRQ 9 calls that for IRQ 2, or should.  So a game that
+   has only the old one is called without the BIOS. */
+static void midi_call(void)
+{
+  rm_regs r;
+  memset(&r, 0, sizeof r);
+  (void)rm_int(midi_now(1) != midi_vec[1] ? 0x71u : 0x0Au, &r);
+}
+
 static int f_irq_open(void *c, unsigned irq)
 {
   (void)c;                            /* a timer interrupt came in, so interrupts are on */
+  if (irq == MIDI_IRQ)
+    return midi_open();
   if (irq < 8u)
     return !((in8(0x21) >> irq) & 1u);
   return !((in8(0xA1) >> (irq - 8u)) & 1u) && !(in8(0x21) & 4u);
@@ -629,11 +856,15 @@ static void f_irq_call(void *c, unsigned irq)
     /* The timer waits, or its handler could come inside this one: a tick in
        there does not see how deep it is, the stack is ours. */
     int inside = !in_call;
+    u32 at = g_dx, sel = g_cx & 0xFFFFu;
     if (inside)
       hold(HOLD_CALL);
     in_call++;
     acct_out();                       /* the handler's time is the game's */
-    call_vector(g_dx, g_cx & 0xFFFFu);
+    if (irq == MIDI_IRQ)
+      midi_call();                    /* the games that need it are real-mode ones */
+    else
+      call_vector(at, sel);
     acct_in();
     in_call--;
     if (inside)
@@ -671,6 +902,14 @@ static void f_mem_read(void *c, uint32_t phys, uint8_t *dst, uint32_t n)
 static void f_log(void *c, int level, const char *msg)
 {
   (void)c;
+#ifdef GUS_QEMU
+  if (sbe.ctx) {
+    for (; *msg; ++msg)
+      out8(0x402, (u8)*msg);
+    out8(0x402, 10);
+    return;
+  }
+#endif
   if (level > ISA8888_LOG_WARN)
     return;
   strncpy(lo->st.last, msg, sizeof lo->st.last - 1);
@@ -1345,6 +1584,32 @@ static void wire_mask(int off)
   }
 }
 
+/* The network card's packet driver (ne8888), if there is one: it is a real-mode
+   program and has neither the interrupt line nor a clock that a game leaves
+   alone, so it is called from here.  Its time is not the game's, but its
+   receivers are called with interrupts off too.  1 = it was called. */
+static int net_look(void)
+{
+  static int inside;
+  rm_regs r;
+  uint8_t v;
+  u32 to = sh->net_entry;
+  if (!to || inside || in_call || stopped || (my_turn() && !(sh->turn & IT8SH_LONG)) || (sh->net_wait == 2u && sh->turn == IT8SH_FDC))
+    return 0;
+  if (!sh->net_wait && (p_r8(NULL, sh->net_port, &v) || v == 0xFFu || !(v & sh->net_bits)))
+    return 0;
+  inside = 1;
+  sh->net_calls++;
+  memset(&r, 0, sizeof r);
+  hold(HOLD_CALL);
+  in_call++;
+  (void)rm_far(to, &r);
+  in_call--;
+  release(HOLD_CALL);
+  inside = 0;
+  return 1;
+}
+
 /* The line is off: serve the card, and on again if that is over. */
 static void wire_serve(void)
 {
@@ -1438,6 +1703,8 @@ void pm_wire(void *frame)
     }
     (void)depth((const u32 *)frame, t);
     wake_clock();
+    if (net_look())
+      wire.found = 1;                 /* its card pulls the same line */
     wire_serve();
   }
   acct_out();
@@ -1544,8 +1811,45 @@ static u8 g_r(u16 off)
 }
 static void g_reg(u8 r, u8 v) { g_w(0x103, r); g_w(0x105, v); }
 static void card_quiet(void) { g_reg(0x45, 0); g_w(8, 4); g_w(9, 0x60); g_w(9, 0x80); (void)g_r(6); }
+/* A Sound Blaster: its DSP makes an interrupt when it is told to. */
+static u8 s_r(u16 off)
+{
+  u8 v = 0;
+  (void)p_r8(NULL, (u16)(alias + 0x220u + off), &v);
+  return v;
+}
+static void s_w(u16 off, u8 v)
+{
+  (void)s_r(0xC);
+  (void)p_w8(NULL, (u16)(alias + 0x220u + off), v);
+  (void)s_r(0xC);
+}
+static void sb_quiet(void)
+{
+  unsigned i;
+  s_w(6, 1);
+  wait_us(10);
+  s_w(6, 0);
+  wait_us(300);
+  for (i = 0; i < 20u && !(s_r(0xE) & 0x80u); ++i)
+    wait_us(100);
+  (void)s_r(0xA);
+  (void)s_r(0xE);
+}
+static int sb_raise(void)
+{
+  unsigned i;
+  for (i = 0; i < 100u && (s_r(0xC) & 0x80u); ++i)
+    wait_us(10);
+  s_w(0xC, 0xF2);
+  return !stopped;
+}
 static void card_start(void)
 {
+  if (is_sb) {
+    sb_quiet();
+    return;
+  }
   g_reg(0x4C, 0);
   wait_us(1000);
   g_reg(0x4C, 1);
@@ -1557,6 +1861,8 @@ static void card_start(void)
 static int card_raise(void)
 {
   u32 t;
+  if (is_sb)
+    return sb_raise();
   g_reg(0x46, 0xF4);
   g_reg(0x45, 0x04);
   g_w(8, 4);
@@ -1566,7 +1872,16 @@ static int card_raise(void)
       return 1;
   return 0;
 }
-static void card_end(void) { card_quiet(); g_reg(0x4C, 0); (void)g_r(6); }
+static void card_end(void)
+{
+  if (is_sb) {
+    sb_quiet();
+    return;
+  }
+  card_quiet();
+  g_reg(0x4C, 0);
+  (void)g_r(6);
+}
 #endif
 
 /* Finds the line and puts it on an IRQ that no game uses for the card.
@@ -1586,13 +1901,20 @@ static void wire_find(int use)
   for (i = lpc_n; i-- > 0;) {
     rt[i] = pc_rd8(lpc, lpc_reg(i));
     /* an IRQ that is PCI's already */
-    if (!(rt[i] & 0x80u) && (rt[i] & 15u) >= 9u && (rt[i] & 15u) != 13u)
+    if (!(rt[i] & 0x80u) && (rt[i] & 15u) > MIDI_IRQ && (rt[i] & 15u) != 13u)
       t = rt[i] & 15u;
   }
   if (!t)
-    for (i = 11; i >= 9u && !t; --i)  /* else one that nothing uses */
+    for (i = 11; i > MIDI_IRQ && !t; --i) /* else one that nothing uses; IRQ 9 is the MIDI port's */
       if (in8(0xA1) & (1u << (i - 8u)))
         t = i;
+  if (sh->net_port) {                 /* the network card may hold the line: off until its driver is called */
+    uint8_t v;
+    (void)p_r8(NULL, sh->net_port, &v);
+    (void)p_w8(NULL, (u16)(sh->net_port + 8u), 0);
+    (void)p_r8(NULL, sh->net_port, &v);
+    sh->net_wait = 1;
+  }
   card_start();
   none = irr_or(2000);
   if (lpc_n && t)
@@ -1612,13 +1934,13 @@ static void wire_find(int use)
     unsigned was = (rt[pirq] & 0x80u) ? 0 : rt[pirq] & 15u;
     s->w_pirq = (u8)(pirq + 1);
     s->w_was = (u8)was;
-    if (was >= 9u && was != 13u)
+    if (was > MIDI_IRQ && was != 13u)
       t = was;
     if (use) {
       out8(0x4D1, (u8)(elcr1 | (1u << (t - 8u))));
       pc_wr8(lpc, lpc_reg((unsigned)pirq), (u8)t);
       wire.irq = (u8)t;
-    } else if (was == irq_card) {
+    } else if (was == irq_card || was == irq_sb) {
       pc_wr8(lpc, lpc_reg((unsigned)pirq), 0x80);
     }
   } else if (up) {
@@ -1629,7 +1951,7 @@ static void wire_find(int use)
 #ifdef GUS_SIM
     out8(t < 8u ? 0x4D0 : 0x4D1, (u8)(in8(t < 8u ? 0x4D0 : 0x4D1) | (1u << (t & 7u)))); /* an emulator's ISA card */
 #endif
-    if (use && t != irq_card && t != 13u && (in8(t < 8u ? 0x4D0 : 0x4D1) & (1u << (t & 7u))))
+    if (use && t != irq_card && t != MIDI_IRQ && t != 13u && (in8(t < 8u ? 0x4D0 : 0x4D1) & (1u << (t & 7u))))
       wire.irq = (u8)t;
   }
   if (wire.irq) {
@@ -1665,6 +1987,12 @@ static u32 one_port(u16 port, unsigned w, int out, u32 v)
       }
       r |= (uncaught((u16)(port + i), (u32)out, (v >> (i * 8u)) & 0xFFu) & 0xFFu) << (i * 8u);
     }
+    return r;
+  }
+  if (!isa8888_dosfront_owns(front, port)) { /* between two ranges that catch_all() made one */
+    u32 r = 0;
+    for (i = 0; i < w; ++i)
+      r |= (uncaught((u16)(port + i), (u32)out, (v >> (i * 8u)) & 0xFFu) & 0xFFu) << (i * 8u);
     return r;
   }
   if (out) {
@@ -1753,6 +2081,16 @@ static void copy_stats(void)
   isa8888_stats s;
   gus_status *o = &lo->st;
   isa8888_get_stats(isa8888_dosfront_bridge(front), &s);
+  if (is_sb) {
+    o->sb_starts = s.sb_ses_starts;
+    o->sb_card = s.sb_irq_card;
+    o->sb_timed = s.sb_irq_timed;
+    o->sb_pauses = s.sb_ring_pauses;
+    o->sb_away = s.sb_ring_away_ms_max;
+    o->sb_held = (u16)s.sb_ring_held;
+  }
+  if (is_sb && is_gus)
+    isa8888_get_stats(isa8888_dosfront_bridge2(front), &s);
   isa8888_dosfront_get_stats(front, &o->f);
   o->uploads = s.ddma_arms;
   o->upload_bytes = (u32)s.dma_bytes;
@@ -1764,6 +2102,9 @@ static void copy_stats(void)
   o->uploads += s.pio_uploads;
   o->upload_bytes += (u32)s.pio_bytes;
   o->now_us = now32();
+#ifdef GUS_QEMU
+  sim_note(o->last, sizeof o->last);
+#endif
 }
 
 void pm_timer(void *frame)
@@ -1787,7 +2128,9 @@ void pm_timer(void *frame)
     out8(0x20, 0x62);
   }
   timer_free(at_base, t);
+  fdc_note();
   isa8888_dosfront_tick(front);
+  (void)net_look();
   wire_tick();
   keys_tick();
   if (at_base)
@@ -1838,6 +2181,33 @@ static gus_status *resident(void)
   return &((low *)LIN((u32)r.es << 4))->st;
 }
 
+static void say_ports(const gus_status *s)
+{
+  say("%s%s%s%s%s", (s->has & ISA8888_PGUS_OPL) ? "  AdLib at 388h\n" : "",
+      (s->has & ISA8888_PGUS_TANDY) ? "  Tandy 3-voice at C0h, 1E0h and 2C0h\n" : "",
+      (s->has & ISA8888_PGUS_CMS) ? "  CMS / Game Blaster at 220h\n" : "",
+      (s->has & ISA8888_PGUS_MPU) ? "  MIDI at 330h, IRQ 2/9\n" : "",
+      (s->has & ISA8888_PGUS_JOY) ? "  joystick at 201h\n" : "");
+}
+
+/* What games look for.  D and H are the same channel: the card sends 16-bit
+   sound over the 8-bit one. */
+static void say_blaster(unsigned irq, unsigned dma, unsigned major)
+{
+  say("SET BLASTER=A220 I%u D%u%s T%u\n", irq, dma, major < 4u ? "" : dma == 1u ? " H1" : " H3",
+      major < 2u ? 1u : major == 2u ? 3u : major == 3u ? 4u : 6u);
+}
+static int show_set(void)
+{
+  const gus_status *s = resident();
+  if (!s)
+    return 1;
+  if (!s->sb)
+    return s->irq ? 0 : 3;
+  say_blaster(s->irq, s->dma, s->sb);
+  return 2;
+}
+
 static int show(void)
 {
   const gus_status *s = resident();
@@ -1845,18 +2215,42 @@ static int show(void)
     say("gus8888 is not loaded.\n");
     return 1;
   }
-  say("GUS on the ISA8888 for games: 240h, IRQ %u, DMA %u%s\n", s->irq, s->dma,
-      s->qpi ? "" : " (no QPI: protected-mode games only)");
+  if (s->sb)
+    say("Sound Blaster on the ISA8888 for games: DSP %u.%02u at 220h, IRQ %u, DMA %u%s\n", s->sb, s->sb_minor, s->irq, s->dma,
+        s->qpi ? "" : " (no QPI: protected-mode games only)");
+  else if (s->irq)
+    say("GUS on the ISA8888 for games: 240h, IRQ %u, DMA %u%s\n", s->irq, s->dma,
+        s->qpi ? "" : " (no QPI: protected-mode games only)");
+  else
+    say("PicoGUS on the ISA8888 for games, in %s mode%s\n", isa8888_pgus_mode_name(s->mode),
+        s->qpi ? "" : " (no QPI: protected-mode games only)");
+  if (s->irq2)
+    say("  and a GUS at 240h, IRQ %u, DMA %u\n", s->irq2, s->dma2);
+  say_ports(s);
   say("caught accesses     %u from protected mode, %u from real mode, %u to the DMA chip\n", s->pm_ports, s->rm_ports,
       s->f.dma_accesses);
-  say("uploads             %u (%u KB), %u in the background, %u waited for, %u by the CPU, %u with no end\n", s->uploads,
-      s->upload_bytes / 1024u, s->background, s->joins, s->pio, s->timeouts);
-  say("interrupts          %u, not possible at once %u times, not answered by the game %u times\n", s->f.irqs, s->f.irq_waits, s->f.irq_stays);
-  if (s->w_irq)
-    say("the card's own      %u on IRQ %u, %u with the card quiet again, %u did not come%s\n", s->w_came, s->w_irq, s->w_nobody,
-        s->w_missed, s->w_given_up ? ": not used any more, the clock asks the card" : "");
-  else
-    say("the card's own      not used, the clock asks the card\n");
+  if (s->p16_on)
+    say("16-bit extenders    %u of those from real mode came through gus16, %u POPFs replaced\n", s->p16_ports, s->p16_popfs);
+  if (s->has & ISA8888_PGUS_MPU)
+    say("MIDI interrupts     %u\n", s->f.midi_irqs);
+  if (s->sb) {
+    say("sounds started      %u, %u block ends told by the card, %u by the clock\n", s->sb_starts, s->sb_card, s->sb_timed);
+    if (s->sb_pauses || s->sb_held)
+      say("paused              %u times for the floppy, for %u ms at most; %u sounds waited for it\n", s->sb_pauses, s->sb_away, s->sb_held);
+    if (s->irq2)
+      say("GUS uploads         %u (%u KB), %u of them by the CPU, %u with no end; %u interrupts\n", s->uploads,
+          s->upload_bytes / 1024u, s->pio, s->timeouts, s->f.irqs2);
+    say("interrupts          %u, not possible at once %u times, not answered by the game %u times\n", s->f.irqs, s->f.irq_waits, s->f.irq_stays);
+  } else if (s->irq) {
+    say("uploads             %u (%u KB), %u in the background, %u waited for, %u by the CPU, %u with no end\n", s->uploads,
+        s->upload_bytes / 1024u, s->background, s->joins, s->pio, s->timeouts);
+    say("interrupts          %u, not possible at once %u times, not answered by the game %u times\n", s->f.irqs, s->f.irq_waits, s->f.irq_stays);
+    if (s->w_irq)
+      say("the card's own      %u on IRQ %u, %u with the card quiet again, %u did not come%s\n", s->w_came, s->w_irq, s->w_nobody,
+          s->w_missed, s->w_given_up ? ": not used any more, the clock asks the card" : "");
+    else
+      say("the card's own      not used, the clock asks the card\n");
+  }
   say("clock               %u ticks, %u while busy, the longest %u us, %u for the BIOS\n", s->f.ticks, s->f.busy_ticks,
       s->max_tick_us, s->bios_waits);
   if (s->woken)
@@ -1866,7 +2260,12 @@ static int show(void)
     say("timer stuck         and set free %u times\n", s->freed);
   say("timer interrupts    %u lost ones made up, one every %u us at last, changed %u times\n", s->made_up, s->pit_us, s->pit_sets);
   say("POPFDs replaced     %u\n", s->popfs);
+  if (s->dma_at)
+    say("the card's memory   at %u KB%s\n", s->dma_at >> 10, s->dma_at < 0xA0000u ? ", taken from DOS" : "");
   say("card accesses       %u, the slowest %u us\n", s->accesses, s->max_us);
+  if (s->version >= 5u && share_open() && sh->fdc_turns)
+    say("with the floppy     %u floppy transfers, %u uploads waited for one, %u went by the CPU then, %u accesses meanwhile\n",
+        sh->fdc_turns, sh->deferred, sh->by_cpu, sh->during_fdc);
   if (s->keys_sent || s->n_keys)
     say("keys typed          %u\n", s->keys_sent);
   if (s->f.reentered || s->bad_mem)
@@ -1876,6 +2275,8 @@ static int show(void)
     say("last warning        %s\n", s->last);
   if (s->stopped)
     say("STOPPED: an access at %Xh took %u us. Power off at the wall for 30 seconds.\n", s->slow_port, s->slow_us);
+  else if (s->version >= 5u && sh && sh->stopped)
+    say("STOPPED: another driver had a slow access (fd8888 /s, ne8888 /s). Power off at the wall for 30 seconds.\n");
   return 0;
 }
 
@@ -1885,7 +2286,7 @@ static int keys_or_check(const u8 *tail, int check, int play)
   static char arg[128];
   gus_status *s = resident();
   char *p, *end;
-  u32 up, irq, own, t_o, i, sec, us, ticks, bios, busy, clock, to = 0, n_first;
+  u32 up, irq, own, t_o, i, sec, us, ticks, bios, busy, clock, to = 0, n_first, ports;
   if (!s) {
     if (check)
       say("FAIL  gus8888 is not loaded\n");
@@ -1917,6 +2318,23 @@ static int keys_or_check(const u8 *tail, int check, int play)
   s->m_timeouts = s->timeouts;
   s->m_wire = s->w_came;
   s->m_ticks = s->f.ticks;
+  ports = s->f.ins + s->f.outs - s->m_ports;
+  s->m_ports += ports;
+  if (check && !s->irq) {             /* ports only */
+    int bad = !ports || s->stopped || s->f.reentered;
+    say("%s  %-24s %u accesses in %u s, slowest %u us, driver %u%% of the time, the PC's clock at %u%%%s\n",
+        bad ? "FAIL" : "PASS", p, ports, sec, s->max_us, busy, clock, s->stopped ? ", STOPPED: power off" : "");
+    return bad ? 5 : 0;
+  }
+  if (check && s->sb) {
+    u32 n = s->sb_starts - s->m_starts;
+    int bad = !n || !irq || s->stopped || s->f.reentered || s->bad_mem;
+    s->m_starts = s->sb_starts;
+    say("%s  %-24s %u sounds started, %u interrupts in %u s, slowest access %u us, driver %u%% of the time, the PC's clock at %u%%%s\n",
+        bad ? "FAIL" : "PASS", p, n, irq, sec, s->max_us, busy, clock, s->stopped ? ", STOPPED: power off" : "");
+    return bad ? 5 : 0;
+  }
+  s->m_starts = s->sb_starts;
   if (check) {
     int bad = !up || !irq || t_o || s->stopped || s->f.reentered || s->bad_mem;
     say("%s  %-24s %u uploads, %u with no end, %u interrupts (%u from the card's own line) in %u s, slowest access %u us, "
@@ -1983,17 +2401,17 @@ static int find_it8888(void)
 
 static int su_rd(void *c, uint8_t off, uint32_t *v) { (void)c; *v = cfg_rd32(bus, dev, fn, off); return 0; }
 
-/* `it8dos setup` ran this boot, and the bridges pass the port block.  Reads only. */
-static int is_set_up(void)
+/* `it8dos setup` ran this boot, and the bridges pass the port block.  Reads only.
+   *open: isa8888_setup_state's. */
+static int is_set_up(int *open)
 {
   isa8888_setup_ops op;
   isa8888_pci_node n[ISA8888_PATH_MAX];
   isa8888_bridge_plan pl;
   unsigned up = 0, i;
-  int pgus;
   memset(&op, 0, sizeof op);
   op.cfg_read = su_rd;
-  if (isa8888_setup_state(&op, alias, &pgus) != ISA8888_SETUP_READY || (cfg_rd32(bus, dev, fn, 4) & 7u) != 7u)
+  if (isa8888_setup_state(&op, alias, open) != ISA8888_SETUP_READY || (cfg_rd32(bus, dev, fn, 4) & 7u) != 7u)
     return 0;
   if (bus && !isa8888_path_walk(path_rd, NULL, 0, bus, n, ISA8888_PATH_MAX, &up))
     return 0;
@@ -2008,12 +2426,118 @@ static int is_set_up(void)
 }
 #endif
 
+/* ---- what the PicoGUS has in its present mode ---- */
+
+static isa8888_found pg;
+static u8 want_joy, want_sb, want_both;
+
+/* A Sound Blaster at 220h?  With its IRQ and DMA channel, if its mixer says. */
+static int sb_find(void)
+{
+  u8 v;
+  if (isa8888_find_sb(&be, alias, &pg) || !pg.sb)
+    return 0;
+  if (pg.sb_major >= 4u) {
+    s_w(4, 0x80);
+    v = s_r(5) & 0x0Fu;
+    pg.sb_irq = v == 2u ? 5u : v == 4u ? 7u : v == 8u ? 10u : 0u;
+  }
+  return !stopped;
+}
+
+/* The ports to catch, as the card says it has them. */
+static void pgus_ports(isa8888_config *cfg)
+{
+  const u16 ctrl = isa8888_setup_port(alias, 0x1D0);
+  unsigned has = isa8888_pgus_has(isa8888_pgus_mode_now(pg.pgus_fw, pg.pgus_mode)), on = 0;
+  u16 v = 0;
+#define HP(p) isa8888_setup_port(alias, (p))
+#define AT(cmd, port) (isa8888_pgus_get(&be, ctrl, (cmd), &v) == 0 && v == (port))
+  if (has & ISA8888_PGUS_MPU) {
+    if (AT(ISA8888_PGUS_SET_MPUPORT, 0x330)) {
+      isa8888_config_add_range(cfg, 0x330, 0x331, HP(0x330));
+      cfg->midi_irq = MIDI_IRQ;
+      on |= ISA8888_PGUS_MPU;
+    } else {
+      say("The PicoGUS's MIDI port is off or not at 330h: left alone.\n");
+    }
+  }
+  if ((has & ISA8888_PGUS_OPL) && !(has & ISA8888_PGUS_CD)) {
+    if (AT(ISA8888_PGUS_SET_OPLPORT, 0x388)) {
+      isa8888_config_add_range(cfg, 0x388, 0x38B, HP(0x388));
+      on |= ISA8888_PGUS_OPL;
+    } else {
+      say("The PicoGUS's AdLib is not at 388h: left alone.\n");
+    }
+  }
+  if (has & ISA8888_PGUS_TANDY) {
+    if (AT(ISA8888_PGUS_SET_TANDYPORT, 0x2C0)) {
+      /* the three places where games look for the chip */
+      isa8888_config_add_range(cfg, 0x0C0, 0x0C7, HP(0x2C0));
+      isa8888_config_add_range(cfg, 0x1E0, 0x1E7, HP(0x2C0));
+      isa8888_config_add_range(cfg, 0x2C0, 0x2C7, HP(0x2C0));
+      on |= ISA8888_PGUS_TANDY;
+    } else {
+      say("The PicoGUS's Tandy chip is not at 2C0h: left alone.\n");
+    }
+  }
+  if (has & ISA8888_PGUS_CMS) {
+    if (AT(ISA8888_PGUS_SET_CMSPORT, 0x220)) {
+      isa8888_config_add_range(cfg, 0x220, 0x22F, HP(0x220));
+      on |= ISA8888_PGUS_CMS;
+    } else {
+      say("The PicoGUS's CMS is not at 220h: left alone.\n");
+    }
+  }
+  if (want_joy && (has & ISA8888_PGUS_JOY)) {
+    /* off after each start of the card */
+    if (isa8888_pgus_set8(&be, ctrl, ISA8888_PGUS_SET_JOY, 1) == 0) {
+      isa8888_config_add_range(cfg, 0x201, 0x201, HP(0x201));
+      on |= ISA8888_PGUS_JOY;
+    }
+  }
+#undef AT
+#undef HP
+  lo->st.has = (u8)on;
+}
+
 /* 64 KB for the card's DMA, below 16 MB and inside one 64 KB page.  From XMS;
    128 KB are taken so that a whole page is in them. */
-static int dma_alloc(void)
+/* what "it8dos dma" kept for us before HDPMI took the memory (it8dma.h): its address, or 0 */
+static u32 dma_kept(void)
 {
   rm_regs r;
-  u32 entry, phys;
+  const u8 *l, *h;
+  u32 at;
+  unsigned n;
+  memset(&r, 0, sizeof r);
+  r.eax = 0x4309;
+  if (rm_int(0x2F, &r) || (r.eax & 0xFFu) != 0x43u)
+    return 0;
+  l = (const u8 *)LIN(((u32)r.es << 4) + (r.ebx & 0xFFFFu));
+  h = (const u8 *)LIN(((u32)*(const u16 *)(l + 6) << 4) + *(const u16 *)(l + 4));
+  for (n = *(const u16 *)(l + 2); n && l[1] >= 10u; --n, h += l[1]) {
+    at = *(const u32 *)(h + 2);
+    if (h[0] != 2u || !h[1] || *(const u32 *)(h + 6) != IT8DMA_KB || at + IT8DMA_KB > IT8DMA_LIMIT_KB)
+      continue;
+    at <<= 10;
+    g_ax = 0x800;
+    g_bx = (at + IT8DMA_NAME_AT) >> 16;
+    g_cx = (at + IT8DMA_NAME_AT) & 0xFFFFu;
+    g_si = 0;
+    g_di = 16;
+    dpmi_();
+    if (!g_cf && !memcmp(LIN((g_bx << 16) | (g_cx & 0xFFFFu)), IT8DMA_NAME, 8))
+      return at;
+  }
+  return 0;
+}
+
+/* 128 KB from the XMS driver: the address, or 0 if they are above 16 MB */
+static u32 dma_xms(void)
+{
+  rm_regs r;
+  u32 entry, phys, h;
   memset(&r, 0, sizeof r);
   r.eax = 0x4300;
   if (rm_int(0x2F, &r) || (r.eax & 0xFFu) != 0x80u)
@@ -2025,16 +2549,85 @@ static int dma_alloc(void)
   entry = ((u32)r.es << 16) | (r.ebx & 0xFFFFu);
   memset(&r, 0, sizeof r);
   r.eax = 0x0900;
-  r.edx = 128;
+  r.edx = IT8DMA_KB;
   if (rm_far(entry, &r) || (u16)r.eax != 1u)
     return 0;
+  h = r.edx & 0xFFFFu;
   r.eax = 0x0C00;                     /* lock: DX = its handle */
-  if (rm_far(entry, &r) || (u16)r.eax != 1u)
+  if (!rm_far(entry, &r) && (u16)r.eax == 1u) {
+    phys = (r.edx << 16) | (r.ebx & 0xFFFFu);
+    if (phys + IT8DMA_KB * 1024u <= 0x1000000u)
+      return phys;
+    r.eax = 0x0D00;                   /* too high for the card: give it back */
+    r.edx = h;
+    (void)rm_far(entry, &r);
+  }
+  r.eax = 0x0A00;
+  r.edx = h;
+  (void)rm_far(entry, &r);
+  return 0;
+}
+
+static u32 dos_mem(u32 paras)         /* its segment, or 0 */
+{
+  rm_regs r;
+  memset(&r, 0, sizeof r);
+  r.eax = 0x4800;
+  r.ebx = paras;
+  return rm_int(0x21, &r) || (r.flags & 1u) ? 0 : r.eax & 0xFFFFu;
+}
+
+/* The last resort: 64 KB of DOS memory at a 64 KB boundary.  The address, or 0. */
+static u32 dma_low(void)
+{
+  rm_regs r;
+  u32 seg = dos_mem(1), pad = 0, at;
+  memset(&r, 0, sizeof r);
+  if (!seg)
     return 0;
-  phys = (r.edx << 16) | (r.ebx & 0xFFFFu);
+  r.eax = 0x4900;
+  r.es = (u16)seg;
+  (void)rm_int(0x21, &r);
+  at = (seg + 0xFFFu) & 0xF000u;      /* free memory starts at seg - 1 */
+  if (at > seg + 1u)
+    pad = dos_mem(at - seg - 1u);
+  else if (at == seg + 1u)
+    return 0;
+  seg = dos_mem(0x1000);
+  if (pad) {
+    memset(&r, 0, sizeof r);
+    r.eax = 0x4900;
+    r.es = (u16)pad;
+    (void)rm_int(0x21, &r);
+  }
+  if (seg & 0xFFFu || seg >= 0xA000u) {
+    if (seg) {
+      memset(&r, 0, sizeof r);
+      r.eax = 0x4900;
+      r.es = (u16)seg;
+      (void)rm_int(0x21, &r);
+    }
+    return 0;
+  }
+  return seg << 4;
+}
+
+static int dma_alloc(void)
+{
+  u32 phys = dma_kept();
+  if (!phys)
+    phys = dma_xms();
+  if (!phys) {
+    phys = dma_low();
+    if (phys) {
+      dma = (u8 *)LIN(phys);
+      dma_phys = phys;
+      say("No extended memory below 16 MB is free: 64 KB of DOS memory are used for the card's DMA.\n");
+      return 1;
+    }
+    return 0;
+  }
   phys = (phys + 0xFFFFu) & 0xFFFF0000u;
-  if (phys + 0x10000u > 0x1000000u)
-    return 0;
   g_ax = 0x800;
   g_bx = phys >> 16;
   g_cx = 0;
@@ -2067,6 +2660,42 @@ static int catch_pm(u16 first, u16 n)
   return r.cf ? 0 : 1;
 }
 
+/* HDPMI catches 8 ranges at most, and they can be more: then the two closest become one, and what lies
+   between them goes on to the PC.  Until 2026-12-27 the ninth, the timer's, was not caught, and nobody
+   knew: lost timer interrupts were not made up, and games ran slowly. */
+#define PM_RANGES 8u
+static u16 pm_at[24][2];              /* the first and the last port */
+static unsigned pm_n;
+static void catch_add(u16 first, u16 n)
+{
+  unsigned i;
+  for (i = pm_n++; i && pm_at[i - 1u][0] > first; --i) {
+    pm_at[i][0] = pm_at[i - 1u][0];
+    pm_at[i][1] = pm_at[i - 1u][1];
+  }
+  pm_at[i][0] = first;
+  pm_at[i][1] = (u16)(first + n - 1u);
+}
+
+static int catch_all(void)
+{
+  unsigned i, k;
+  while (pm_n > PM_RANGES) {
+    for (i = k = 1; i < pm_n; ++i)
+      if (pm_at[i][0] - pm_at[i - 1u][1] < pm_at[k][0] - pm_at[k - 1u][1])
+        k = i;
+    pm_at[k - 1u][1] = pm_at[k][1];
+    for (--pm_n; k < pm_n; ++k) {
+      pm_at[k][0] = pm_at[k + 1u][0];
+      pm_at[k][1] = pm_at[k + 1u][1];
+    }
+  }
+  for (i = 0; i < pm_n; ++i)
+    if (!catch_pm(pm_at[i][0], (u16)(pm_at[i][1] - pm_at[i][0] + 1u)))
+      return 0;
+  return 1;
+}
+
 static int qpi(u16 ax, u16 dx, rm_regs *r)
 {
   r->eax = ax;
@@ -2074,8 +2703,17 @@ static int qpi(u16 ax, u16 dx, rm_regs *r)
   return rm_far(qpi_entry, r) || (r->flags & 1u) ? 0 : 1;
 }
 
+static void p16_add(u16 first, u16 n)
+{
+  gus_status *s = &lo->st;
+  if (s->p16_n < P16_MAX) {
+    s->p16[s->p16_n][0] = first;
+    s->p16[s->p16_n++][1] = n;
+  }
+}
+
 /* Jemm's QPIEMU: real-mode programs */
-static int catch_rm(const isa8888_config *cfg)
+static int catch_rm(const isa8888_config *cfg, unsigned n)
 {
   rm_regs r;
   unsigned i, k;
@@ -2094,12 +2732,19 @@ static int catch_rm(const isa8888_config *cfg)
   r.edi = rm_cb & 0xFFFFu;
   if (!qpi(0x1A07, 0, &r))
     return 0;
-  for (i = 0; i < (unsigned)cfg->n_ranges; ++i)
-    for (k = cfg->ranges[i].guest_first; k <= cfg->ranges[i].guest_last; ++k)
-      qpi(0x1A09, (u16)k, &r);
-  for (i = 0; i < sizeof dma_ports / sizeof dma_ports[0]; ++i)
+  for (; n--; ++cfg)
+    for (i = 0; i < (unsigned)cfg->n_ranges; ++i) {
+      for (k = cfg->ranges[i].guest_first; k <= cfg->ranges[i].guest_last; ++k)
+        qpi(0x1A09, (u16)k, &r);
+      p16_add(cfg->ranges[i].guest_first, (u16)(cfg->ranges[i].guest_last - cfg->ranges[i].guest_first + 1u));
+    }
+  for (i = 0; (is_gus || is_sb) && i < sizeof dma_ports / sizeof dma_ports[0]; ++i) {
     for (k = 0; k < dma_ports[i].n; ++k)
       qpi(0x1A09, (u16)(dma_ports[i].first + k), &r);
+    p16_add(dma_ports[i].first, dma_ports[i].n);
+  }
+  lo->p16_at = (u16)((u32)&lo->st.p16_call - (u32)lo); /* where gus16 finds this */
+  lo->st.p16_call = rm_cb;
   return 1;
 }
 
@@ -2120,8 +2765,8 @@ static int settings(void)
       break;
     u = end + 1;
   }
-  if (i < 4 || v[0] != 0x240ul || (v[1] != 1ul && v[1] != 3ul) || (v[3] != 5ul && v[3] != 7ul && v[3] != 3ul)) {
-    say("ULTRASND must be 240,1,1,5,5 (DMA 1 or 3, IRQ 3, 5 or 7).\n");
+  if (i < 4 || v[0] != 0x240ul || (v[1] != 1ul && v[1] != 3ul) || (v[3] != 5ul && v[3] != 7ul && v[3] != 3ul && v[3] != 11ul && v[3] != 12ul)) {
+    say("ULTRASND must be 240,1,1,5,5 (DMA 1 or 3, IRQ 3, 5, 7, 11 or 12).\n");
     return 0;
   }
   dma_card = (u8)v[1];
@@ -2129,11 +2774,34 @@ static int settings(void)
   return 1;
 }
 
+/* BLASTER=A220 I5 D1 ...: the IRQ is the game's choice, the DMA channel is the
+   card's, and an old card cannot say which. */
+static int sb_settings(void)
+{
+  const char *b = env_get("BLASTER");
+  u8 irq = 0, d = 0;
+  for (; b && *b; ++b) {
+    if ((*b == 'I' || *b == 'i') && b[1])
+      irq = (u8)strtoul(b + 1, NULL, 10);
+    else if ((*b == 'D' || *b == 'd') && b[1])
+      d = (u8)strtoul(b + 1, NULL, 10);
+  }
+  if (irq == 5u || irq == 7u || irq == 10u)
+    irq_sb = irq;
+  else
+    irq_sb = 5u;                      /* whatever the card has: its line is not asked.  Not 7: Doom asks the
+                                         interrupt controller whether a 7 is real, and gets no for a call */
+  dma_sb = pg.sb_dma ? pg.sb_dma : d == 3u || (!d && want_both) ? 3u : 1u;
+  irq_card = irq_sb;
+  dma_card = dma_sb;
+  return dma_sb == 1u || dma_sb == 3u;
+}
+
 static int has_word(const char *cmd, unsigned n, const char *w)
 {
   unsigned k = strlen(w), i;
-  for (i = 0; i + k <= n; ++i)
-    if (!memicmp(cmd + i, w, k))
+  for (i = 0; i + k <= n; ++i)        /* the whole word: /s is not in /sb */
+    if (!memicmp(cmd + i, w, k) && (w[k - 1u] == '=' || i + k == n || (u8)cmd[i + k] <= ' '))
       return 1;
   return 0;
 }
@@ -2142,7 +2810,7 @@ static int has_word(const char *cmd, unsigned n, const char *w)
    low-memory part.  The host stays, and so does everything of ours in it. */
 static void stay(u32 low_lin)
 {
-  u32 seg = low_lin >> 4, sp = 24u + 640u;
+  u32 seg = low_lin >> 4, sp = 24u + 720u;
   g_ax = 0x200;
   g_bx = 0x2F;
   dpmi_();
@@ -2161,12 +2829,15 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
 {
   static isa8888_platform pl;
   static isa8888_svc_opts so;
-  static isa8888_config cfg;
+  static isa8888_config cfgs[2];      /* two cards: the Sound Blaster and the GUS */
+  isa8888_config *cfg = cfgs, *cf;
+  static isa8888_backend sb_be, gus_be;
+  static isa8888_pair *pair;
   static isa8888_dosfront_env env;
   const u8 *tail;
   const char *a;
   unsigned i;
-  int poll;
+  int poll, opened = ISA8888_OPEN_PGUS;
   u8 v = 0;
   rm_regs r;
 
@@ -2176,6 +2847,8 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   tail = (const u8 *)LIN(((u32)lo->psp << 4) + 0x80u);
   if (has_word((const char *)tail + 1, tail[0], "/s"))
     return show();
+  if (has_word((const char *)tail + 1, tail[0], "/set"))
+    return show_set();
   if (has_word((const char *)tail + 1, tail[0], "/k="))
     return keys_or_check(tail, 0, 0);
   if (has_word((const char *)tail + 1, tail[0], "/g="))
@@ -2183,8 +2856,12 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   if (has_word((const char *)tail + 1, tail[0], "/c="))
     return keys_or_check(tail, 1, 0);
   poll = has_word((const char *)tail + 1, tail[0], "/p");
-  if (tail[0] > 1u && !poll) {
-    say("gus8888: a GUS on the ISA8888 for games on real DOS\n"
+  want_joy = (u8)has_word((const char *)tail + 1, tail[0], "/joy");
+  want_sb = (u8)has_word((const char *)tail + 1, tail[0], "/sb");
+  want_both = (u8)has_word((const char *)tail + 1, tail[0], "/both");
+  want_sb |= want_both;
+  if (tail[0] > 1u && !poll && !want_joy && !want_sb) {
+    say("gus8888: a GUS, a Sound Blaster, or a PicoGUS in any mode but USB, on the ISA8888 for games on real DOS\n"
         "  it8dos setup         first, once after the PC was switched on\n"
         "  hdpmi32i -r -x       the program it works through\n"
         "  gus8888              load it\n"
@@ -2193,6 +2870,10 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
         "  gus8888 /g=5,60,44,15  from 5 to 60 seconds run and fire, then type these\n"
         "  gus8888 /c=DOOM      PASS or FAIL for what it did since the last /k or /c\n"
         "  gus8888 /p           load it without the card's real interrupt\n"
+        "  gus8888 /joy         load it with the PicoGUS's joystick port\n"
+        "  gus8888 /sb          load it for the Sound Blaster, with a GUS next to it\n"
+        "  gus8888 /both        load it for a GUS and a Sound Blaster in the same game\n"
+        "  gus8888 /set         the SET BLASTER line, for a batch file\n"
         "To take it out, restart the PC.\n");
     return has_word((const char *)tail + 1, tail[0], "/?") ? 0 : 1;
   }
@@ -2200,8 +2881,6 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     say("gus8888 is loaded already.\n");
     return 0;
   }
-  if (!settings())
-    return 1;
   a = env_get("IT8ALIAS");
   if (a && *a)
     alias = (u16)(strtoul(a, NULL, 16) & 0xF000u);
@@ -2211,12 +2890,22 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   }
   memset(&r, 0, sizeof r);
   r.eax = 0xD800;                     /* fd8888 answers here */
-  if (!rm_int(0x13, &r) && (u16)r.eax == 0x8888u) {
-    say("fd8888 is loaded, and both would use the card at once. Take it out first: fd8888 /u\n");
+  if (!rm_int(0x13, &r) && (u16)r.eax == 0x8888u && (u16)r.ebx < 0x0200u) {
+    say("This fd8888 is an old one that does not share the card. Take it out first: fd8888 /u\n");
+    return 1;
+  }
+  memset(&r, 0, sizeof r);
+  r.eax = 0xD889;                     /* pg8888, the PicoGFX driver, works from another CPU core */
+  if (!rm_int(0x2F, &r) && (u16)r.eax == 0x5047u) {
+    say("pg8888 has this ISA8888 for itself. Restart the PC without it.\n");
     return 1;
   }
   if (!clock_start()) {
     say("The CPU's clock counter does not work here. Nothing was changed.\n");
+    return 1;
+  }
+  if (!share_open()) {
+    say("Not enough memory, or drivers of different versions. Use gus8888 and fd8888 from the same build.\n");
     return 1;
   }
 #ifndef GUS_SIM
@@ -2224,15 +2913,11 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     say("No IT8888 on the PCI bus.\n");
     return 1;
   }
-  if (!is_set_up()) {
+  if (!is_set_up(&opened)) {
     say("The card is not set up in this boot. Run it8dos setup first.\n");
     return 1;
   }
 #endif
-  if (!dma_alloc()) {
-    say("No 128 KB of XMS memory below 16 MB for the card's DMA.\n");
-    return 1;
-  }
 
   pl.io_read8 = p_r8;
   pl.io_write8 = p_w8;
@@ -2243,58 +2928,180 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   pl.cfg_write = p_cfw;
   pl.ticks_us = p_ticks;
   pl.sleep_ms = p_sleep;
-  pl.dma_size = 0x10000u;
-  pl.dma_phys = dma_phys;
-  pl.dma_write = p_dmaw;
-  so.channel_allow = (u8)(1u << dma_card);
   so.stop_on_slow = 1;
+  /* first the PicoGUS's own port, without any DMA: which mode is it in? */
   if (isa8888_svc_open(&svc, &pl, &so) != ISA8888_SVC_OK) {
     say("The IT8888 does not answer.\n");
     return 1;
   }
   isa8888_svc_backend(&svc, &be);
+  if ((opened & ISA8888_OPEN_PGUS) && isa8888_find_pgus(&be, alias, &pg)) {
+    say("The card took too long to answer. Power off at the wall for 30 seconds.\n");
+    return 1;
+  }
+  if (pg.pgus) {
+    lo->st.mode = (u8)isa8888_pgus_mode_now(pg.pgus_fw, pg.pgus_mode);
+    is_gus = lo->st.mode == ISA8888_PGUS_MODE_GUS;
+    if (!isa8888_pgus_has(lo->st.mode)) {
+      say("The PicoGUS is in %s mode, which gus8888 does not play. it8dos mode gus changes it.\n",
+          isa8888_pgus_mode_name(lo->st.mode));
+      return 1;
+    }
+  } else if (want_joy) {
+    say("/joy: no PicoGUS says it is there. Its joystick port is left alone.\n");
+  }
+  if (!pg.pgus && !want_sb) {
+    if (be.port_read(be.ctx, (u16)(alias + 0x246u), &v) == 0 && v == 0xFFu)
+      want_sb = 1;                    /* no GUS: is there a Sound Blaster? */
+  }
+  if ((want_sb || !is_gus) && !(isa8888_pgus_has(lo->st.mode) & ISA8888_PGUS_CMS)) {
+    is_sb = (u8)sb_find();
+    if (is_sb) {
+      if (want_both && !is_gus) {
+        say("/both: the PicoGUS must be in GUS mode, next to a Sound Blaster card. it8dos mode gus changes it.\n");
+        return 1;
+      }
+      is_gus = want_both;
+      if (!sb_settings()) {
+        say("The Sound Blaster's DMA channel must be 1 or 3.\n");
+        return 1;
+      }
+    } else if (lo->st.mode == ISA8888_PGUS_MODE_SB || (want_sb && pg.pgus)) {
+      say(stopped ? "The card took too long to answer. Power off at the wall for 30 seconds.\n"
+                  : "No Sound Blaster answers at 220h.\n");
+      return 1;
+    }
+  }
+  isa8888_config_defaults(cfg, is_sb ? ISA8888_CARD_SB : is_gus ? ISA8888_CARD_GUS : ISA8888_CARD_GENERIC);
+  if (is_sb && is_gus)
+    isa8888_config_defaults(++cfg, ISA8888_CARD_GUS);
+  if (pg.pgus)
+    pgus_ports(cfg);
+  if (stopped) {
+    say("The card took too long to answer. Power off at the wall for 30 seconds.\n");
+    return 1;
+  }
+  if (!is_gus && !is_sb)
+    goto front_end;
 
-  isa8888_config_defaults(&cfg, ISA8888_CARD_GUS);
-  cfg.irq = irq_card;
-  cfg.dma = dma_card;
-  cfg.gus_upload_ddma = 1;            /* as DOSBox-X's defaults */
-  cfg.gus_async = 1;
-  cfg.gus_reg_gap_us = 50;
-  cfg.gus_pio_max = PIO_MAX;          /* the CPU is quicker than DMA there */
-  isa8888_config_add_range(&cfg, 0x240, 0x24F, (u16)(alias + 0x240u));
-  isa8888_config_add_range(&cfg, 0x340, 0x347, (u16)(alias + 0x340u));
+  if (is_gus && !settings())
+    return 1;
+  if (is_gus && is_sb && (dma_sb == dma_card || irq_sb == irq_card)) {
+    say("Two cards need two %s: both have %u. See BLASTER and ULTRASND.\n", dma_sb == dma_card ? "DMA channels" : "IRQs",
+        dma_sb == dma_card ? dma_card : irq_card);
+    return 1;
+  }
+  if (!dma_alloc()) {
+    say("No memory below 16 MB for the card's DMA. Restart the PC, and run it8dos dma after jemmex\n"
+        "and before hdpmi32i, as gusload does.\n");
+    return 1;
+  }
+  so.channel_allow = (u8)(1u << dma_card | (is_sb ? 1u << dma_sb : 0u));
+  pl.dma_size = 0x10000u;
+  pl.dma_phys = dma_phys;
+  pl.dma_write = p_dmaw;
+  if (isa8888_svc_open(&svc, &pl, &so) != ISA8888_SVC_OK) {
+    say("The IT8888 does not answer.\n");
+    return 1;
+  }
+  isa8888_svc_backend(&svc, &be);
+  svc_arm = be.ddma_arm_start;
+  svc_finish = be.ddma_finish;
+  be.ddma_arm_start = t_arm;
+  be.ddma_finish = t_finish;
+  be.arm_ready = t_ready;
+  be.arm_stuck = t_stuck;
+  svc_ring = be.ddma_arm_ring;
+  be.ddma_arm_ring = NULL;            /* it would keep the turn for good */
+
+  if (is_sb) {
+    be.ddma_arm_ring = t_ring;        /* ... but this one gives it back */
+    be.dma_wanted = t_wanted;
+    be.ring_ready = t_ring_ready;
+    cfgs[0].irq = irq_sb;
+    cfgs[0].dma = dma_sb;
+    cfgs[0].sb_ring = 1;              /* as DOSBox-X's defaults */
+    cfgs[0].sb_mixer_restore = 1;
+    cfgs[0].sb_clock_steer = 1;
+    cfgs[0].sb_mixer_0e_restore = 1;
+    cfgs[0].sb_lag_us = SB_LAG_US;
+    cfgs[0].sb_lag_final = 1;
+#ifdef GUS_QEMU
+    cfgs[0].sb_tap = 1;
+#endif
+    isa8888_config_add_range(cfgs, 0x220, 0x22F, (u16)(alias + 0x220u));
+    isa8888_config_add_range(cfgs, 0x388, 0x38B, (u16)(alias + 0x220u));
+    if (!is_gus) {
+      wire_find(0);                   /* only away from the game's IRQ */
+      goto front_end;
+    }
+  }
+  cfg->irq = irq_card;
+  cfg->dma = dma_card;
+  cfg->gus_upload_ddma = 1;           /* as DOSBox-X's defaults */
+  cfg->gus_async = 1;
+  cfg->gus_reg_gap_us = 50;
+  cfg->gus_pio_max = PIO_MAX;         /* the CPU is quicker than DMA there */
+  cfg->gus_pio_slice_us = SLICE_US;   /* next to a playing Sound Blaster */
+  isa8888_config_add_range(cfg, 0x240, 0x24F, (u16)(alias + 0x240u));
+  isa8888_config_add_range(cfg, 0x340, 0x347, (u16)(alias + 0x340u));
   if (be.port_read(be.ctx, (u16)(alias + 0x246u), &v) || v == 0xFFu) {
     say(stopped ? "The card took too long to answer. Power off at the wall for 30 seconds.\n"
                 : "No GUS answers at 240h. A PicoGUS must be in GUS mode.\n");
     return 1;
   }
-  wire_find(!poll);
+  wire_find(!poll && !is_sb);         /* with two cards the clock asks both */
   if (stopped) {
     say("The card took too long to answer. Power off at the wall for 30 seconds.\n");
     return 1;
   }
+front_end:
+  midi_vec[0] = midi_now(0);
+  midi_vec[1] = midi_now(1);
+  env.guest_us = f_us;
   env.irq_open = f_irq_open;
   env.irq_call = f_irq_call;
   env.mem_read = f_mem_read;
   env.log = f_log;
-  env.port_in = f_port_in;
-  env.port_out = f_port_out;
-  env.job_start = f_job_start;
-  env.job_done = f_job_done;
-  front = isa8888_dosfront_create(&cfg, &be, &env);
+  if (is_gus || is_sb) {
+    env.port_in = f_port_in;
+    env.port_out = f_port_out;
+  }
+  if (is_gus) {
+    env.job_start = f_job_start;
+    env.job_done = f_job_done;
+  }
+  if (is_gus && is_sb) {
+    /* while the Sound Blaster plays, the DMA is its own: uploads go by the CPU */
+    if (!isa8888_pair_open(&pair, &be, (u16)(alias + 0x240u), IT8SH_PACE_SB_US, &sb_be, &gus_be)) {
+      sb_be.dma_wanted = t_wanted;
+      sb_be.ring_ready = t_ring_ready;
+      gus_be.arm_ready = t_ready;
+      gus_be.arm_stuck = t_stuck;
+      front = isa8888_dosfront_create(&cfgs[0], &sb_be, &env);
+      if (front && isa8888_dosfront_add(front, &cfgs[1], &gus_be))
+        front = NULL;
+    }
+  } else {
+    front = isa8888_dosfront_create(cfg, &be, &env);
+  }
   if (!front) {
-    say("The GUS code did not start (memory?).\n");
+    say("The card's code did not start (memory?).\n");
     return 1;
   }
 
   /* from here on it stays */
-  for (i = 0; i < (unsigned)cfg.n_ranges; ++i)
-    if (!catch_pm(cfg.ranges[i].guest_first, (u16)(cfg.ranges[i].guest_last - cfg.ranges[i].guest_first + 1u))) {
-      say("This HDPMI cannot catch ports. The file must be HDPMI32I.EXE, with the I.\n");
-      return 1;
-    }
-  for (i = 0; i < sizeof dma_ports / sizeof dma_ports[0]; ++i)
-    catch_pm(dma_ports[i].first, dma_ports[i].n);
+  for (cf = cfgs; cf <= cfg; ++cf)
+    for (i = 0; i < (unsigned)cf->n_ranges; ++i)
+      catch_add(cf->ranges[i].guest_first, (u16)(cf->ranges[i].guest_last - cf->ranges[i].guest_first + 1u));
+  for (i = 0; (is_gus || is_sb) && i < sizeof dma_ports / sizeof dma_ports[0]; ++i)
+    catch_add(dma_ports[i].first, dma_ports[i].n);
+  catch_add(0x60, 1);
+  catch_add(0x40, 4);
+  if (!catch_all()) {
+    say("This HDPMI cannot catch the ports. The file must be HDPMI32I.EXE, with the I.\n");
+    return 1;
+  }
   {
     pm_regs q;
     memset(&q, 0, sizeof q);
@@ -2303,8 +3110,6 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     q.edx = (u32)cli;
     hdpmi_call(&q);
   }
-  catch_pm(0x60, 1);
-  catch_pm(0x40, 4);
   g_ax = 0x204;
   g_bx = 9;
   dpmi_();
@@ -2315,10 +3120,21 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   dpmi_();
   key_vec0[2] = g_dx;
   key_vec0[3] = g_cx & 0xFFFFu;
-  lo->st.version = 3;
-  lo->st.irq = irq_card;
-  lo->st.dma = dma_card;
-  lo->st.qpi = (u8)catch_rm(&cfg);
+  lo->st.version = 8;
+  lo->st.dma_at = dma_phys;
+  lo->st.sb = is_sb ? pg.sb_major : 0;
+  lo->st.sb_minor = pg.sb_minor;
+  if (is_gus || is_sb) {
+    lo->st.irq = irq_card;
+    lo->st.dma = dma_card;
+  }
+  if (is_gus && is_sb) {
+    lo->st.irq = irq_sb;
+    lo->st.dma = dma_sb;
+    lo->st.irq2 = irq_card;
+    lo->st.dma2 = dma_card;
+  }
+  lo->st.qpi = (u8)catch_rm(cfgs, (unsigned)(cfg - cfgs) + 1u);
   g_ax = 0x204;
   g_bx = 0x70;
   dpmi_();
@@ -2341,9 +3157,27 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     lo->st.w_irq = wire.irq;
     wire_mask(0);
   }
+  sh->gus = 1;
   rtc_on();
-  say("The GUS on the ISA8888 is at 240h for games now, IRQ %u, DMA %u.%s\n", irq_card, dma_card,
-      lo->st.qpi ? "" : "\nReal-mode games will not find it: load JEMMEX and JLOAD QPIEMU.DLL first for those.");
+  if (is_gus && is_sb)
+    say("Two cards on the ISA8888 are there for games now: a Sound Blaster (DSP %u.%02u) at 220h, IRQ %u, DMA %u, with AdLib\n"
+        "at 388h, and a GUS at 240h, IRQ %u, DMA %u.\n", pg.sb_major, pg.sb_minor, irq_sb, dma_sb, irq_card, dma_card);
+  else if (is_gus)
+    say("The GUS on the ISA8888 is at 240h for games now, IRQ %u, DMA %u.\n", irq_card, dma_card);
+  else if (is_sb)
+    say("The Sound Blaster (DSP %u.%02u) on the ISA8888 is at 220h for games now, IRQ %u, DMA %u, with AdLib at 388h.\n",
+        pg.sb_major, pg.sb_minor, irq_card, dma_card);
+  else
+    say("The PicoGUS on the ISA8888, in %s mode, is there for games now:\n", isa8888_pgus_mode_name(lo->st.mode));
+  say_ports(&lo->st);
+  if (!lo->st.qpi)
+    say("Real-mode games will not find it: load JEMMEX and JLOAD QPIEMU.DLL first for those.\n");
+  if (is_sb && !env_get("BLASTER"))
+    say_blaster(lo->st.irq, lo->st.dma, pg.sb_major);
+  if (!is_gus || is_sb) {
+    stay(low_lin);
+    return 0;
+  }
   if (wire.irq)
     say("The card's real interrupt is used: IRQ %u%s", wire.irq, lo->st.w_pirq && lo->st.w_was != wire.irq ? "" : ".\n");
   if (wire.irq && lo->st.w_pirq && lo->st.w_was != wire.irq)

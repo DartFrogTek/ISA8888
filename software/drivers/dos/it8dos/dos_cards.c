@@ -10,6 +10,9 @@
  *                  floppy READ ID and whole disk, PicoGUS DMA uploads, NE2000
  *                  address and buffer RAM, all of them at once, then the
  *                  counters
+ *   mode <name>    switch a PicoGUS to another mode while the PC runs: saves the
+ *                  mode in it, resets the slot and the ISA bus, which starts it
+ *                  again, and does the setup again (picogus_mode.ps1)
  *
  * The order of the setup, the card list, the floppy, the PicoGUS and the
  * NE2000 are core code, shared with Windows and compiled into this file.
@@ -21,14 +24,17 @@
 #include "dos_svc.h"
 
 #include "../../../core/hw/setup.c"
+#include "../../../core/hw/recover.c"
 #include "../../../core/fdc/fdc.c"
 #include "../../../core/cards/isa8888_mem.c"
 #include "../../../core/cards/isa8888_find.c"
+#include "../../../core/cards/isa8888_gf1.h"
 #include "../../../core/cards/isa8888_pnp.c"
 #include "../../../core/cards/isa8888_floppy.c"
 #include "../../../core/cards/isa8888_fdcgus.c"
 #include "../../../core/cards/isa8888_ne2k.c"
 
+#include <i86.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -290,9 +296,9 @@ static int block_taken(const dos_path *p) {
 extern unsigned read_msw(void);
 #pragma aux read_msw = 0x0F 0x01 0xE0 value [ax];
 
-/* 0 = set up; 2 = not run, 6 = something is wrong with the card's PCI side */
+/* 0 = set up; 2 = not run, 5 = not run under EMM386 or JEMMEX, 6 = something is wrong with the card's PCI side */
 /* *open: ISA8888_OPEN_.. bits*/
-static int do_setup(su *s, int vga, int *open) {
+static int do_setup(su *s, int vga, int scsi, int *open) {
   isa8888_setup_ops op;
   isa8888_setup_report r;
   unsigned i;
@@ -300,7 +306,7 @@ static int do_setup(su *s, int vga, int *open) {
 
   if (!it8_sim && (read_msw() & 1u)) {
     say("This DOS runs in protected mode (EMM386, JEMM386 or a Windows DOS box): boot without it.");
-    return 2;
+    return 5;
   }
   note("finding the IT8888");
   if (!it8_path_find(&s->p)) {
@@ -329,6 +335,7 @@ static int do_setup(su *s, int vga, int *open) {
   op.dma = su_dma;
   op.say = su_say;
   op.vga = vga;
+  op.scsi = scsi;
 
   if (isa8888_setup_state(&op, it8_alias, &rc) == ISA8888_SETUP_NONE && block_taken(&s->p)) {
     say("Ports %04X-%04X are in use: pick another block, for example it8dos -a A000 ...", it8_alias,
@@ -659,7 +666,7 @@ static int fd8888_resident(void) {
 
 int it8_cmd_cards(int argc, char **argv) {
   int testing = !strcmp(argv[1], "test"), listing = testing || !strcmp(argv[1], "cards");
-  int opened = 0, vga = 0, i, rc;
+  int opened = 0, vga = 0, scsi = 0, i, rc;
   const char *skip = "", *log = "IT8DOS.LOG", *out = NULL, *sum = NULL;
   static su s;
   static isa8888_found f;
@@ -674,6 +681,7 @@ int it8_cmd_cards(int argc, char **argv) {
     if (v) ++v;
     if (!strcmp(argv[i], "pgus") && !testing) continue;   /* needed until 2026-12-26 */
     else if (!strcmp(argv[i], "vga")) vga = 1;           /* port 102h in place of the Plug and Play port */
+    else if (!strcmp(argv[i], "scsi")) scsi = 1;         /* a SCSI card's wake-up port in place of the PicoGUS's own and the IDE ports */
     else if (v && *v && !strncmp(argv[i], "log=", 4)) log = v;
     else if (testing && v && !strncmp(argv[i], "disk=", 5) && isa8888_fdc_geometry_by_name(v)) geom = v;
     else if (testing && v && *v && strlen(v) <= 64 && !strncmp(argv[i], "sha=", 4)) want_sha = v;
@@ -705,7 +713,11 @@ int it8_cmd_cards(int argc, char **argv) {
     goto done;
   }
   memset(&s, 0, sizeof s);
-  rc = do_setup(&s, vga, &opened);
+  rc = do_setup(&s, vga, scsi, &opened);
+  if (!rc && scsi && !(opened & ISA8888_OPEN_SCSI)) {
+    say("This boot was set up without \"scsi\". Restart the PC, then run setup scsi first.");
+    rc = 6;
+  }
   if (rc || !listing)
     goto done;
 
@@ -801,5 +813,221 @@ done:
   signal(SIGINT, SIG_DFL);
   if (listing || rc)
     printf("(log: %s)\n", log);
+  return rc;
+}
+
+/* ---- mode: another mode for a PicoGUS ---- */
+
+typedef volatile struct it8_share IT8_FAR *it8sh_t;
+#define IT8SH_FAR IT8_FAR
+static u32 it8sh_tsc(void) { return 0; }   /* looked at only, no access goes by it */
+#define sh it8sh_block                     /* there is another sh in here */
+#include "it8share.h"
+#undef sh
+
+/* The block that gus8888, fd8888, ne8888 and cd8888 share (it8share.h).  1 = one of them
+   is loaded: the reset would take its card away. */
+static int drivers_loaded(void) {
+  union REGS o;
+  struct SREGS g;
+  unsigned m;
+  o.h.ah = 0x52;
+  int86x(0x21, &o, &o, &g);
+  m = *(u16 IT8_FAR *)MK_FP(g.es, o.x.bx - 2);
+  for (;;) {
+    u8 IT8_FAR *h = (u8 IT8_FAR *)MK_FP(m, 0);
+    if (h[0] != 'M' && h[0] != 'Z')
+      return 0;
+    if (*(u16 IT8_FAR *)(h + 1) == IT8SH_OWNER && !_fmemcmp(h + 8, IT8SH_NAME, 8) && !_fmemcmp(h + 16, IT8SH_NAME, 8)) {
+      it8_share IT8_FAR *q = (it8_share IT8_FAR *)(h + 16);
+      return q->gus || q->guard || q->net_port || q->cd;
+    }
+    if (h[0] == 'Z')
+      return 0;
+    m += *(u16 IT8_FAR *)(h + 3) + 1u;
+  }
+}
+
+static int rec_read(void *c, uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint32_t *v) {
+  (void)c;
+  *v = it8_pci_read(bus, dev, fn, off, 4);
+  return 1;
+}
+static void rec_write(void *c, uint8_t bus, uint8_t dev, uint8_t fn, uint8_t off, uint8_t width, uint32_t v) {
+  (void)c;
+  it8_pci_write(bus, dev, fn, off, width, v);
+}
+static void rec_wait(void *c, unsigned ms) { (void)c; delay(ms); }
+static void rec_note(void *c, int step, int round) {
+  (void)c;
+  note("reset, round %d: %s", round, isa8888_recover_step_name(step));
+}
+
+/* Can this slot be reset alone?  Its bridge right below a root port, and nothing
+   but the IT8888 behind it. */
+static int slot_alone(const dos_path *p, isa8888_recover_save *sv) {
+  isa8888_pci_node n[2];
+  unsigned i;
+  u8 dev;
+  if (p->n_up < 2)
+    return 0;
+  memset(n, 0, sizeof n);
+  for (i = 0; i < 2; ++i) {
+    const IT8_PCI_DEV *d = &p->up[p->n_up - 2u + i];
+    n[i].bus = d->bus;
+    n[i].dev = d->dev;
+    n[i].fn = d->fn;
+  }
+  for (dev = 0; dev < 32u; ++dev)
+    if (dev != p->it8888.dev && it8_pci_read(p->it8888.bus, dev, 0, 0, 4) != 0xFFFFFFFFul)
+      return 0;
+  return isa8888_recover_prepare(rec_read, NULL, &n[0], &n[1], p->it8888.bus, p->it8888.dev, p->it8888.fn, sv);
+}
+
+/* Setup, then the PicoGUS's name and modes.  0 = f says it; else the exit code. */
+static int pgus_ask(su *s, isa8888_found *f) {
+  int opened = 0, rc = do_setup(s, 0, 0, &opened);
+  if (rc)
+    return rc;
+  if (!(opened & ISA8888_OPEN_PGUS)) {
+    say("This boot was set up without the PicoGUS's own port. Restart the PC and run this first.");
+    return 2;
+  }
+  s->o.channel_allow = 0;
+  s->o.stop_on_slow = 1;
+  rc = it8_svc_begin(&s->p, &s->o, &S, &B);
+  if (rc) {
+    say("The IT8888 does not answer (%d). Power off for 30 seconds.", rc);
+    return 6;
+  }
+  memset(f, 0, sizeof *f);
+  if (isa8888_find_pgus(B, it8_alias, f)) {
+    say("A card access was slow. Power off at the wall for 30 seconds.");
+    return 6;
+  }
+  if (!f->pgus) {
+    say("No PicoGUS answers.");
+    return 5;
+  }
+  return 0;
+}
+
+int it8_cmd_mode(int argc, char **argv) {
+  static const char *const names[7] = { "", "gus", "adlib", "midi", "psg", "sb", "usb" };
+  static su s;
+  static isa8888_found f;
+  static isa8888_recover_save sv;
+  isa8888_recover_ops op;
+  isa8888_recover_report r;
+  unsigned want, now;
+  uint8_t v = 0;
+  uint16_t ctrl;
+  int rc, can;
+
+  for (want = argc == 3 ? 1u : 7u; want < 7u && strcmp(argv[2], names[want]); ++want) {
+  }
+  if (want == 7u) {
+    puts("it8dos mode gus|sb|adlib|midi|psg|usb     ; psg = Tandy and CMS, usb = CD-ROM");
+    return 1;
+  }
+  if (it8_card == 1u && drivers_loaded()) {
+    puts("gus8888, fd8888, ne8888 or cd8888 is loaded, and the switch resets their cards. Take them out first,");
+    puts("fd8888 /u and ne8888 /u; for gus8888 restart the PC.");
+    return 1;
+  }
+  lf = fopen("IT8DOS.LOG", "a");
+  note("---- it8dos mode %s, built %s %s%s", argv[2], __DATE__, __TIME__, it8_sim ? ", SIMULATED" : "");
+  memset(&s, 0, sizeof s);
+  rc = pgus_ask(&s, &f);
+  if (rc)
+    goto done;
+  now = isa8888_pgus_mode_now(f.pgus_fw, f.pgus_mode);
+  say("PicoGUS, firmware %s, in %s mode", f.pgus_fw, isa8888_pgus_mode_name(now));
+  if (now == want && f.pgus_mode == want) {
+    say("RESULT: OK, it is in that mode already.");
+    goto done;
+  }
+  if (f.pgus_protocol != 4) {
+    say("Its firmware speaks protocol %u, and this knows 4 (v4.1.1): nothing was changed.", f.pgus_protocol);
+    rc = 2;
+    goto done;
+  }
+  can = slot_alone(&s.p, &sv);
+  ctrl = isa8888_setup_port(it8_alias, 0x1D0);
+  if (f.pgus_mode != want) {
+    note("writing mode %u", want);
+    if (isa8888_pgus_write8(B, ctrl, 0x03, (uint8_t)want) || isa8888_pgus_read8(B, ctrl, 0x03, &v)) {
+      say("A card access was slow. Power off at the wall for 30 seconds.");
+      rc = 6;
+      goto done;
+    }
+    if (v != want) {
+      say("The PicoGUS did not take the mode (it reads %u). Nothing was saved.", v);
+      rc = 5;
+      goto done;
+    }
+    note("saving it");
+    if (isa8888_pgus_write8(B, ctrl, 0xE1, 0xFF)) {
+      say("A card access was slow. Power off at the wall for 30 seconds.");
+      rc = 6;
+      goto done;
+    }
+    delay(2000);                        /* it writes its flash memory */
+    (void)isa8888_pgus_read8(B, ctrl, 0x01, &v);
+    if (dead()) {
+      say("The PicoGUS did not answer after saving. Power off at the wall for 30 seconds.");
+      rc = 6;
+      goto done;
+    }
+    say("%s mode is saved in it.", isa8888_pgus_mode_name(want));
+  }
+  it8_svc_end();
+  if (now == want) {
+    say("RESULT: OK, it goes on in that mode.");
+    goto done;
+  }
+  if (!can) {
+    say("This slot cannot be reset by itself: another card is behind the same bridge, or no PCI Express");
+    say("port is above it. Power off at the wall for 30 seconds: the PicoGUS then starts in that mode.");
+    rc = 3;
+    goto done;
+  }
+  say("Resetting the slot and the ISA bus, about 5 seconds...");
+  memset(&op, 0, sizeof op);
+  op.read32 = rec_read;
+  op.write = rec_write;
+  op.delay_ms = rec_wait;
+  op.say = rec_note;
+  rc = isa8888_recover_run(&op, &sv, &r);
+  if (rc == ISA8888_RECOVER_UNSUPPORTED || (rc == ISA8888_RECOVER_NOT_RESET && r.step == ISA8888_REC_HOT_RESET)) {
+    say("The slot's reset does nothing here. Power off at the wall for 30 seconds: the PicoGUS then starts in that mode.");
+    rc = 3;
+    goto done;
+  }
+  if (rc) {
+    say("RESULT: FAIL, the card did not come back (%s). Power off at the wall for 30 seconds:", isa8888_recover_step_name(r.step));
+    say("the PicoGUS then starts in that mode.");
+    rc = 6;
+    goto done;
+  }
+  delay(2000);                          /* its firmware starts */
+  memset(&s, 0, sizeof s);
+  rc = pgus_ask(&s, &f);
+  if (rc)
+    goto done;
+  now = isa8888_pgus_mode_now(f.pgus_fw, f.pgus_mode);
+  if (now == want) {
+    say("RESULT: OK, the PicoGUS runs in %s mode now.", isa8888_pgus_mode_name(now));
+  } else {
+    say("RESULT: FAIL, it is still in %s mode. Power off at the wall for 30 seconds: it then starts in the new one.",
+        isa8888_pgus_mode_name(now));
+    rc = 3;
+  }
+
+done:
+  it8_svc_end();
+  if (lf)
+    fclose(lf);
+  lf = NULL;
   return rc;
 }

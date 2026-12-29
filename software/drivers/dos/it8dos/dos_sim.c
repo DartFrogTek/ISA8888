@@ -5,7 +5,7 @@
  *
  *   root port 00:1C.3 -> PCI bridge 03:00.0 (1283:8893) -> IT8888 04:08.0
  *   the IT8888's DDMA windows for channels 1 and 2 (after the default init)
- *   and its five port windows (config 5Ch-6Ch): a card sees the low 10 bits
+ *   and its six port windows (config 58h-6Ch): a card sees the low 10 bits
  *   of a port that a window and every bridge above it pass
  *   a GF1 at 240h/340h-347h: registers 41h-44h, DRAM (64 KiB, address bits
  *   0-15) and its DMA, which copies from real conventional memory at the
@@ -14,13 +14,18 @@
  *   a floppy controller at 3F0h with a 360K disk whose bytes are made by
  *   disk_byte(), and its DMA into real conventional memory
  *   an NE2000 at 300h that behaves as one in an 8-bit slot
+ *   a PicoGUS's own port at 1D0h, with the mode that is saved in it; the GF1 is
+ *   there in GUS mode only.  Resets of the slot and of the PCI bus work: the
+ *   bridge, then the IT8888 and the PicoGUS start again
  *
  * Modes (-sim:<mode>): ok (default), notc (the GF1 never reports TC),
  * nocard (nothing at the GUS ports), gone (the IT8888 stops answering config
  * reads after a transfer), slow (every 41h read takes 25 ms), asm (the bridge
  * is an ASMedia ASM1083: positive decode, ISA Enable on, and the GUS decode
  * windows must be slow decode or no card answers), and stall (as asm, and the
- * 300th sector read takes 50 ms at the controller: everything must stop).
+ * 300th sector read takes 50 ms at the controller: everything must stop), two
+ * (a second ISA8888, no card on it, behind a bridge of its own: it8dos -c 2),
+ * bus (the second one on the same bridge as the first).
  */
 #include "dos_it8888.h"
 #include "../../../core/include/isa8888/it8888_cfg.h"
@@ -38,6 +43,8 @@ static int cards_reset(void);
 #define SIM_SLOW 4
 #define SIM_ASM 5
 #define SIM_STALL 6
+#define SIM_TWO 7         /* a second ISA8888 with no card on it, behind a root port and a bridge of its own */
+#define SIM_BUS 8         /* ... on the same bridge as the first */
 
 u32 it8_clock_us(void); /* dos_svc.c */
 
@@ -45,7 +52,7 @@ typedef struct sdev {
   u8 bus, dev, fn;
   u32 c[32]; /* config 00h-7Fh */
 } sdev;
-static sdev devs[4];
+static sdev devs[7];
 static u32 cf8;
 static int gone;
 
@@ -72,8 +79,10 @@ int it8_sim_start(const char *arg) {
     else if (!strcmp(m, "slow")) mode = SIM_SLOW;
     else if (!strcmp(m, "asm")) mode = SIM_ASM;
     else if (!strcmp(m, "stall")) mode = SIM_STALL;
+    else if (!strcmp(m, "two")) mode = SIM_TWO;
+    else if (!strcmp(m, "bus")) mode = SIM_BUS;
     else if (strcmp(m, "ok")) {
-      printf("unknown -sim mode '%s' (ok, notc, nocard, gone, slow, asm, stall)\n", m);
+      printf("unknown -sim mode '%s' (ok, notc, nocard, gone, slow, asm, stall, two, bus)\n", m);
       return 0;
     }
   }
@@ -97,6 +106,20 @@ int it8_sim_start(const char *arg) {
   devs[3].bus = 4; devs[3].dev = 8; devs[3].fn = 0;
   devs[3].c[0] = 0x88881283ul; devs[3].c[1] = 0x02000000ul; devs[3].c[2] = 0x06010003ul;
   devs[3].c[0x54 / 4] = 0x8C003F3Ful;
+  if (mode == SIM_TWO || mode == SIM_BUS) {
+    devs[4] = devs[3];
+    devs[4].dev = 9;
+    if (mode == SIM_TWO) {
+      devs[4].bus = 6; devs[4].dev = 8;
+      devs[5] = devs[1]; devs[5].fn = 4; devs[5].c[0] = 0x9D148086ul; devs[5].c[6] = 0x00060500ul;
+      devs[6] = devs[2]; devs[6].bus = 5; devs[6].c[0] = 0x10801B21ul; devs[6].c[0x3C / 4] = 0x00040000ul; devs[6].c[6] = 0x00060605ul;
+    } else {
+      devs[5].bus = devs[6].bus = 0xFF; devs[5].dev = devs[6].dev = 0xFF;
+    }
+  } else {
+    devs[4].bus = devs[5].bus = devs[6].bus = 0xFF;
+    devs[4].dev = devs[5].dev = devs[6].dev = 0xFF;
+  }
   if (_dos_allocmem(0x1000u, &dram_seg) != 0) {
     puts("-sim: no 64 KiB for the simulated GUS DRAM");
     return 0;
@@ -111,7 +134,7 @@ int it8_sim_start(const char *arg) {
   it8_sim = 1;
   printf("-sim: simulated machine, mode %s (no real port is touched)\n",
          mode == SIM_NOTC ? "notc" : mode == SIM_NOCARD ? "nocard" :
-         mode == SIM_GONE ? "gone" : mode == SIM_SLOW ? "slow" : mode == SIM_ASM ? "asm" : mode == SIM_STALL ? "stall" : "ok");
+         mode == SIM_GONE ? "gone" : mode == SIM_SLOW ? "slow" : mode == SIM_ASM ? "asm" : mode == SIM_STALL ? "stall" : mode == SIM_TWO ? "two" : mode == SIM_BUS ? "bus" : "ok");
   return 1;
 }
 
@@ -120,7 +143,7 @@ static sdev *lookup(void) {
   int i;
   if (!(cf8 & 0x80000000ul))
     return NULL;
-  for (i = 0; i < 4; ++i)
+  for (i = 0; i < 7; ++i)
     if (devs[i].bus == b && devs[i].dev == d && devs[i].fn == f)
       return &devs[i];
   return NULL;
@@ -153,13 +176,41 @@ static u16 card_port(u16 p) {
   u8 r;
   if (mode == SIM_NOCARD || p < 0x1000u || !(it88()->c[1] & 1u) || !bridge_passes(&devs[1], p) || !bridge_passes(&devs[2], p))
     return 0xFFFFu;
-  for (r = 0x5C; r <= 0x6Cu; r = (u8)(r + 4u)) {
+  for (r = 0x58; r <= 0x6Cu; r = (u8)(r + 4u)) {
     u32 v = it88()->c[r / 4u];
     /* behind the ASM1083 only slow decode works, elsewhere the tool writes fast */
     if (isa8888_cfg_pos_covers(v, p, 1) && (v & ISA8888_POS_IO_SPEED_MASK) == (asm_bridge() ? 0x20000000ul : 0x60000000ul))
       return (u16)(p & 0x3FFu);
   }
   return 0xFFFFu;
+}
+
+/* ---- the PicoGUS's own port ---- */
+static u8 pg_saved = 1, pg_set = 1, pg_runs = 1, pg_sel, pg_at;
+static u8 pg_in(u16 p) {
+  static const char *const fw[7] = { "", "picogus-gus v4.1.1", "picogus-adlib v4.1.1", "picogus-mpu401 v4.1.1", "picogus-psg v4.1.1",
+                                     "picogus-sb v4.1.1", "picogus-usb v4.1.1" };
+  if (p == 0x1D0u) return pg_sel;
+  if (p != 0x1D2u) return 0;
+  return pg_sel == 1 ? 4 : pg_sel == 2 ? (u8)fw[pg_runs][pg_at++] : pg_sel == 3 ? pg_set : 0;
+}
+static void pg_out(u16 p, u8 v) {
+  if (p == 0x1D0u) { pg_sel = v; pg_at = 0; }
+  else if (p == 0x1D2u && pg_sel == 3 && v && v < 7u) pg_set = v;
+  else if (p == 0x1D2u && pg_sel == 0xE1) pg_saved = pg_set;
+}
+
+static void bus_reset(int which) {
+  if (which == 1) {                  /* from the root port: the bridge at its power-on values */
+    devs[2].c[1] &= 0xFFFF0000ul;
+    devs[2].c[6] = devs[2].c[7] = 0;
+    devs[2].c[0x3C / 4] = 0;
+    return;
+  }
+  devs[3].c[1] = 0x02000000ul;       /* from the bridge: the IT8888 and the ISA bus */
+  memset(&devs[3].c[0x40 / 4], 0, 0x40);
+  devs[3].c[0x54 / 4] = 0x8C003F3Ful;
+  pg_runs = pg_set = pg_saved;
 }
 
 static u32 cfg_read(void) {
@@ -175,14 +226,17 @@ static u32 cfg_read(void) {
 static void cfg_write(u8 lane, u8 width, u32 v) {
   sdev *d = lookup();
   u8 off = (u8)(cf8 & 0xFCu);
-  u32 m, *r;
+  u32 m, *r, was;
   if (!d || off >= 0x80u || off == 0)
     return;
   r = &d->c[off / 4];
   m = width == 4 ? 0xFFFFFFFFul : ((width == 2 ? 0xFFFFul : 0xFFul) << (lane * 8u));
   if (off == 0x04) /* status bits are write-1-to-clear: keep them */
     m &= 0x0000FFFFul;
+  was = *r;
   *r = (*r & ~m) | ((v << (lane * 8u)) & m);
+  if (off == 0x3C && (was & ~*r & 0x00400000ul) && (d == &devs[1] || d == &devs[2]))
+    bus_reset(d == &devs[1] ? 1 : 2);
 }
 
 static void ddma_write(dch *d, u8 off, u8 v) {
@@ -518,6 +572,10 @@ u8 sim_in8(u16 p) {
   if (ddma_ch(p))
     return 0xFF;
   p = card_port(p);
+  if (p >= 0x1D0u && p <= 0x1D2u)
+    return pg_in(p);
+  if (pg_runs != 1 && (p == 0x246 || (p >= 0x340u && p <= 0x347u)))
+    return 0xFF;
   if (p == 0x246 || (p >= 0x340u && p <= 0x347u))
     return gf1_read(p);
   if (p >= 0x3F0u && p <= 0x3F7u)
@@ -554,7 +612,8 @@ void sim_out8(u16 p, u8 v) {
     return;
   }
   p = card_port(p);
-  if (p == 0x343u) gsel = v;
+  if (p >= 0x1D0u && p <= 0x1D2u) pg_out(p, v);
+  else if (p == 0x343u) gsel = v;
   else if (p == 0x344u) gf1_write(0, v);
   else if (p == 0x345u) gf1_write(1, v);
   else if (p == 0x347u) dram[r43] = v;

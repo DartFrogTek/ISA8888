@@ -5,7 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
+#ifdef ISA8888_SIM_CLOCK /* its own clock: ISA8888_SIM_CLOCK() in us, ISA8888_SIM_WAIT(us) */
+#elif defined(_WIN32)
 #include <windows.h>
 #else
 #include <time.h>
@@ -14,8 +15,13 @@
 
 #define SIM_BUF 65536u
 
+/* ISA8888_SIM_CARD_ONLY: the Sound Blaster for a program without a C library
+   (the DOS drivers' simulation): no WAV files, and no other cards. */
+
 typedef struct sim_wav {
+#ifndef ISA8888_SIM_CARD_ONLY
   FILE *f;
+#endif
   uint32_t n, rate;
   /* bytes per rate (up to 4 rates): the header takes the one with the most
      bytes.  It took the first rate: ST3 and Second Reality start with 8000 Hz
@@ -28,12 +34,12 @@ typedef struct sim_ctx {
   isa8888_sim_opts o;
   isa8888_sim_stats st;
   uint64_t t0;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ISA8888_SIM_CLOCK)
   LARGE_INTEGER freq;
 #endif
   int stopped;
   /* host DMA buffer + DDMA channel */
-  uint8_t hbuf[SIM_BUF];
+  uint8_t *hbuf, own[SIM_BUF];
   int armed, ring;
   uint32_t count, pos;
   /* DSP */
@@ -44,6 +50,7 @@ typedef struct sim_ctx {
   uint8_t last_out;
   uint32_t rate, rate16, block, left;
   int playing, autoi, irq, req, hold;
+  int w16;               /* a 16-bit transfer: its interrupt is bit 1 of mixer 82h, 2xFh acknowledges it */
   int speaker;                 /* DSP 2.01: off at power-on and after a reset; D1h on, D3h off */
   int speaker_ever;            /* a D1h has come: muted bytes before it are detection transfers */
   int lastw;                   /* the last card access was a write */
@@ -69,7 +76,9 @@ typedef struct sim_ctx {
 
 static uint64_t s_now(void *c) {
   sim_ctx *s = (sim_ctx *)c;
-#ifdef _WIN32
+#ifdef ISA8888_SIM_CLOCK
+  return ISA8888_SIM_CLOCK() - s->t0;
+#elif defined(_WIN32)
   LARGE_INTEGER q;
   QueryPerformanceCounter(&q);
   return (uint64_t)((double)q.QuadPart * 1000000.0 / (double)s->freq.QuadPart) - s->t0;
@@ -80,6 +89,11 @@ static uint64_t s_now(void *c) {
 #endif
 }
 
+#ifdef ISA8888_SIM_CARD_ONLY
+#define wav_open(w, path) ((void)0)
+#define wav_put(w, b, rate) ((void)0)
+#define wav_close(w) ((void)0)
+#else
 static void wav_open(sim_wav *w, const char *path) {
   static const uint8_t hdr[44] = {0};
   memset(w, 0, sizeof(*w));
@@ -126,6 +140,8 @@ static void wav_put(sim_wav *w, uint8_t b, uint32_t rate) {
   fputc(b, w->f);
   w->n++;
 }
+
+#endif
 
 /* The card on the clock: bytes taken since the last call. */
 static void s_advance(sim_ctx *s) {
@@ -233,6 +249,7 @@ static void dsp_start(sim_ctx *s, uint32_t left, int autoi) {
   s->req = 1;
   s->frac = 0;
   s->k = 0;
+  s->w16 = 0;
   s->last = s_now(s);
 }
 
@@ -252,6 +269,14 @@ static void dsp_cmd(sim_ctx *s) {
       dsp_start(s, s->block, (s->cmd & 4) != 0);
       return;
     }
+    if (s->cmd >= 0xB0 && s->cmd <= 0xBF && !(s->cmd & 8)) { /* 16 bits, over the 8-bit channel */
+      s->rate = 2u * (s->args[0] & 0x20 ? 2u * s->rate16 : s->rate16);
+      s->block = (((uint32_t)s->args[1] | ((uint32_t)s->args[2] << 8)) + 1) * 2u;
+      s->speaker = s->speaker_ever = 1;
+      dsp_start(s, s->block, (s->cmd & 4) != 0);
+      s->w16 = 1;
+      return;
+    }
   }
   switch (s->cmd) {
   case 0x40: s->rate = 1000000u / (256u - s->args[0]); break;
@@ -262,9 +287,9 @@ static void dsp_cmd(sim_ctx *s) {
   case 0x90: dsp_start(s, s->block, 1); break;
   case 0xD1: s->speaker = 1; s->speaker_ever = 1; s->st.speaker_ons++; break;
   case 0xD3: s->speaker = 0; s->st.speaker_offs++; break;
-  case 0xD0: s->playing = 0; break;
-  case 0xD4: if (s->left) { s->playing = 1; s->req = 1; s->last = s_now(s); } break;
-  case 0xDA: s->autoi = 0; break;
+  case 0xD0: case 0xD5: s->playing = 0; break;
+  case 0xD4: case 0xD6: if (s->left) { s->playing = 1; s->req = 1; s->last = s_now(s); } break;
+  case 0xDA: case 0xD9: s->autoi = 0; break;
   case 0xE0: q_put(s, (uint8_t)~s->args[0]); break;
   case 0xE1: q_put(s, s->o.sb16 ? 4 : 2); q_put(s, s->o.sb16 ? 11 : 1); break;
   case 0xD8: q_put(s, 0xFF); break;
@@ -300,7 +325,7 @@ static int s_port_read(void *c, uint16_t port, uint8_t *val) {
   switch (off) {
   case 0x5:
     s->st.mixer_reads++;
-    *val = s->mix_idx == 0x82 ? (uint8_t)(s->irq ? 1 : 0) : s->mix[s->mix_idx];
+    *val = s->mix_idx == 0x82 ? (uint8_t)(s->irq ? (s->w16 ? 2 : 1) : 0) : s->mix[s->mix_idx];
     break;
   case 0xA:
     if (s->qn) {
@@ -311,7 +336,8 @@ static int s_port_read(void *c, uint16_t port, uint8_t *val) {
     *val = s->last_out;
     break;
   case 0xC: *val = 0x7F; break;
-  case 0xE: *val = (uint8_t)(s->qn ? 0xFF : 0x7F); s->irq = 0; break;
+  case 0xE: *val = (uint8_t)(s->qn ? 0xFF : 0x7F); if (!s->w16) s->irq = 0; break;
+  case 0xF: if (s->w16) s->irq = 0; break;
   case 0x4: *val = s->mix_idx; break;
   default: *val = 0xFF; break;
   }
@@ -452,7 +478,9 @@ static int s_finish(void *c, int *gone) {
 
 static void s_sleep(void *c, uint32_t ms) {
   (void)c;
-#ifdef _WIN32
+#ifdef ISA8888_SIM_CLOCK
+  ISA8888_SIM_WAIT(ms * 1000u);
+#elif defined(_WIN32)
   Sleep(ms);
 #else
   usleep(ms * 1000u);
@@ -460,9 +488,14 @@ static void s_sleep(void *c, uint32_t ms) {
 }
 
 static void s_spin(void *c, uint32_t us) {
+#ifdef ISA8888_SIM_CLOCK
+  (void)c;
+  ISA8888_SIM_WAIT(us);
+#else
   uint64_t end = s_now(c) + us;
   while (s_now(c) < end) {
   }
+#endif
 }
 
 static void s_stop_all(void *c) { ((sim_ctx *)c)->stopped = 1; }
@@ -473,7 +506,7 @@ int isa8888_sim_open(isa8888_backend *be, const isa8888_sim_opts *o) {
     return -1;
   if (o)
     s->o = *o;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ISA8888_SIM_CLOCK)
   QueryPerformanceFrequency(&s->freq);
 #endif
   s->t0 = 0;
@@ -482,7 +515,8 @@ int isa8888_sim_open(isa8888_backend *be, const isa8888_sim_opts *o) {
   s->rate = 11025;
   s->last_out = 0xFF;
   s->last_smp = 0x80;
-  memset(s->hbuf, 0x80, sizeof(s->hbuf));
+  s->hbuf = s->own;
+  memset(s->own, 0x80, sizeof(s->own));
   wav_open(&s->wp, s->o.wav_played);
   wav_open(&s->wi, s->o.wav_ideal);
   memset(be, 0, sizeof(*be));
@@ -519,5 +553,7 @@ void isa8888_sim_close(isa8888_backend *be) {
   be->ctx = NULL;
 }
 
+#ifndef ISA8888_SIM_CARD_ONLY
 #include "isa8888_vga_sim.c" /* the simulated VGA card */
 #include "isa8888_picomem_sim.c" /* the simulated PicoMEM */
+#endif

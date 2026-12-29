@@ -356,6 +356,51 @@ static int fk_sb16_write(uint16_t port, uint8_t v) {
   if (!getenv("IT8888_FAKE_SB16_RO")) (void)fk_sb16_regs(r, 1);
   return 1;
 }
+/* IT8888_FAKE_DMA16=words|bytes|dead|noisy|holds: channel 5 and the card's 16-bit DMA, with
+   IT8888_FAKE_SB16.  words: the registers count words and the address is shifted, as on an AT;
+   bytes: neither; dead: no transfer happens; noisy: DRQ5 is on while the card is idle;
+   holds: the registers do not take what is written. */
+static struct { int cmd, need, left, on, irq; uint8_t arg[3]; uint32_t addr, count, start; int dir, armed, masked; double done; uint8_t mem[65536]; } fk_d;
+static const char *fk_d16(void) { const char *e = getenv("IT8888_FAKE_DMA16"); return e && *e ? e : NULL; }
+static void fk_d16_run(void) {
+  uint32_t k, n;
+  if (!fk_d.on || fk_ms() < fk_d.done) return;
+  fk_d.on = 0;
+  if (!strcmp(fk_d16(), "dead") || fk_d.masked) return;
+  n = (fk_d.arg[1] | (uint32_t)fk_d.arg[2] << 8) + 1u;
+  for (k = 0; k < n; ++k) {
+    uint32_t p = !strcmp(fk_d16(), "bytes") ? fk_d.addr : (fk_d.addr & 0xFE0000u) + 2u * (fk_d.addr & 0xFFFFu);
+    uint32_t o = p - 0x00A00000u;
+    if (o + 1u < sizeof(fk_d.mem) && fk_d.dir) { fk_d.mem[o] = (uint8_t)(k * 3u); fk_d.mem[o + 1] = 0; }
+    if (!k) fprintf(stderr, "it8888ctl_fake: channel 5: first word at buffer +%05X = %02X%02X\n", o, o + 1u < sizeof(fk_d.mem) ? fk_d.mem[o + 1] : 0xEE, o < sizeof(fk_d.mem) ? fk_d.mem[o] : 0xEE);
+    fk_d.addr = (fk_d.addr & 0xFF0000u) | ((fk_d.addr + (!strcmp(fk_d16(), "bytes") ? 2u : 1u)) & 0xFFFFu);
+    fk_d.count = (fk_d.count - (!strcmp(fk_d16(), "bytes") ? 2u : 1u)) & 0xFFFFu;
+  }
+  fk_d.irq = 1;
+}
+static int fk_d16_read(uint16_t port, uint8_t *v) {
+  uint8_t i = 0;
+  if (!fk_d16()) return 0;
+  fk_d16_run();
+  if (port == 0x822F) { fk_d.irq = 0; *v = 0xFF; return 1; }
+  if (port != 0x8225) return 0;
+  g_be.port_read(g_be.ctx, 0x8224, &i);
+  if (i != 0x82) return 0;
+  *v = fk_d.irq ? 2 : 0;
+  return 1;
+}
+static int fk_d16_write(uint16_t port, uint8_t v) {
+  if (!fk_d16()) return 0;
+  if (port == 0x8226 && (v & 1)) { fk_d.on = fk_d.irq = fk_d.left = 0; return 0; }
+  if (port != 0x822C) return 0;
+  if (fk_d.left) {
+    fk_d.arg[3 - fk_d.left] = v;
+    if (--fk_d.left == 0) { fk_d.on = 1; fk_d.done = fk_ms() + 1000.0 * ((fk_d.arg[1] | fk_d.arg[2] << 8) + 1) / 11025.0; }
+    return 1;
+  }
+  if (v == 0xB0 || v == 0xB8) { fk_d.left = 3; return 1; }
+  return 0;
+}
 /* IT8888_FAKE_PNP=<file>: the Sound Blaster is a Plug and Play card (core tests/pnp_card.h) and
    answers only where it was switched on.  A file that is missing = the card after power-on. */
 static int fk_pnp(pnp_bus *b, int save) {
@@ -574,7 +619,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
   }
   /* in and out are often the same buffer (METHOD_BUFFERED): read the input
      first, then clear the output */
-  uint8_t inb_copy[256];   /* IT8888_SAFETY is over 64 bytes */
+  uint8_t inb_copy[512];   /* IT8888_DMA_DUMP is over 256 bytes */
   if (in && inb && inb <= sizeof(inb_copy)) {
     memcpy(inb_copy, in, inb);
     in = inb_copy;
@@ -695,7 +740,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       i->PciCommandStatus = fk_cfg(0x04);
       i->Cfg40 = fk_cfg(0x40); i->Cfg44 = fk_cfg(0x44); i->Cfg48 = fk_cfg(0x48);
       i->Cfg4C = fk_cfg(0x4C); i->Cfg50 = fk_cfg(0x50); i->Cfg54 = fk_cfg(0x54);
-      i->DdmaBase[0] = 0x8380; i->DdmaBase[1] = 0x8390; i->DdmaBase[2] = 0x83A0; i->DdmaBase[3] = 0x83B0;
+      i->DdmaBase[5] = 0x83D0; i->DdmaBase[0] = 0x8380; i->DdmaBase[1] = 0x8390; i->DdmaBase[2] = 0x83A0; i->DdmaBase[3] = 0x83B0;
       i->DmaLogicalAddress = 0x00A00000u; i->DmaSize = 65536;
       n = sizeof(IT8888_INFO);
     }
@@ -741,7 +786,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       int ide = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); if (!(ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0)) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); if (!(ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0)) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_d16_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);
@@ -755,7 +800,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       IT8888_PORT_ACCESS a = *(IT8888_PORT_ACCESS *)in;
       double t0 = fk_ms();
       uint8_t v;
-      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_ide(a.Port, &a.Value, a.Width, 1) && !fk_multi(a.Port, &v, 1) && !fk_scsi_w(a.Port, &a.Value, a.Width, 1) && !fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pc(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
+      if (!(a.Port >= 0x8380 && a.Port <= 0x83FF)) { v = (uint8_t)a.Value; fk_slow(); if (!fk_ide(a.Port, &a.Value, a.Width, 1) && !fk_multi(a.Port, &v, 1) && !fk_scsi_w(a.Port, &a.Value, a.Width, 1) && !fk_modem(a.Port, &v, 1) && !fk_pnp_port(a.Port, &v, 1) && !fk_pc(a.Port, &v, 1) && !fk_pgus_write(a.Port, (uint8_t)a.Value) && !fk_d16_write(a.Port, (uint8_t)a.Value) && !fk_sb16_write(a.Port, (uint8_t)a.Value)) g_be.port_write(g_be.ctx, a.Port, (uint8_t)a.Value); }
       fk_acc(t0, IT8888_ACC_PORT_WRITE, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 1);
@@ -764,6 +809,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
   case IOCTL_IT8888_DMA_WRITE:
     if (in && inb >= 8) {
       const IT8888_DMA_WRITE *w = (const IT8888_DMA_WRITE *)in;
+      if (fk_d16() && w->Count <= IT8888_DMA_WRITE_MAX && w->Offset <= 65536u - w->Count) memcpy(fk_d.mem + w->Offset, w->Data, w->Count);
       if (w->Count > IT8888_DMA_WRITE_MAX || g_be.dma_write(g_be.ctx, w->Offset, w->Data, w->Count) != 0) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -774,10 +820,42 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     if (in && inb >= sizeof(IT8888_DDMA_REQUEST)) {
       const IT8888_DDMA_REQUEST *q = (const IT8888_DDMA_REQUEST *)in;
       if (!fk_gate()) { SetLastError(ERROR_SEM_TIMEOUT); return FALSE; }
+      if (fk_d16() && q->Channel == 5) {
+        fk_d.addr = 0x00A00000u + q->BufferOffset; fk_d.count = q->Count - 1u;
+        fk_d.dir = q->Direction == IT8888_DIR_ISA_TO_RAM; fk_d.armed = fk_d.masked = 1; g_armed = 1;
+        break;
+      }
       int rc = (q->Flags & IT8888_DDMA_FLAG_AUTOINIT) ? g_be.ddma_arm_ring(g_be.ctx, q->Channel, q->Count)
                                                       : g_be.ddma_arm_start(g_be.ctx, q->Channel, q->Count, 0);
       if (rc) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
       g_armed = 1;
+    }
+    break;
+  case IOCTL_IT8888_DDMA_START:
+    if (fk_d.armed && !(fk_channels(NULL) & 0x20u)) { SetLastError(ERROR_ACCESS_DENIED); return FALSE; }
+    fk_d.masked = 0;
+    n = outb;
+    break;
+  case IOCTL_IT8888_DDMA_CLEAR:
+    fk_d.armed = 0; fk_d.masked = 1; g_armed = 0;
+    break;
+  case IOCTL_IT8888_DDMA_R8:
+    if (in && inb >= sizeof(IT8888_DDMA_REG8) && outb >= sizeof(IT8888_DDMA_REG8)) {
+      IT8888_DDMA_REG8 q = *(IT8888_DDMA_REG8 *)in;
+      uint32_t r = q.Offset < 4 ? fk_d.addr >> (8 * q.Offset) : q.Offset < 6 ? fk_d.count >> (8 * (q.Offset - 4)) : 0;
+      if (g_armed) { SetLastError(ERROR_BUSY); return FALSE; }
+      q.Value = q.Channel != 5 || !fk_d16() ? 0 : q.Offset == 8 ? (!strcmp(fk_d16(), "noisy") ? 0x20 : 0) : !strcmp(fk_d16(), "holds") ? 0 : (uint8_t)r;
+      *(IT8888_DDMA_REG8 *)out = q;
+      n = sizeof(q);
+    }
+    break;
+  case IOCTL_IT8888_DMA_DUMP:
+    if (in && inb >= sizeof(IT8888_DMA_DUMP) && outb >= sizeof(IT8888_DMA_DUMP)) {
+      IT8888_DMA_DUMP d = *(IT8888_DMA_DUMP *)in;
+      if (d.Count > IT8888_DMA_DUMP_MAX || d.Offset > 65536u - d.Count) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+      memcpy(d.Data, fk_d.mem + d.Offset, d.Count);
+      *(IT8888_DMA_DUMP *)out = d;
+      n = sizeof(d);
     }
     break;
   case IOCTL_IT8888_DDMA_FINISH: {
@@ -785,6 +863,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     isa8888_sim_stats st0, st1;
     if (!fk_gate()) { SetLastError(ERROR_SEM_TIMEOUT); return FALSE; }   /* channel left as it is */
     g_armed = 0;
+    if (fk_d.armed) { fk_d16_run(); fk_d.armed = 0; fk_d.masked = 1; }
     if (fk_cfg(0x04) != 0xFFFFFFFFu) { g_r6_pend = 0; g_r6_gap_until = 0.0; }
     isa8888_sim_get_stats(&g_be, &st0);
     g_be.ddma_finish(g_be.ctx, &gone);

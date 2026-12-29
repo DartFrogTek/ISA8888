@@ -73,6 +73,9 @@ int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int opened, is
 /* only the Sound Blaster at 220h, after something was switched on; sets sb.. in f */
 int isa8888_find_sb(const isa8888_backend *be, uint16_t alias, isa8888_found *f);
 
+/* only the PicoGUS's control port (with ISA8888_OPEN_PGUS); sets pgus.. in f */
+int isa8888_find_pgus(const isa8888_backend *be, uint16_t alias, isa8888_found *f);
+
 /*
  * A Sound Blaster 16 without IRQ and DMA jumpers (CT2230 and the like) keeps
  * both in its mixer, registers 80h and 81h, and loses them with the power: on

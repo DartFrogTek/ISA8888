@@ -17,11 +17,15 @@
  * core/hw/service_hw.c on this file's port I/O, and
  * core/cards/isa8888_floppy.c.  Nothing here calls DOS once it is resident.
  *
+ * With gus8888 in memory too, a game's music plays on while a track comes in:
+ * it8share.h says who may use the card when.  In either order of loading.
+ *
  * One port or config access of 20 ms or more stops all card access until the
  * PC is powered off (behind an ASM1083 the next one would freeze the PC).
  *
  * FD_SIM (build_watcom.bat sim): dist\fd8888s.exe, a simulated card, with a disk
  * image as the disk (fd8888_sim.c).
+ * FD_QEMU: QEMU's own floppy controller is the card (fd8888_qemu.c).
  */
 #include "dos_it8888.h"
 
@@ -35,17 +39,21 @@ static void *drive_mem(unsigned n);
 #define ISA8888_FLOPPY_ALLOC(n) drive_mem(n)
 #define ISA8888_FLOPPY_FREE(p) ((void)(p))
 
-#include "../../../core/hw/ddma.c"
+/* What only the part that loads, shows and unloads needs: it does not stay (it8trans.h). */
+#pragma code_seg("TRANS_TEXT", "TRANS")
+#include "it8trans.h"
 #ifndef FD_SIM   /* there it comes with dos_pci.c */
 #include "../../../core/hw/it8888_cfg.c"
 #endif
-#include "../../../core/hw/service_hw.c"
 #include "../../../core/hw/pci_path.c"
 #include "../../../core/hw/setup.c"
+#pragma code_seg()
+#include "../../../core/hw/ddma.c"
+#include "../../../core/hw/service_hw.c"
 #include "../../../core/fdc/fdc.c"
 #include "../../../core/cards/isa8888_floppy.c"
 
-#define FD_VERSION    0x0100u
+#define FD_VERSION    0x0200u      /* 2.0: shares the card (it8share.h) */
 #define FD_ID         0x8888u
 #define FD_CALL       0xD8u        /* INT 13h AH, DL = 0: the calls of this program itself */
 #define FD_SLOW_US    20000ul      /* one bus access this slow: stop for good */
@@ -56,7 +64,6 @@ static void *drive_mem(unsigned n);
 
 #define BDA_EQUIP   ((volatile u16 IT8_FAR *)MK_FP(0x40, 0x10))
 #define BDA_FDSTAT  ((volatile u8 IT8_FAR *)MK_FP(0x40, 0x41))
-#define BDA_TICKS   ((volatile u32 IT8_FAR *)MK_FP(0x40, 0x6C))
 
 typedef struct fd_stats {
   u32 calls, sectors_read, sectors_written, tracks_formatted, errors;
@@ -67,25 +74,21 @@ typedef struct fd_stats {
   u32 accesses;
 } fd_stats;
 
-extern unsigned __near _STACKTOP;     /* C start-up code */
-
 static isa8888_floppy drive;
 static isa8888_svc svc;
 static isa8888_backend be;
 static isa8888_floppy *f;
 static fd_stats st;
 static u8 stk[FD_STACK];
-static u8 bus, dev, fn;               /* the IT8888 */
 static u8 IT8_FAR *dma;
 static u32 dma_phys;
 static volatile int busy;
-static int stopped, told;
+static int told;
 static u8 last_status;
 static int nodisk;
 static u32 nodisk_t;
 static u16 old_equip;
 static u16 idle;
-static u32 tsc_mult;                  /* microseconds = TSC * tsc_mult >> 32 */
 static void (__interrupt __far *old13)();
 static void (__interrupt __far *old08)();
 
@@ -94,114 +97,37 @@ static void *drive_mem(unsigned n) {
   return n <= sizeof drive ? &drive : NULL;
 }
 
-/* ---- the clock: the CPU's time stamp counter.  Games reprogram the timer
-   chip, so the resident part does not use it. ---- */
-
-extern void rdtsc_to(u32 IT8_FAR *lohi);
-#pragma aux rdtsc_to = \
-  ".586" \
-  "push eax" \
-  "push edx" \
-  "rdtsc" \
-  "mov es:[di],eax" \
-  "mov es:[di+4],edx" \
-  "pop edx" \
-  "pop eax" \
-  parm [es di];
-
-/* CPUID there and it says TSC? */
-extern int cpu_has_tsc(void);
-#pragma aux cpu_has_tsc = \
-  ".586" \
-  "pushfd" \
-  "pop eax" \
-  "mov ecx,eax" \
-  "xor eax,200000h" \
-  "push eax" \
-  "popfd" \
-  "pushfd" \
-  "pop eax" \
-  "push ecx" \
-  "popfd" \
-  "xor eax,ecx" \
-  "test eax,200000h" \
-  "mov ax,0" \
-  "jz none" \
-  "mov eax,1" \
-  "cpuid" \
-  "mov ax,dx" \
-  "shr ax,4" \
-  "and ax,1" \
-  "none:" \
-  value [ax] modify [bx cx dx];
-
-static u32 now32(void) {
-  u32 t[2];
-  rdtsc_to(t);
-  return t[1] * tsc_mult + (u32)(((uint64_t)t[0] * tsc_mult) >> 32);
-}
-
-static u32 tsc_low(void) {
-  u32 t[2];
-  rdtsc_to(t);
-  return t[0];
-}
-
-static void wait_tick(void) {
-  u32 t = *BDA_TICKS;
-  while (*BDA_TICKS == t) {
-  }
-}
-
-/* 4 BIOS ticks are 219701 us.  Two measurements must agree within 1%. */
-static int clock_start(void) {
-  u32 d[2], a, i, tries;
-  if (!cpu_has_tsc())
-    return 0;
-  for (tries = 0; tries < 3u; ++tries) {
-    wait_tick();
-    for (i = 0; i < 2u; ++i) {
-      a = tsc_low();
-      wait_tick(); wait_tick(); wait_tick(); wait_tick();
-      d[i] = tsc_low() - a;
-    }
-    a = d[0] > d[1] ? d[0] - d[1] : d[1] - d[0];
-    if (a < d[0] / 100u && d[0] > 1000000ul) {
-      tsc_mult = (u32)(((uint64_t)219701ul << 32) / d[0]);
-      return 1;
-    }
-  }
-  return 0;
-}
-
 #ifdef FD_SIM
+static u32 now32(void);
 u32 it8_clock_us(void) { return now32(); }
+#define IT8TSR_HW "dos_it8888.h"     /* its simulated card: dos_sim.c */
 #define hw_in8 it8_in8
 #define hw_out8 it8_out8
 #define hw_in32 it8_in32
 #define hw_out16 it8_out16
 #define hw_out32 it8_out32
-#else
-u16 it8_alias = 0x8000u;
-#define hw_in8(p) ((u8)inp(p))
-#define hw_out8(p, v) ((void)outp((p), (v)))
-#define hw_out16(p, v) ((void)outpw((p), (v)))
-extern u32 hw_in32(unsigned port);
-#pragma aux hw_in32 = ".386" "in eax,dx" "mov edx,eax" "shr edx,16" parm [dx] value [dx ax];
-extern void hw_out32(unsigned port, u32 v);
-#pragma aux hw_out32 = ".386" "shl ecx,16" "mov cx,ax" "mov eax,ecx" "out dx,eax" parm [dx] [cx ax] modify [ax cx];
+#elif defined(FD_QEMU)
+#define IT8TSR_HW "fd8888_qemu.c"
 #endif
+#include "it8tsr.h"
 
 /* ---- the platform: every access timed with interrupts off, so an interrupt
    program's time never counts as a slow bus ---- */
 
-extern unsigned irq_off(void);
-#pragma aux irq_off = "pushf" "pop ax" "cli" value [ax];
-extern void irq_back(unsigned fl);
-#pragma aux irq_back = "push ax" "popf" parm [ax];
+static int holding;                   /* interrupts are off from the arm to the end of the command */
+static unsigned hold_fl;
+static u32 hold_t;
 
-static void took(u32 t0, u16 where) {
+static void hold_end(void) {
+  if (holding) {
+    holding = 0;
+    irq_back(hold_fl);
+  }
+}
+
+static void took(u32 t0, u16 where, u8 wr) {
   u32 us = now32() - t0;
+  it8sh_touch((u8)(IT8SH_LAST_FDC | wr));
   st.accesses++;
   if (us > st.max_us)
     st.max_us = us;
@@ -210,19 +136,29 @@ static void took(u32 t0, u16 where) {
     st.stopped = 1;
     st.slow_us = us;
     st.slow_port = where;
+    sh->stopped = 1;
   }
+}
+
+/* May this access go out?  Interrupts are off. */
+static int may(void) {
+  if (sh->stopped)
+    stopped = 1;
+  return !stopped;
 }
 
 static int p_r8(void *c, uint16_t port, uint8_t *v) {
   unsigned fl;
   u32 t;
   (void)c;
-  if (stopped)
-    return -1;
   fl = irq_off();
+  if (!may()) {
+    irq_back(fl);
+    return -1;
+  }
   t = now32();
   *v = hw_in8(port);
-  took(t, port);
+  took(t, port, 0);
   irq_back(fl);
   return stopped ? -1 : 0;
 }
@@ -231,41 +167,30 @@ static int p_w8(void *c, uint16_t port, uint8_t v) {
   unsigned fl;
   u32 t;
   (void)c;
-  if (stopped)
-    return -1;
   fl = irq_off();
+  if (!may()) {
+    irq_back(fl);
+    return -1;
+  }
   t = now32();
   hw_out8(port, v);
-  took(t, port);
+  took(t, port, 1);
   irq_back(fl);
   return stopped ? -1 : 0;
-}
-
-static u32 cfg_addr(u8 b, u8 d, u8 fun, u8 off) {
-  return 0x80000000ul | ((u32)b << 16) | ((u32)d << 11) | ((u32)fun << 8) | (off & 0xFCu);
-}
-
-/* The program this interrupted may be between its own CF8h and CFCh. */
-static u32 cfg_rd32(u8 b, u8 d, u8 fun, u8 off) {
-  unsigned fl = irq_off();
-  u32 keep = hw_in32(0xCF8), v;
-  hw_out32(0xCF8, cfg_addr(b, d, fun, off));
-  v = hw_in32(0xCFC);
-  hw_out32(0xCF8, keep);
-  irq_back(fl);
-  return v;
 }
 
 static int p_cfr(void *c, uint8_t off, uint8_t w, uint32_t *v) {
   unsigned fl;
   u32 t;
   (void)c;
-  if (stopped)
-    return -1;
   fl = irq_off();
+  if (!may()) {
+    irq_back(fl);
+    return -1;
+  }
   t = now32();
   *v = cfg_rd32(bus, dev, fn, off) >> ((off & 3u) * 8u);
-  took(t, off);
+  took(t, off, 0);
   irq_back(fl);
   if (w < 4)
     *v &= w == 2 ? 0xFFFFul : 0xFFul;
@@ -276,9 +201,11 @@ static int p_cfw(void *c, uint8_t off, uint8_t w, uint32_t v) {
   unsigned fl;
   u32 t, keep;
   (void)c;
-  if (stopped)
-    return -1;
   fl = irq_off();
+  if (!may()) {
+    irq_back(fl);
+    return -1;
+  }
   t = now32();
   keep = hw_in32(0xCF8);
   hw_out32(0xCF8, cfg_addr(bus, dev, fn, off));
@@ -289,7 +216,7 @@ static int p_cfw(void *c, uint8_t off, uint8_t w, uint32_t v) {
   else
     hw_out32(0xCFC, v);
   hw_out32(0xCF8, keep);
-  took(t, off);
+  took(t, off, 1);
   irq_back(fl);
   return stopped ? -1 : 0;
 }
@@ -305,6 +232,135 @@ static int p_dmar(void *c, uint32_t off, uint8_t *data, uint32_t n) {
   (void)c;
   _fmemcpy(data, dma + (unsigned)off, (size_t)n);
   return 0;
+}
+
+/* ---- turns: this side of core/cards/isa8888_share.c ---- */
+
+static isa8888_backend raw;           /* the service without them */
+
+/* Waits, with interrupts on, until no upload runs; for an arm also until one
+   that waited has had its turn, and until a Sound Blaster pauses.  0 = go on, interrupts are off then and *fl has
+   them as they were; -1 = no access any more. */
+static int enter(int arm, unsigned *fl) {
+  u32 t0 = now32();
+  int waited = 0;
+  if (holding && now32() - hold_t > IT8SH_HOLD_US)
+    hold_end();                       /* the controller does not take its command */
+  for (;;) {
+    *fl = irq_off();
+    if (!may())
+      break;
+    if ((sh->turn == IT8SH_NONE || sh->turn == IT8SH_FDC || (!arm && (sh->turn & IT8SH_LONG))) &&
+        !(arm && sh->next && tsc_low() - sh->kept_tsc < sh->keep)) {
+      sh->wants = 0;
+      if (arm)
+        sh->next = 0;
+      sh->fdc_waits += (u32)waited;
+      return 0;
+    }
+    sh->wants = 1;
+    waited = 1;
+    if (now32() - t0 > IT8SH_WAIT_US) {
+      sh->wants = 0;
+      if (!(sh->turn & IT8SH_LONG))
+        stopped = 1;                  /* that upload never ends: who knows what the card does */
+      break;
+    }
+    irq_back(*fl);
+    _enable();
+  }
+  irq_back(*fl);
+  return -1;
+}
+
+static int t_rd(void *c, uint16_t port, uint8_t *v) {
+  unsigned fl;
+  int rc;
+  if (enter(0, &fl))
+    return -1;
+  if (sh->turn & IT8SH_LONG)
+    it8sh_pace();
+  rc = raw.port_read(c, port, v);
+  irq_back(fl);
+  return rc;
+}
+static int t_wr(void *c, uint16_t port, uint8_t v) {
+  unsigned fl;
+  int rc;
+  if (enter(0, &fl))
+    return -1;
+  if (sh->turn & IT8SH_LONG)
+    it8sh_pace();
+  rc = raw.port_write(c, port, v);
+  if (rc == 0 && (sh->turn & IT8SH_LONG)) {
+    uint8_t s;                        /* a read behind each write */
+    rc = raw.port_read(c, sh->guard, &s);
+  }
+  irq_back(fl);
+  return rc;
+}
+
+/* The access before an arm or a finish is a read of this controller. */
+static int guard_read(void) {
+  uint8_t v;
+  if (sh->last == IT8SH_LAST_FDC)
+    return 0;
+  sh->guard_reads++;
+  it8sh_pace();
+  return raw.port_read(raw.ctx, sh->guard, &v);
+}
+
+static int t_arm(int to_isa, unsigned ch, uint32_t off, uint32_t n, uint64_t deadline) {
+  unsigned fl;
+  int rc;
+  if (enter(1, &fl))
+    return -1;
+  rc = guard_read();
+  if (rc == 0)
+    rc = (to_isa ? raw.ddma_arm_write : raw.ddma_arm_read)(raw.ctx, ch, off, n, deadline);
+  if (rc) {
+    irq_back(fl);
+    return -1;
+  }
+  sh->turn = IT8SH_FDC;
+  sh->fdc_turns++;
+  hold_fl = fl;
+  hold_t = now32();
+  holding = 1;
+  return 0;
+}
+static int t_arm_rd(void *c, unsigned ch, uint32_t off, uint32_t n, uint64_t dl) { (void)c; return t_arm(0, ch, off, n, dl); }
+static int t_arm_wr(void *c, unsigned ch, uint32_t off, uint32_t n, uint64_t dl) { (void)c; return t_arm(1, ch, off, n, dl); }
+
+static int t_finish(void *c, int *gone) {
+  unsigned fl;
+  int rc;
+  hold_end();
+  fl = irq_off();
+  rc = guard_read();
+  if (rc == 0)
+    rc = raw.ddma_finish(c, gone);
+  sh->turn = IT8SH_NONE;
+  sh->kept_tsc = tsc_low();
+  irq_back(fl);
+  return rc;
+}
+
+/* The first wait after the arm: the controller has its command. */
+static void t_sleep(void *c, uint32_t ms) {
+  hold_end();
+  raw.sleep_ms(c, ms);
+}
+
+static void turns_on(void) {
+  isa8888_svc_backend(&svc, &raw);
+  be = raw;
+  be.port_read = t_rd;
+  be.port_write = t_wr;
+  be.ddma_arm_read = t_arm_rd;
+  be.ddma_arm_write = t_arm_wr;
+  be.ddma_finish = t_finish;
+  be.sleep_ms = t_sleep;
 }
 
 /* ---- the BIOS disk calls, on the resident stack ---- */
@@ -510,6 +566,9 @@ static void __far work13(void) {
     e = 0x01;
     break;
   }
+  hold_end();
+  if (stopped && sh->turn == IT8SH_FDC)
+    sh->turn = IT8SH_NONE;            /* the end of the track never came */
   if (e) {
     st.errors++;
     st.last_fn = op;
@@ -528,39 +587,6 @@ static void __far work08(void) {
   (void)be.now_us(be.ctx);
 }
 
-/* Call fp on the resident stack; all registers, their upper halves too, come
-   back as they were. */
-extern void on_stack(void (__far *fp)(void), unsigned sp_new);
-#pragma aux on_stack = \
-  ".386" \
-  "pushad" \
-  "push fs" \
-  "push gs" \
-  "push es" \
-  "mov cx,ss" \
-  "mov si,sp" \
-  "mov di,ds" \
-  "cli" \
-  "mov ss,di" \
-  "mov sp,bx" \
-  "push cx" \
-  "push si" \
-  "push dx" \
-  "push ax" \
-  "cld" \
-  "mov bp,sp" \
-  "call dword ptr [bp]" \
-  "add sp,4" \
-  "pop si" \
-  "pop cx" \
-  "cli" \
-  "mov ss,cx" \
-  "mov sp,si" \
-  "pop es" \
-  "pop gs" \
-  "pop fs" \
-  "popad" \
-  parm [dx ax] [bx];
 #define STACK_TOP ((unsigned)FP_OFF(stk) + FD_STACK)
 
 static void __interrupt __far new13(union INTPACK p);
@@ -570,7 +596,7 @@ static void __interrupt __far new13(union INTPACK p);
    on_stack may be called. */
 static void __interrupt __far new08(void) {
   (*old08)();
-  if (busy || stopped || (!drive.motor && ++idle < 1024u))
+  if (busy || stopped || (sh->turn != IT8SH_NONE && !(sh->turn & IT8SH_LONG)) || (!drive.motor && ++idle < 1024u))
     return;
   idle = 0;
   busy = 1;
@@ -589,6 +615,7 @@ static void __far work_leave(void) {
   drive.motor_off_ms = 0;
   isa8888_floppy_poll(f);
   isa8888_svc_close(&svc);
+  sh->guard = sh->net_port;
   _dos_setvect(0x13, old13);
   _dos_setvect(0x08, old08);
   *BDA_EQUIP = old_equip;
@@ -665,16 +692,8 @@ static void __interrupt __far new13(union INTPACK p) {
 }
 
 /* ---- the program part ---- */
+#pragma code_seg("TRANS_TEXT", "TRANS")
 
-static void say(const char *m) {
-  unsigned n;
-  (void)_dos_write(1, m, strlen(m), &n);
-}
-static void say_n(const char *m, u32 v, int base) {
-  char b[12];
-  say(m);
-  say(ultoa(v, b, base));
-}
 
 static int resident(u8 what, union REGS *o, struct SREGS *s) {
   union REGS i;
@@ -713,19 +732,27 @@ static int show(void) {
   say_n("\r\ncard accesses       ", p->accesses, 10);
   say_n("\r\nthe slowest took    ", p->max_us, 10);
   say_n(" us\r\nstack never used    ", free_stk, 10);
+  if (share_open() && (sh->deferred || sh->during_fdc)) {
+    say_n("\r\nwith the GUS        ", sh->deferred, 10);
+    say_n(" uploads waited for a track, ", sh->by_cpu, 10);
+    say_n(" went by the CPU then,\r\n                    ", sh->during_fdc, 10);
+    say_n(" of its accesses came during a track, a track waited ", sh->fdc_waits, 10);
+    say(" times");
+  }
   if (p->stopped) {
     say_n("\r\nSTOPPED: an access at ", p->slow_port, 16);
     say_n("h took ", p->slow_us, 10);
     say(" us. Power off at the wall for 30 seconds.");
+  } else if (share_open() && sh->stopped) {
+    say("\r\nSTOPPED: another driver had a slow access (gus8888 /s, ne8888 /s). Power off at the wall for 30 seconds.");
   }
   say("\r\n");
-  return p->errors || p->stopped ? 2 : 0;
+  return p->errors || p->stopped || (sh && sh->stopped) ? 2 : 0;
 }
 
 static int unload(void) {
   union REGS o;
   struct SREGS s;
-  u16 psp, m;
   if (!resident(0, &o, &s)) {
     say("fd8888 is not loaded.\r\n");
     return 1;
@@ -734,75 +761,33 @@ static int unload(void) {
     say("Another resident program was loaded after fd8888: take that one out first.\r\n");
     return 1;
   }
-  psp = s.es;
-  /* every memory block it owns */
-  o.h.ah = 0x52;
-  int86x(0x21, &o, &o, &s);
-  m = *(u16 IT8_FAR *)MK_FP(s.es, o.x.bx - 2);
-  for (;;) {
-    u8 IT8_FAR *h = (u8 IT8_FAR *)MK_FP(m, 0);
-    u8 kind = h[0];
-    u16 own = *(u16 IT8_FAR *)(h + 1), size = *(u16 IT8_FAR *)(h + 3);
-    if (kind != 'M' && kind != 'Z')
-      break;
-    if (own == psp)
-      _dos_freemem(m + 1u);
-    if (kind == 'Z')
-      break;
-    m += size + 1u;
-  }
+  free_program(s.es);
   say("fd8888 is out of memory. DOS has no drive A: now.\r\n");
   return 0;
 }
 
-static int path_rd(void *c, uint8_t b, uint8_t d, uint8_t fun, uint8_t off, uint32_t *v) {
-  (void)c;
-  *v = cfg_rd32(b, d, fun, off);
-  return 1;
-}
-
-static int find_it8888(void) {
-  unsigned b, d, fun;
-  u32 v;
-  for (b = 0; b < 256u; ++b)
-    for (d = 0; d < 32u; ++d)
-      for (fun = 0; fun < 8u; ++fun) {
-        v = cfg_rd32((u8)b, (u8)d, (u8)fun, 0);
-        if (v == 0x88881283ul) {
-          bus = (u8)b;
-          dev = (u8)d;
-          fn = (u8)fun;
-          return 1;
-        }
-        if (fun == 0 && (v == 0xFFFFFFFFul || v == 0 || !(cfg_rd32((u8)b, (u8)d, 0, 0x0C) & 0x00800000ul)))
-          break;
-      }
-  return 0;
-}
-
-static int su_rd(void *c, uint8_t off, uint32_t *v) { (void)c; *v = cfg_rd32(bus, dev, fn, off); return 0; }
-
-/* `it8dos setup` ran this boot, and the bridges pass the port block.  Reads only. */
-static int is_set_up(void) {
-  isa8888_setup_ops op;
-  isa8888_pci_node n[ISA8888_PATH_MAX];
-  isa8888_bridge_plan pl;
-  unsigned up = 0, i;
-  int pgus;
-  memset(&op, 0, sizeof op);
-  op.cfg_read = su_rd;
-  if (isa8888_setup_state(&op, it8_alias, &pgus) != ISA8888_SETUP_READY || (cfg_rd32(bus, dev, fn, 4) & 7u) != 7u)
+/* In virtual 8086 mode (JEMMEX) the card's DMA still goes to physical
+   addresses: the buffer must be where its address says.  VCPI knows.
+   Windows' DOS box has no VCPI. */
+extern u32 vcpi_page(unsigned page);
+#pragma aux vcpi_page = \
+  ".386" \
+  "mov ax,0DE06h" \
+  "int 67h" \
+  "or ah,ah" \
+  "jz ok" \
+  "xor edx,edx" \
+  "dec edx" \
+  "ok: mov ax,dx" \
+  "shr edx,16" \
+  parm [cx] value [dx ax] modify [bx];
+static int dma_is_there(void) {
+  u32 a;
+  if (*(u32 IT8_FAR *)MK_FP(0, 0x67 * 4) == 0)
     return 0;
-  if (bus && !isa8888_path_walk(path_rd, NULL, 0, bus, n, ISA8888_PATH_MAX, &up))
-    return 0;
-  for (i = 0; i < up; ++i) {
-#define CR(off) cfg_rd32(n[i].bus, n[i].dev, n[i].fn, off)
-    isa8888_path_bridge_plan(&n[i], CR(0x04), CR(0x1C), CR(0x30), CR(0x3C), (u8)CR(0x40), it8_alias,
-                             (u32)it8_alias + 0xFFFul, &pl);
-#undef CR
-    if (pl.flags)
+  for (a = dma_phys & 0xFFFFF000ul; a < dma_phys + FD_DMA_BYTES; a += 4096ul)
+    if ((vcpi_page((unsigned)(a >> 12)) & 0xFFFFF000ul) != a)
       return 0;
-  }
   return 1;
 }
 
@@ -810,10 +795,10 @@ static int is_set_up(void) {
    program when it goes resident. */
 static int dma_alloc(void) {
   unsigned a, b = 0, paras = FD_DMA_BYTES / 16u;
-  if (_dos_allocmem(paras, &a) != 0)
+  if (alloc_top(paras, &a) != 0)
     return 0;
   if (((a & 0xFFFu) + paras) > 0x1000u) {
-    if (_dos_allocmem(paras, &b) != 0)
+    if (alloc_top(paras, &b) != 0)
       return 0;
     _dos_freemem(a);
     a = b;
@@ -868,16 +853,21 @@ static unsigned boot_drive(void) {
 #include "fd8888_sim.c"
 #endif
 
-int main(int argc, char **argv) {
+int main(void) {
+  char **argv = trans_argv;
+  int argc;
   isa8888_platform pl;
   isa8888_svc_opts so;
   isa8888_floppy_opts fo;
   union REGS o;
   struct SREGS sr;
-  const char *a = getenv("IT8ALIAS");
+  const char IT8_FAR *a;
   u8 m = 0;
   int i;
 
+  trans_keep((unsigned)FP_SEG((void __far *)main));
+  argc = trans_args();
+  a = trans_env("IT8ALIAS");
   if (a && *a)
     it8_alias = (u16)(strtoul(a, NULL, 16) & 0xF000u);
   for (i = 1; i < argc; ++i) {
@@ -906,12 +896,10 @@ int main(int argc, char **argv) {
     say("DOS was started from drive A:, so A: is taken. Start DOS from a stick that is drive C:.\r\n");
     return 1;
   }
-#ifndef FD_SIM
-  if (read_msw() & 1u) {
-    say("This DOS runs in protected mode (EMM386, JEMM386 or a Windows DOS box): start it without.\r\n");
+  if (old_gus8888()) {
+    say("This gus8888 is an old one that does not share the card. Use both from the same build.\r\n");
     return 1;
   }
-#endif
   if (!clock_start()) {
     say("The CPU's clock counter does not work here. Nothing was changed.\r\n");
     return 1;
@@ -920,18 +908,30 @@ int main(int argc, char **argv) {
   if (!fd_sim_setup())
     return 1;
 #endif
-  if (!find_it8888()) {
-    say("No IT8888 on the PCI bus.\r\n");
+#ifndef FD_QEMU
+  if (!find_it8888())
+    return 1;
+#endif
+  if (pg8888_here())
+    return 1;
+  if (!share_open()) {
+    say("Not enough memory, or drivers of different versions. Use gus8888 and fd8888 from the same build.\r\n");
     return 1;
   }
-  if (!is_set_up()) {
-    say("The card is not set up in this boot. Run it8dos setup first.\r\n");
+  if (sh->stopped) {
+    say("The card took too long to answer before. Power off at the wall for 30 seconds.\r\n");
     return 1;
   }
   if (!dma_alloc()) {
     say("Not enough memory.\r\n");
     return 1;
   }
+#ifndef FD_SIM
+  if ((read_msw() & 1u) && !dma_is_there()) {
+    say("This DOS runs in protected mode, and the card's DMA cannot work there (a Windows DOS box?).\r\n");
+    return 1;
+  }
+#endif
 
   memset(&pl, 0, sizeof pl);
   pl.io_read8 = p_r8;
@@ -955,9 +955,11 @@ int main(int argc, char **argv) {
     say("The IT8888 does not answer.\r\n");
     return 1;
   }
-  isa8888_svc_backend(&svc, &be);
+  sh->guard = (u16)(fo.base + ISA8888_FDC_REG_MSR);
+  turns_on();
   f = isa8888_floppy_create(&be, &fo, NULL, 0);
-  if (!f || be.port_read(be.ctx, (u16)(fo.base + ISA8888_FDC_REG_MSR), &m) || m == 0xFF) {
+  if (!f || be.port_read(be.ctx, sh->guard, &m) || m == 0xFF) {
+    sh->guard = sh->net_port;
     say(stopped ? "The card took too long to answer. Power off at the wall for 30 seconds.\r\n"
                 : "No floppy controller answers.\r\n");
     return 1;
@@ -978,7 +980,7 @@ int main(int argc, char **argv) {
   {
     /* up to the end of the stack, which is the last thing in the data segment;
        the C library's heap behind it is not used any more */
-    u16 paras = (u16)(FP_SEG(&st) + ((_STACKTOP + 15u) >> 4) - _psp);
+    u16 paras = (u16)(FP_SEG(&st) + ((_STACKLOW + 15u) >> 4) - _psp);
     say_n("Drive A: is the floppy drive on the ISA8888 now. fd8888 uses ", (paras + FD_DMA_BYTES / 16u) / 64u + 1u, 10);
     say(" KB; fd8888 /u takes it out.\r\n");
     _dos_keep(0, paras);

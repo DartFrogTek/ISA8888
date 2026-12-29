@@ -61,10 +61,106 @@ static unsigned game_axis(isa8888_bridge *br, unsigned rest)
   return (unsigned)(guest_t - t0);
 }
 
+/* 16-bit and 32-bit writes to a card that takes them at any of its ports (PicoGFX) */
+static struct { uint16_t port; uint32_t val; unsigned width; } wide_log[16];
+static unsigned wide_n;
+static int w8(void *c, uint16_t p, uint8_t v) { (void)c; wide_log[wide_n].port = p; wide_log[wide_n].val = v; wide_log[wide_n++].width = 1; return 0; }
+static int w16(void *c, uint16_t p, uint16_t v) { (void)c; wide_log[wide_n].port = p; wide_log[wide_n].val = v; wide_log[wide_n++].width = 2; return 0; }
+static int w32(void *c, uint16_t p, uint32_t v) { (void)c; wide_log[wide_n].port = p; wide_log[wide_n].val = v; wide_log[wide_n++].width = 4; return 0; }
+static unsigned batch_n;
+static int batch_rc;
+static int wb(void *c, const isa8888_port_op *o, unsigned n)
+{
+  unsigned i;
+  (void)c;
+  ++batch_n;
+  for (i = 0; i < n && wide_n < 16; ++i) { wide_log[wide_n].port = o[i].port; wide_log[wide_n].val = o[i].value; wide_log[wide_n++].width = o[i].width; }
+  return batch_rc;
+}
+static void test_batch(void)
+{
+  static isa8888_port_op o[ISA8888_POST_MAX + 1];
+  isa8888_config cfg;
+  isa8888_backend be;
+  isa8888_host h;
+  isa8888_bridge *br;
+  unsigned i, pass;
+  for (pass = 0; pass < 2; ++pass) {
+    memset(&be, 0, sizeof be);
+    be.port_read = rd; be.port_write = w8; be.now_us = now; be.sleep_ms = nap;
+    be.port_write16 = w16; be.port_write32 = w32;
+    if (!pass) be.port_batch = wb;
+    memset(&h, 0, sizeof h);
+    h.log = lg;
+    isa8888_config_defaults(&cfg, ISA8888_CARD_GENERIC);
+    cfg.irq = cfg.dma = -1;
+    CHECK(isa8888_config_parse_ports(&cfg, "2a0-2ab:86a0,2ac-2af:85ac,2b0-2b5:86b2", 0x8000) == 0);
+    br = isa8888_create(&cfg, &be, &h);
+    CHECK(br != NULL);
+    memset(o, 0, sizeof o);
+    for (i = 0; i <= ISA8888_POST_MAX; ++i) { o[i].port = 0x2A8; o[i].width = 4; o[i].value = i; }
+    o[1].port = 0x2AE; o[1].width = 2;
+    wide_n = batch_n = 0; batch_rc = 0;
+    CHECK(isa8888_port_write_batch(br, o, 3) == !pass && batch_n == !pass && wide_n == (pass ? 0u : 3u));
+    if (!pass) {
+      CHECK(wide_log[0].port == 0x86A8 && wide_log[0].width == 4 && wide_log[1].port == 0x85AE && wide_log[1].width == 2);
+      CHECK(wide_log[2].val == 2 && o[0].port == 0x2A8);
+      CHECK(isa8888_port_write_batch(br, o, ISA8888_POST_MAX) && batch_n == 2);
+      batch_rc = -1; /* it may have sent some of them: not to be sent again */
+      CHECK(isa8888_port_write_batch(br, o, 3) && batch_n == 3);
+      batch_rc = 0;
+    }
+    batch_n = 0;
+    CHECK(!isa8888_port_write_batch(br, o, 0) && !isa8888_port_write_batch(br, o, ISA8888_POST_MAX + 1));
+    o[2].port = 0x2B0;
+    CHECK(!isa8888_port_write_batch(br, o, 3));     /* not a multiple of 4 on the bus: nothing is sent */
+    o[2].port = 0x2C0;
+    CHECK(!isa8888_port_write_batch(br, o, 3));
+    o[2].port = 0x2A8; o[2].width = 1;
+    CHECK(!isa8888_port_write_batch(br, o, 3) && batch_n == 0);
+    isa8888_destroy(br);
+  }
+}
+static void test_wide(void)
+{
+  isa8888_config cfg;
+  isa8888_backend be;
+  isa8888_host h;
+  isa8888_bridge *br;
+  unsigned pass;
+  for (pass = 0; pass < 2; ++pass) {
+    memset(&be, 0, sizeof be);
+    be.port_read = rd; be.port_write = w8; be.now_us = now; be.sleep_ms = nap;
+    be.port_write16 = w16;
+    if (!pass) be.port_write32 = w32;
+    memset(&h, 0, sizeof h);
+    h.log = lg;
+    isa8888_config_defaults(&cfg, ISA8888_CARD_GENERIC);
+    cfg.irq = cfg.dma = -1;
+    CHECK(isa8888_config_parse_ports(&cfg, "2a0-2ab:86a0,2ac-2af:85ac,2b0-2b5:86b2", 0x8000) == 0);
+    br = isa8888_create(&cfg, &be, &h);
+    CHECK(br != NULL);
+    wide_n = 0;
+    CHECK(isa8888_port_write32(br, 0x2A8, 0x44332211ul) == !pass && wide_n == !pass);
+    if (!pass) CHECK(wide_log[0].port == 0x86A8 && wide_log[0].val == 0x44332211ul && wide_log[0].width == 4);
+    wide_n = 0;
+    CHECK(!isa8888_port_write32(br, 0x2AA, 1));       /* not a multiple of 4, and across two ranges */
+    CHECK(!isa8888_port_write32(br, 0x2B0, 1));       /* nor on the bus */
+    CHECK(!isa8888_port_write32(br, 0x2B4, 1));       /* past the end */
+    CHECK(!isa8888_port_write32(br, 0x2C0, 1));
+    CHECK(wide_n == 0);
+    CHECK(isa8888_port_write16(br, 0x2AA, 0x2211) && wide_n == 1 && wide_log[0].port == 0x86AA && wide_log[0].width == 2);
+    isa8888_destroy(br);
+  }
+}
+
 int main(void)
 {
   isa8888_bridge *br;
   unsigned a, b, i, w;
+
+  test_wide();
+  test_batch();
 
   /* joystick: the same count whether or not the emulator rests in the middle, next to a GUS too */
   for (i = 0; i < 2; ++i) {

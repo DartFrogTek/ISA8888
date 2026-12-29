@@ -180,6 +180,46 @@ ems = false
 - The card's IRQ does not reach the guest with `card = generic`, unless `hardware irq = true` ([above](#a-real-interrupt)).
 - A VGA card has its own setting, `card = vga`, below.
 
+## A card that takes data at several ports
+
+For a card such as PicoGFX, where ports next to each other all take the next byte of the same data. DOSBox-X splits a 16-bit or 32-bit write into bytes, and each byte is one trip to the card of about 5 us. With `wide ports` such a write goes to the bus as one access, and the IT8888 makes the byte cycles.
+
+```ini
+[isa8888]
+enabled = true
+card    = generic
+ports   = 2a0-2af:86a0
+wide ports = 2a8-2af
+```
+
+- It is for `card = generic`, one range inside `ports`, and writes only.
+- The program has to use `REP OUTSW` or `REP OUTSD`. A 32-bit write needs a port that is a multiple of 4.
+- Do not use it on a card whose ports mean different things.
+- Writes in a row wait in DOSBox-X and go to the driver as one list (it8888vdma with PORT_BATCH), before any other access to the card and at the latest after 1 ms. DOSBox-X's log says at the end how many driver calls it took. Passed on the M93p on 2026-12-27 with a PicoGFX (firmware build 7): 150 KB in 0.27 s, checksums right.
+- A program can ask DOSBox-X to go on while its writes are on their way (2026-12-29, simulation only). It reads the last two of the wide ports as 16 bits (2AEh here): A888h means yes, and from then on a thread sends all writes to the card in order, and a read of the card waits for them. A 32-bit write to the last four (2ACh) puts a wait in that line, for a bit of a status port: the bits to wait for, plus 256 times the bits that mean an error, plus 65536 times the port. After an error, or 3 s, the rest is dropped until the next read. A 32-bit read of 2ACh does not wait: how many writes are in the line, and bit 31 if they are being dropped. It needs `irq = -1`, `dma = -1`, no `memory` and no `trace io`. PicoGFX's GLIDE2X.OVL uses it.
+- Before that list, one driver call per write passed on the M93p on 2026-12-27 with a PicoGFX: 150 KB in 0.40 s by 32-bit writes, checksums right.
+
+## A PicoGFX as the monitor
+
+[PicoGFX](https://github.com/SaxonRah/PicoGFX-ISA) is a graphics card made of a PicoGUS and a Pico Plus 2, with its own VGA connector. With `screen = picogfx` its monitor shows whatever the DOS program shows. The DOSBox-X window stays, for the keyboard and mouse. Passed on the M93p on 2026-12-27: Doom's whole attract mode and a level played by hand, 4,356 pictures, 27 a second. Before that DOSBox-X crashed after 15 s, three times, which looked like a frozen PC: the sender wrote past the end of a list on the stack for some picture sizes, which is fixed. The C: prompt, Doom started from it and back to the prompt passed the same day: 1,027 pictures, no errors. So did Quake at 320x200: 2,109 pictures, no errors, up to 35 a second. Its `timedemo demo1` gave 21.1 fps, so there DOSBox-X is the limit and not the card. Drawing 70 screens a second takes much of its time: with `frameskip = 1` under `[render]` and `cycles = max 105%` it is 41.3 fps. With `output = surface` under `[sdl]` too it is 84.5: without a driver for the PC's graphics chip (Microsoft Basic Display Adapter) Windows draws OpenGL with the processor. The card gets up to 35 pictures a second, about what it can take. With `frameskip = 0` it is 61.6 fps and the card always gets the newest picture, which felt better to play; it is what PicoGFX's `game.conf` has. With the Pico Plus 2's firmware v0.9 the pictures are Huffman coded, about a third fewer bytes for Doom and Quake, 0 errors on the card (`screen try = packed` sends them as before). In simulation these pass too: text, 16 and 256 colors, palette fades, damaged data.
+
+```ini
+[isa8888]
+enabled = true
+card    = generic
+ports   = 2a0-2af:86a0
+screen  = picogfx
+```
+
+- It needs PicoGUS firmware build 8, Pico Plus 2 firmware v0.8, and an it8888vdma with PORT_BATCH. Without PORT_BATCH it works, but slowly.
+- In the PicoGFX repository, `demo\pgfx.ps1 dos` opens a C: prompt this way (`.\pgfx.ps1 dos C:\GAMES` with your own folder as C:, one without a space in its path), `demo\pgfx.ps1 game` starts Doom, and `.\pgfx.ps1 game C:\GAMES\KEEN KEEN4E.EXE` your own game.
+- The card shows 320 by up to 240 pixels in 256 colors. A wider or taller picture loses pixels, and the brightest of each group stays. Text with 80 columns and 25 lines gets its own small letters, 3 by 7 pixels; lines and accented letters stay as they are, and 50 lines are hard to read. `mode co40` gives large letters.
+- Only what changed is sent, packed. The game does not wait: when the card is still busy, a newer picture replaces the one that waits.
+- The link between the card's two boards runs at 12.5 MHz (speed 8). After errors on it DOSBox-X lowers it by one step at a time. The log says so, and gives the card's reason for each picture that failed. After five failures in a row it stops sending.
+- `screen file = <file>` keeps the packed pictures, and when each one was sent in `<file>.txt`, on the disk before the card gets them. `screen = record` does that without using the card.
+- The DOS program does not see the card's ports. Sound is DOSBox-X's own.
+- The log ends with the pictures drawn and sent, their size, and how many a second the card could take.
+
 ## A PicoMEM
 
 DOS programs get the PicoMEM's own 4 MB of expanded memory (EMS), in DOSBox-X's DOS or in a DOS that boots from the card. Tested in simulation only (2026-12-24: the published PicoMEM 2 BIOS, its PMEMM driver, all 255 pages written and read back), not run on a card yet. It needs driver 0.5.

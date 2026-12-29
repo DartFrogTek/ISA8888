@@ -60,14 +60,25 @@ static int path_rd(void *unused, uint8_t b, uint8_t d, uint8_t f, uint8_t off, u
   return 1;
 }
 
+int it8_find_card(IT8_PCI_DEV *out) {
+  unsigned n = 0;
+  if (it8_pci_find_n(IT8888_VENDOR_ID_DEFAULT, IT8888_DEVICE_ID_DEFAULT, it8_card, out))
+    return 1;
+  while (it8_pci_find_n(IT8888_VENDOR_ID_DEFAULT, IT8888_DEVICE_ID_DEFAULT, n + 1u, NULL))
+    ++n;
+  if (n)
+    printf("ISA8888 number %u was asked for, but this PC has %u (vendor/device 1283:8888)\n", it8_card, n);
+  else
+    puts("IT8888 not found by vendor/device 1283:8888");
+  return 0;
+}
+
 int it8_path_find(dos_path *p) {
   isa8888_pci_node n[ISA8888_PATH_MAX];
   unsigned i;
   memset(p, 0, sizeof(*p));
-  if (!it8_pci_find(IT8888_VENDOR_ID_DEFAULT, IT8888_DEVICE_ID_DEFAULT, &p->it8888)) {
-    puts("IT8888 not found by vendor/device 1283:8888");
+  if (!it8_find_card(&p->it8888))
     return 0;
-  }
   if (!isa8888_path_walk(path_rd, NULL, 0, p->it8888.bus, n, ISA8888_PATH_MAX, &p->n_up))
     p->n_up = 0;
   for (i = 0; i < p->n_up; ++i) {
@@ -173,12 +184,31 @@ int it8_cmd_path(void) {
   return 0;
 }
 
+/* Another ISA8888 that is set up behind this bridge keeps its port block: the
+   window then holds both. */
+static void keep_others(const IT8_PCI_DEV *d, u32 *base, u32 *limit) {
+  u32 busses = rd(d, 0x18, 4), b;
+  IT8_PCI_DEV o;
+  unsigned n;
+  for (n = 1; it8_pci_find_n(IT8888_VENDOR_ID_DEFAULT, IT8888_DEVICE_ID_DEFAULT, n, &o); ++n) {
+    if (o.bus < (u8)(busses >> 8) || o.bus > (u8)(busses >> 16))
+      continue;
+    b = isa8888_cfg_ddma_base(rd(&o, 0x40, 4), 1) & 0xF000u;
+    if (b && b < *base)
+      *base = b;
+    if (b && b + 0xFFFul > *limit)
+      *limit = b + 0xFFFul;
+  }
+}
+
 /* the writes bridge_plan asks for: window, command (I/O + bus master), bridge control */
 int it8_bridge_apply(const IT8_PCI_DEV *d) {
   isa8888_bridge_plan pl;
+  u32 base = GUS_IOWIN_BASE, limit = GUS_IOWIN_LIMIT;
   bridge_plan(d, &pl);
-  if ((pl.flags & ISA8888_PLAN_OPEN_WINDOW) &&
-      it8_bridge_set_iowin(d->bus, d->dev, d->fn, GUS_IOWIN_BASE, GUS_IOWIN_LIMIT) != IT8_OK)
+  if (pl.flags & ISA8888_PLAN_OPEN_WINDOW)
+    keep_others(d, &base, &limit);
+  if ((pl.flags & ISA8888_PLAN_OPEN_WINDOW) && it8_bridge_set_iowin(d->bus, d->dev, d->fn, base, limit) != IT8_OK)
     return 0;
   if (pl.flags & ISA8888_PLAN_OPEN_WINDOW)
     bridge_plan(d, &pl);   /* the window write turned I/O on: read the command again */

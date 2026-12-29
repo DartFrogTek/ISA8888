@@ -7660,6 +7660,348 @@ out:
 }
 
 /*
+ * dma16-test (2026-12-29): DMA channel 5, the first 16-bit channel ever armed
+ * behind this IT8888.  A Sound Blaster 16 whose mixer 81h takes a 16-bit
+ * channel (CT2230) plays, then records, 16-bit samples through DRQ5/DACK5#
+ * (slot pins D11/D10).
+ *
+ * The datasheet does not say if +0..+5 of channels 5-7 count bytes, or words
+ * as an AT's second 8237 does.  The driver writes a byte address and a byte
+ * count.  So the buffer holds one tone where a plain byte address points and
+ * another where the same registers, shifted as on an AT (A16-A1, page bit 0
+ * unused), point.  Both lie inside the buffer.  The card's own length is the
+ * shorter one either way, and the registers read back after the finish show
+ * the step per word.
+ *
+ * play only reads host memory.  record writes it, so it needs heard= from
+ * play and both places inside the buffer.
+ */
+#define D16_CH    5u
+#define D16_BASE  0x83D0u
+#define D16_WORDS 4096u
+#define D16_BYTES (D16_WORDS * 2u)
+#define D16_RATE  11025u
+
+/* The two places for buffer offset *at: 0 = found. */
+static int d16_place(uint32_t phys, uint32_t size, uint32_t *at, uint32_t *shifted) {
+  uint32_t a;
+  for (a = 0; a + D16_BYTES <= size; a += 0x1000u) {
+    uint32_t x = phys + a, low = x & 0xFFFFu, s;
+    if (low + D16_BYTES > 0x10000u) continue;
+    if (((x >> 16) & 1u) != (low >> 15)) continue;                     /* page bit 0 used or not: the same place */
+    if ((low & 0x7FFFu) + D16_BYTES > 0x8000u) continue;               /* ... for the whole block */
+    s = (x & 0xFFFE0000u) + 2u * low;
+    if (s < phys || s - phys + 2u * D16_BYTES > size) continue;        /* the whole register range, not only the card's length */
+    s -= phys;
+    if (s < a + D16_BYTES && a < s + 2u * D16_BYTES) continue;
+    *at = a; *shifted = s;
+    return 0;
+  }
+  return 1;
+}
+
+static int d16_r8(HANDLE h, unsigned off, uint8_t *v) {
+  IT8888_DDMA_REG8 op;
+  DWORD r;
+  double t0, dt;
+  if (sbst_dead) return 1;
+  memset(&op, 0, sizeof(op));
+  op.Channel = D16_CH; op.Offset = (uint8_t)off;
+  t0 = sbst_ms();
+  if (!ioctl(h, IOCTL_IT8888_DDMA_R8, &op, sizeof(op), &op, sizeof(op), &r)) { ddst_say("DDMA %04X: read refused", D16_BASE + off); return 1; }
+  dt = sbst_ms() - t0;
+  *v = op.Value;
+  if (sbst_slow(h, dt, "a DDMA register read")) {
+    ddst_say("DDMA %04X: SLOW read, %.1f ms: stopping", D16_BASE + off, dt);
+    sbst_dead = 1; sbst_nowin = 1;
+    return 1;
+  }
+  return 0;
+}
+/* address and count registers; only with the channel masked and finished */
+static int d16_regs(HANDLE h, const char *when, uint32_t *addr, uint32_t *cnt) {
+  uint8_t v[6];
+  unsigned i;
+  for (i = 0; i < 6; ++i) if (d16_r8(h, i, &v[i])) return 1;
+  *addr = v[0] | ((uint32_t)v[1] << 8) | ((uint32_t)v[2] << 16) | ((uint32_t)v[3] << 24);
+  *cnt = v[4] | ((uint32_t)v[5] << 8);
+  ddst_say("registers %s: address %08X, count %04X", when, (unsigned)*addr, (unsigned)*cnt);
+  return 0;
+}
+/* a card write followed by a card read */
+static int d16_mix(HANDLE h, uint16_t b, uint8_t idx, int set, uint8_t *v) {
+  uint8_t x;
+  if (sbst_out(h, (uint16_t)(b + 4), idx) || sbst_in(h, (uint16_t)(b + 4), &x)) return 1;
+  if (set >= 0 && (sbst_out(h, (uint16_t)(b + 5), (uint8_t)set))) return 1;
+  return sbst_in(h, (uint16_t)(b + 5), v);
+}
+static int d16_channels(HANDLE h, uint32_t mask, uint32_t *old) {
+  IT8888_CHANNELS c;
+  DWORD r;
+  memset(&c, 0, sizeof(c));
+  c.Mask = mask;
+  if (!ioctl(h, IOCTL_IT8888_SET_CHANNELS, &c, sizeof(c), &c, sizeof(c), &r)) return 1;
+  if (old) *old = c.OldMask;
+  return 0;
+}
+static int d16_fill(HANDLE h, IT8888_DMA_WRITE *wr, uint32_t at, uint32_t n, unsigned hz, int pattern) {
+  DWORD r;
+  uint32_t i, done;
+  for (done = 0; done < n; done += wr->Count) {
+    wr->Offset = at + done;
+    wr->Count = n - done > 4096u ? 4096u : n - done;
+    for (i = 0; i < wr->Count; i += 2) {
+      uint32_t s = (done + i) / 2u;
+      uint16_t v = pattern ? 0x5A5Au : !hz ? 0u : ((s * 2u * hz / D16_RATE) & 1u) ? 0xE000u : 0x2000u;
+      wr->Data[i] = (uint8_t)v; wr->Data[i + 1] = (uint8_t)(v >> 8);
+    }
+    if (!ioctl(h, IOCTL_IT8888_DMA_WRITE, wr, sizeof(*wr), NULL, 0, &r)) { ddst_say("DMA_WRITE failed"); return 1; }
+  }
+  return 0;
+}
+/* record: which words of the buffer are no longer the pattern */
+static int d16_changed(HANDLE h, uint32_t size, uint32_t at, uint32_t sh, uint32_t n[3], uint32_t *first, uint32_t *last) {
+  IT8888_DMA_DUMP d;
+  DWORD r;
+  uint32_t o, i;
+  n[0] = n[1] = n[2] = 0; *first = 0xFFFFFFFFu; *last = 0;
+  for (o = 0; o < size; o += d.Count) {
+    memset(&d, 0, sizeof(d));
+    d.Offset = o; d.Count = size - o > IT8888_DMA_DUMP_MAX ? IT8888_DMA_DUMP_MAX : size - o;
+    if (!ioctl(h, IOCTL_IT8888_DMA_DUMP, &d, sizeof(d), &d, sizeof(d), &r) || !d.Count) { ddst_say("DMA_DUMP failed"); return 1; }
+    for (i = 0; i + 1 < d.Count; i += 2) {
+      uint32_t p = o + i;
+      if (d.Data[i] == 0x5A && d.Data[i + 1] == 0x5A) continue;
+      n[p >= at && p < at + D16_BYTES ? 0 : p >= sh && p < sh + D16_BYTES ? 1 : 2]++;
+      if (p < *first) *first = p;
+      if (p > *last) *last = p;
+    }
+  }
+  return 0;
+}
+
+static int cmd_dma16_test(HANDLE h, int ac, char **av) {
+  static const char use[] =
+    "dma16-test check | play | record heard=low|high   [cardoff=1]\n"
+    "  16-bit DMA on channel 5 with a Sound Blaster 16 (CT2230) at 220h, after `setup`.\n"
+    "  check:  finds the card, gives it channel 5, reads the idle request line and the DMA registers; no transfer\n"
+    "  play:   check, then four short beeps, 16-bit; note if they are low (440 Hz) or high (880 Hz)\n"
+    "  record: check, then 0.4 s of 16-bit recording into the buffer; heard= is what play sounded like\n"
+    "  The card's settings and the driver's channel list are put back at the end.\n"
+    "  DRQ5 (D11) and DACK5# (D10) must reach the card: an open DRQ5 can freeze the PC.\n";
+  const uint16_t b = 0x8220;
+  int mode = 0, heard = 0, cardoff = 0, force = 0, rc = 1, i, live = 0, chan_set = 0, mix_set = 0, sent = 0, bad = 0, plain = 0, words = 0, odd = 0, blocks;
+  uint32_t old_mask = 0, at = 0, sh = 0, phys = 0, addr = 0, cnt = 0, size = 0;
+  uint8_t r81 = 0, v = 0, maj = 0, min = 0;
+  char logpath[MAX_PATH], m[600];
+  const char *res = "NOT RUN";
+  IT8888_DMA_WRITE *wr = NULL;
+  IT8888_DMA_INFO di;
+  IT8888_STATE st;
+  SYSTEMTIME now;
+  DWORD r;
+
+  if (ac < 3) { fputs(use, stderr); return 2; }
+  if (!strcmp(av[2], "check")) mode = 1; else if (!strcmp(av[2], "play")) mode = 2; else if (!strcmp(av[2], "record")) mode = 3;
+  for (i = 3; i < ac; ++i) {
+    if (!strcmp(av[i], "heard=low")) heard = 1;
+    else if (!strcmp(av[i], "heard=high")) heard = 2;
+    else if (!strcmp(av[i], "cardoff=1")) cardoff = 1;
+    else if (!strcmp(av[i], "force=1")) force = 1;      /* the preflight's, as in sb-step-test: the simulated card needs it */
+    else mode = 0;
+  }
+  if (!mode || (mode == 3) != (heard != 0)) { fputs(use, stderr); return 2; }
+
+  GetLocalTime(&now);
+  snprintf(logpath, sizeof(logpath), "dma16-%s-%04u%02u%02u-%02u%02u%02u.log", av[2], now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+  ddst_log = CreateFileA(logpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+  if (ddst_log == INVALID_HANDLE_VALUE) { fprintf(stderr, "cannot create %s\n", logpath); return 1; }
+  ddst_flush = 1;
+  sbst_dead = sbst_nowin = sbst_strand_risk = 0;
+  sbst_mixidx = -1; sbst_live = 0; sbst_pollwrite = 0; sbst_lastw = 0; sbst_last_irq_t = 0.0;
+  sbst_raw = 1;                                 /* a read after every DSP write */
+  QueryPerformanceFrequency(&ddst_qpf);
+  QueryPerformanceCounter(&ddst_t0);
+  ddst_say("dma16-test %s: 16-bit DMA, channel %u; log %s", av[2], D16_CH, logpath);
+  sbst_stop_req = 0;
+  if (!sbst_done_ev) sbst_done_ev = CreateEventA(NULL, TRUE, FALSE, NULL); else ResetEvent(sbst_done_ev);
+  SetConsoleCtrlHandler(sbst_ctrl, TRUE);
+
+  if (sbst_marker_read(m, sizeof(m))) {
+    if (!cardoff) {
+      ddst_say("refusing: an earlier Sound Blaster run did not end cleanly (%s). Power the PC off at the wall, run `setup`, then this with cardoff=1", m);
+      goto end;
+    }
+    sbst_marker_clear();
+  }
+  sbst_marker_set(D16_CH, logpath);
+  if (sbst_preflight(h, 1, 1, (unsigned)force, 65536)) { if (!sbst_dead) sbst_marker_clear(); goto end; }
+  {
+    IT8888_INFO inf;
+    memset(&inf, 0, sizeof(inf));
+    if (!ioctl(h, IOCTL_IT8888_GET_INFO, NULL, 0, &inf, sizeof(inf), &r) || inf.DdmaBase[D16_CH] != D16_BASE) {
+      ddst_say("channel %u has its DMA registers at %04X, not at %04X: stopping", D16_CH, inf.DdmaBase[D16_CH], D16_BASE);
+      sbst_marker_clear(); goto end;
+    }
+  }
+  memset(&di, 0, sizeof(di));
+  if (!ioctl(h, IOCTL_IT8888_DMA_INFO, NULL, 0, &di, sizeof(di), &r)) { sbst_marker_clear(); goto end; }
+  phys = (uint32_t)di.LogicalAddress; size = di.Size;
+  if (d16_place(phys, size, &at, &sh)) {
+    ddst_say("the DMA buffer at %08X has no room for both address readings: run `dma-alloc-low 65536` or restart the PC", (unsigned)phys);
+    sbst_marker_clear(); goto end;
+  }
+  ddst_say("buffer %08X, %u bytes: LOW tone at +%05X (address used as written), HIGH tone at +%05X (address shifted, as on an AT)",
+           (unsigned)phys, (unsigned)size, (unsigned)at, (unsigned)sh);
+  wr = (IT8888_DMA_WRITE *)calloc(1, sizeof(*wr));
+  if (!wr || drv_state(h, &st)) { sbst_marker_clear(); goto end; }
+
+  sent = 1; res = "STOPPED ON AN ERROR";
+  i = sbst_dsp_reset(h, b);
+  if (i) { res = "NO SOUND BLASTER"; goto stop; }
+  if (sbst_dsp_write(h, b, 0xE1, "version") || sbst_dsp_read(h, b, &maj, "version major") || sbst_dsp_read(h, b, &min, "version minor")) goto stop;
+  ddst_say("DSP version %u.%02u", maj, min);
+  if (maj != 4) { ddst_say("not a Sound Blaster 16 (DSP 4.xx): stopping"); res = "NO SOUND BLASTER 16"; goto stop; }
+  if (d16_mix(h, b, 0x81, -1, &r81)) goto stop;
+  ddst_say("mixer 81h (the card's DMA channels) = %02X", r81);
+  mix_set = 1;
+  if (d16_mix(h, b, 0x81, (r81 & 0x0F) | 0x20, &v)) goto stop;
+  ddst_say("mixer 81h = %02X written, %02X read back", (r81 & 0x0F) | 0x20, v);
+  if ((v & 0xE0) != 0x20) {
+    ddst_say("this card does not take a 16-bit channel in mixer 81h (Plug and Play cards and the CT4170 do not): use the CT2230");
+    res = "CARD HAS NO CHANNEL 5"; goto stop;
+  }
+
+  /* the card now drives DRQ5 low: the 8237's request bits must be 0 */
+  for (i = 0; i < 16; ++i) {
+    if (d16_r8(h, 8, &v)) goto stop;
+    if (v == 0xFF) { ddst_say("DMA status FF: the channel's registers do not answer: stopping"); res = "NO DMA REGISTERS"; goto stop; }
+    if (v & 0xF0) ++bad;
+    Sleep(2);
+  }
+  ddst_say("DMA status, card idle: last %02X, a request seen in %d of 16 reads", v, bad);
+  if (bad) {
+    ddst_say("DRQ5 is not quiet though the card is idle: pin D11 may be open between the card and the ISA8888. Channel %u stays closed", D16_CH);
+    res = "DRQ5 NOT QUIET"; goto stop;
+  }
+
+  /* the registers: written with the channel masked, then a master clear */
+  {
+    IT8888_DDMA_REQUEST q;
+    IT8888_DDMA_STATUS s;
+    memset(&q, 0, sizeof(q));
+    q.Channel = D16_CH; q.Direction = IT8888_DIR_RAM_TO_ISA; q.BufferOffset = at; q.Count = D16_BYTES;
+    q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
+    if (sbst_arm_gate(h, "registers")) goto stop;
+    if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &s, sizeof(s), &r)) { ddst_say("DDMA_ARM refused"); goto stop; }
+    if (!ioctl(h, IOCTL_IT8888_DDMA_CLEAR, NULL, 0, NULL, 0, &r)) { ddst_say("DDMA_CLEAR refused"); goto stop; }
+    if (d16_regs(h, "after writing them, no transfer", &addr, &cnt)) goto stop;
+    if ((addr & 0xFFFFFFu) != phys + at || cnt != D16_BYTES - 1u) {
+      ddst_say("they should read %08X and %04X: stopping before any transfer", (unsigned)(phys + at), D16_BYTES - 1u);
+      res = "DMA REGISTERS WRONG"; goto stop;
+    }
+  }
+  if (mode == 1) { rc = 0; res = "PASS"; goto stop; }
+
+  /* the buffer: all of it known */
+  if (d16_fill(h, wr, 0, size & ~1u, 0, mode == 3)) goto stop;
+  if (mode == 2 && (d16_fill(h, wr, at, D16_BYTES, 440, 0) || d16_fill(h, wr, sh, 2u * D16_BYTES, 880, 0))) goto stop;
+  if (d16_channels(h, st.ChannelAllowMask | (1u << D16_CH), &old_mask)) { ddst_say("the driver did not open channel %u", D16_CH); goto stop; }
+  chan_set = 1;
+  if (sbst_dsp_write(h, b, mode == 2 ? 0xD1 : 0xD3, mode == 2 ? "speaker on" : "speaker off") ||
+      sbst_dsp_write(h, b, mode == 2 ? 0x41 : 0x42, "sample rate") ||
+      sbst_dsp_write(h, b, (uint8_t)(D16_RATE >> 8), "rate high") || sbst_dsp_write(h, b, (uint8_t)(D16_RATE & 0xFF), "rate low")) goto stop;
+
+  blocks = mode == 2 ? 4 : 1;
+  for (i = 1; i <= blocks && !sbst_stop_req; ++i) {
+    IT8888_DDMA_REQUEST q;
+    IT8888_DDMA_STATUS s;
+    double t0, ms = D16_WORDS * 1000.0 / D16_RATE, took = 0.0;
+    uint32_t da, dc;
+    char tag[16];
+    int done = 0;
+    snprintf(tag, sizeof(tag), "#%d", i);
+    memset(&q, 0, sizeof(q));
+    q.Channel = D16_CH; q.Direction = mode == 2 ? IT8888_DIR_RAM_TO_ISA : IT8888_DIR_ISA_TO_RAM; q.BufferOffset = at; q.Count = D16_BYTES;
+    q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT;
+    if (sbst_arm_gate(h, tag)) goto stop;
+    ddst_say("%s DDMA_ARM channel %u, then DDMA_START (the channel goes live)", tag, D16_CH);
+    if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &s, sizeof(s), &r)) { ddst_say("%s DDMA_ARM refused", tag); goto stop; }
+    live = 2;                                   /* the card is idle until its command is complete */
+    if (!ioctl(h, IOCTL_IT8888_DDMA_START, NULL, 0, &s, sizeof(s), &r)) { ddst_say("%s DDMA_START refused", tag); goto stop; }
+    if (sbst_mix_prime(h, b) || sbst_in(h, b, &v) ||
+        sbst_dsp_write(h, b, mode == 2 ? 0xB0 : 0xB8, mode == 2 ? "16-bit single-cycle output" : "16-bit single-cycle input") ||
+        sbst_dsp_write(h, b, 0x10, "signed mono") || sbst_dsp_write(h, b, (uint8_t)((D16_WORDS - 1u) & 0xFF), "length-1 low")) goto stop;
+    live = 1;
+    if (sbst_dsp_write(h, b, (uint8_t)((D16_WORDS - 1u) >> 8), "length-1 high: the card starts asking")) goto stop;
+    t0 = sbst_ms();
+    ddst_flush = 0;
+    while (sbst_ms() < t0 + 2.0 * ms + 200.0) {
+      Sleep(5);
+      if (sbst_mix82(h, b, &v)) { ddst_flush = 1; goto stop; }
+      if (v != 0xFF && (v & 2)) { done = 1; took = sbst_ms() - t0; break; }
+    }
+    ddst_flush = 1;
+    if (!done) {
+      ddst_say("%s the card did not finish %u words in %.0f ms (mixer 82h = %02X): stopping it", tag, D16_WORDS, 2.0 * ms + 200.0, v);
+      sbst_emergency(h, b, D16_CH, 1);
+      live = 0;
+      if (!sbst_dead && !sbst_strand_risk && !d16_regs(h, "after the stop", &addr, &cnt))
+        ddst_say("%s", (addr & 0xFFFFu) == ((phys + at) & 0xFFFFu) ? "the address never moved: no request or acknowledge got through. Check pins D11 (DRQ5) and D10 (DACK5#)"
+                       : "the address moved: requests arrive, but the card did not count the words. Check pin D10 (DACK5#)");
+      res = "NO TRANSFER"; goto stop;
+    }
+    ddst_say("%s the card finished its %u words after %.0f ms (%.0f expected)", tag, D16_WORDS, took, ms);
+    if (sbst_finish(h, tag)) { live = 0; sbst_strand_risk = 1; goto stop; }
+    live = 0;
+    if (sbst_in(h, (uint16_t)(b + 0x0F), &v)) goto stop;   /* the 16-bit interrupt acknowledge */
+    if (took < 0.8 * ms) { ddst_say("%s too early", tag); ++odd; }
+    if (d16_regs(h, "after the transfer", &addr, &cnt)) goto stop;
+    da = (addr - (phys + at)) & 0xFFFFu; dc = (D16_BYTES - 1u - cnt) & 0xFFFFu;
+    ddst_say("%s for %u words the address went up by %u and the count down by %u", tag, D16_WORDS, (unsigned)da, (unsigned)dc);
+    if (da == D16_WORDS && dc == D16_WORDS) ++words;
+    else if (da == D16_BYTES && dc == D16_BYTES) ++plain;
+    else ++odd;
+    Sleep(200);
+  }
+  if (sbst_stop_req) { res = "STOPPED"; goto stop; }
+  ddst_say("registers count: %s", words == blocks ? "WORDS, as on an AT" : plain == blocks ? "BYTES" : "NOT CLEAR");
+  if (mode == 2) {
+    res = odd ? "TRANSFERRED, REGISTERS NOT CLEAR" : "TRANSFERRED";
+    rc = odd ? 1 : 0;
+    ddst_say("What did you hear? Four LOW beeps (440 Hz, the A above middle C): next `dma16-test record heard=low`. Four HIGH beeps (880 Hz): `heard=high`. Noise or nothing: stop here");
+  } else {
+    uint32_t n[3], first, last;
+    if (d16_changed(h, size, at, sh, n, &first, &last)) goto stop;
+    ddst_say("recorded words: %u of %u at the LOW place, %u of %u at the HIGH place, %u anywhere else; first +%05X, last +%05X",
+             (unsigned)n[0], D16_WORDS, (unsigned)n[1], D16_WORDS, (unsigned)n[2], first == 0xFFFFFFFFu ? 0u : (unsigned)first, (unsigned)last);
+    /* a sample can equal the pattern by chance: a few may be missing */
+    if (!n[2] && !odd && n[heard - 1] + 16u >= D16_WORDS && !n[2 - heard]) { res = "PASS"; rc = 0; }
+    else res = "FAIL";
+  }
+
+stop:
+  if (live) sbst_emergency(h, b, D16_CH, live == 2 ? 2 : 1);
+  if (mix_set && !sbst_dead && !sbst_strand_risk) {
+    if (!d16_mix(h, b, 0x81, r81, &v)) ddst_say("mixer 81h put back: %02X", v);
+  }
+  if (chan_set && d16_channels(h, st.ChannelAllowMask, NULL)) ddst_say("the driver's channel list was not put back: run `setup` again");
+  if (sent) {
+    if (sbst_health(h)) rc = 1;
+    if (!sbst_dead && !sbst_strand_risk) sbst_marker_clear();
+    else { rc = 1; ddst_say("power the PC off at the wall before the next Sound Blaster command (then cardoff=1)"); }
+  }
+end:
+  ddst_say("DMA16 %s: %s", mode == 1 ? "CHECK" : mode == 2 ? "PLAY" : "RECORD", res);
+  sbst_raw = 0;
+  if (sbst_done_ev) SetEvent(sbst_done_ev);
+  CloseHandle(ddst_log);
+  ddst_log = INVALID_HANDLE_VALUE;
+  free(wr);
+  return rc;
+}
+
+/*
  * ddma-precheck [label] [rp=B:D.F] (added 2026-12-12): READ-ONLY snapshot of
  * the PCIe root port, the IT8893E PCIe-PCI bridge and the IT8888G before any
  * DDMA attempt.
@@ -12362,7 +12704,7 @@ static void usage(void) {
        " pgus-set (its settings: joystick, mouse port, MIDI port, disc image)\n"
        " modem-sound (a voice modem's speaker and microphone jacks: a beep, notes, a recording; never dials)\n"
        "other:\n"
-       " info alive aspm (show, off, restore, auto) ddma-precheck ddma-step-test sb-step-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
+       " info alive aspm (show, off, restore, auto) ddma-precheck ddma-step-test sb-step-test dma16-test port-cfg-probe io-timing dumpcfg\n pci-dumpcfg pci-cfgread pci-cfgwrite bridge-iowin init cfgread cfgwrite window in out\n dma-alloc dma-alloc-low dma-info dma-fill dma-dump dma-check dma-free vreset vout vin vsnap vprepare ddma-arm\n ddma-start ddma-poll ddma-finish ddma-status ddma-r8 ddma-w8 ddma-clear irq-status irq-ack wait-irq\n trace trace-clear panic-reset clear-errors ddma-probe-ch-safe dma-ramp\n"
        "Gravis / PicoGUS:\n"
        " pgus-check gus-ddma-tone-test gus-ddma-wav-stream pgus-fwstring pgus-read8 pgus-write8 gus-dma-kick\n gus-dram-dump gus-voice-stop gus-dram-fill-safe gus-known-good-selftest-safe gus-dma-state-safe\n gus-ddma-land-low-safe gus-ddma-wav-load-low-safe gus-play-loaded-region-safe");
 }
@@ -12922,6 +13264,8 @@ int main(int ac, char **av) {
     rc = cmd_ddma_precheck(h, ac, av);
   else if (IS("ddma-step-test"))
     rc = cmd_ddma_step_test(h, ac, av);
+  else if (IS("dma16-test"))
+    rc = cmd_dma16_test(h, ac, av);
   else if (IS("sb-step-test"))
     rc = cmd_sb_step_test(h, ac, av);
   else if (IS("pgus-check"))

@@ -486,6 +486,55 @@ static void test_deferred(void)
   close_all();
 }
 
+/* DOS: the floppy driver cannot go on while the game's interrupt handler waits,
+   so an upload the game needs at once goes out by port writes. */
+static int stuck_asked;
+static int stuck(void *c) { (void)c; ++stuck_asked; return 1; }
+static void test_stuck(void)
+{
+  isa8888_config cfg;
+  isa8888_host host;
+  isa8888_bridge *br;
+  isa8888_stats bs;
+  unsigned i, bad = 0;
+  int gone = 0;
+  uint8_t v;
+  if (open_all(1, 0)) return;
+  isa8888_config_defaults(&cfg, ISA8888_CARD_GUS);
+  cfg.dma = 1; cfg.gus_upload_ddma = 1; cfg.gus_async = 1;
+  CHECK(isa8888_config_parse_ports(&cfg, "240-24f,340-347", 0x8000) == 0);
+  memset(&host, 0, sizeof(host));
+  host.raise_irq = h_irq; host.lower_irq = h_irq; host.dma_get = h_get; host.dma_set = h_set;
+  host.mem_read = h_mem; host.log = h_log; host.job_start = h_start; host.job_done = h_done;
+  card.arm_stuck = stuck;
+  br = isa8888_create(&cfg, &card, &host);
+  CHECK(br != NULL);
+  if (!br) return;
+  kick(br, 1, 0x20000u);
+  isa8888_finish_upload(br);
+  fdc.port_write(fdc.ctx, 0x87F2, 0x0C);
+  CHECK(fdc.ddma_arm_read(fdc.ctx, 2, 0, 512, 0) == 0);
+  fdc.sleep_ms(fdc.ctx, 1);
+  kick(br, 2, 0x21000u);
+  isa8888_get_stats(br, &bs);
+  CHECK(bs.gus_deferred == 1 && stuck_asked == 0);
+  isa8888_tick(br);
+  for (i = 0; i < 512; ++i)
+    if (peek(br, 0x21000u + i) != pat(2, i)) ++bad;
+  isa8888_get_stats(br, &bs);
+  isa8888_io_write(br, 0x343, 0x41);
+  v = isa8888_io_read(br, 0x345);
+  CHECK(bad == 0 && stuck_asked == 1 && bs.pio_uploads == 1 && bs.ddma_arms == 1 && (v & 0x40));
+  CHECK(fdc.ddma_finish(fdc.ctx, &gone) == 0 && !gone);
+  kick(br, 3, 0x22000u);
+  isa8888_finish_upload(br);
+  isa8888_get_stats(br, &bs);
+  CHECK(peek(br, 0x22000u) == pat(3, 0) && bs.ddma_arms == 2 && stuck_asked == 1);
+  printf("  an upload that cannot wait: %u by the CPU, %u of 512 bytes wrong\n", (unsigned)bs.pio_uploads, bad);
+  isa8888_destroy(br);
+  close_all();
+}
+
 int main(int ac, char **av)
 {
   uint32_t i;
@@ -502,6 +551,7 @@ int main(int ac, char **av)
   test_threads(1);
   test_threads(0);
   test_deferred();
+  test_stuck();
 
   /* the turn after a track is kept for an upload that asked, but not for good */
   if (open_all(0, 0) == 0) {

@@ -207,6 +207,16 @@ int main(void) {
       CHECK(isa8888_scsi_cmd(&s, 1, c, 10, buf, sizeof(w), &got, &st) == 0 && st == 0 && got == sizeof(w) && !memcmp(buf, w, sizeof(w)));
       CHECK(s.unsure >= 4 && s.looks[0] == 0x60);
     }
+    /* the reset line in one look is no reset (2026-12-29); in two it is */
+    b.c.torn_rst = 1;
+    for (k = 0; k < 2; ++k) {
+      s.fast = k ? 3 : 0; s.unsure = 0;
+      CHECK(isa8888_scsi_cmd(&s, 1, c, 10, buf, sizeof(w), &got, &st) == 0 && st == 0 && got == sizeof(w) && !memcmp(buf, w, sizeof(w)));
+      CHECK(s.unsure >= 4 && s.looks[0] == 0x80);
+    }
+    b.c.torn = 2;
+    CHECK(isa8888_scsi_cmd(&s, 1, c, 10, buf, sizeof(w), &got, &st) == 2 && s.why && !strcmp(s.why, "somebody reset the bus"));
+    b.c.torn = 1; b.c.torn_rst = 0;
     CHECK(!memcmp(disk + 9 * 512, w, sizeof(w)));
   }
   /* asleep until it gets its key, which only one of the ports 379h takes */

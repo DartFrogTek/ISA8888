@@ -7,10 +7,24 @@
  * It uses ports, DMA chip and interrupt the way a DOS game does, so on an
  * ISA8888 it needs gus8888 with JEMMEX and QPIEMU, and it works on a PC with
  * a GUS of its own too.  Card at 240h, IRQ 5, DMA 1.
+ *
+ * gustest2.exe (-dPM16, small model, with pm16.asm) goes on as a 16-bit
+ * protected-mode program, like a game with a 16-bit DOS extender: for gus16.
  */
 #include <conio.h>
 #include <dos.h>
 #include <stdio.h>
+
+#ifdef PM16
+#include "pm16.h"
+#define MODE "16-bit prot. GUS test "
+#define GETVECT pm16_getvect
+#define SETVECT(v, p) pm16_setvect(v, (void __far *)(p))
+#else
+#define MODE "real-mode GUS test    "
+#define GETVECT _dos_getvect
+#define SETVECT(v, p) _dos_setvect(v, (void (__interrupt __far *)(void))(p))
+#endif
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -29,8 +43,12 @@ static void poke8(u32 a, u8 v) { at(a); outp(BASE + 0x107, v); }
 static u8 peek8(u32 a) { at(a); return (u8)inp(BASE + 0x107); }
 
 static volatile u16 irqs, tcs, timers;
-static void (__interrupt __far *old_isr)(void);
+static void __far *old_isr;
+#ifdef PM16
+static void isr(void) {
+#else
 static void __interrupt __far isr(void) {
+#endif
   u8 s = (u8)inp(BASE + 6);
   irqs++;
   if (s & 0x80) {
@@ -55,13 +73,28 @@ int main(void) {
   u8 a, b, mask;
   int fail;
 
+#ifdef PM16
+  unsigned sel, popf;
+  if (pm16_enter()) {
+    puts("FAIL  " MODE "  no DPMI host for 16-bit programs: hdpmi16i -r");
+    return 5;
+  }
+  popf = pm16_popf() + pm16_popf();     /* the second time it is a CLI already */
+  sel = pm16_dosmem(0x40, &seg);
+  if (!sel || (seg & 0xFFFu) + 0x40u > 0x1000u) {
+    puts("FAIL  " MODE "  no memory");
+    pm16_exit(5);
+  }
+  buf = (u8 far *)MK_FP(sel, 0);
+#else
   if (_dos_allocmem(0x1000, &seg)) {
-    puts("FAIL  real-mode GUS test      no 64 KB of memory");
+    puts("FAIL  " MODE "  no 64 KB of memory");
     return 5;
   }
   if ((seg & 0xFFFu) + 0x100u > 0x1000u) /* not across a 64 KB line */
     seg = (seg + 0xFFFu) & 0xF000u;
   buf = (u8 far *)MK_FP(seg, 0);
+#endif
   phys = (u32)seg << 4;
 
   wr8(0x4C, 0);
@@ -73,12 +106,17 @@ int main(void) {
   a = peek8(0x1234);
   b = peek8(0x1235);
   if (a != 0xA5 || b != 0x5A) {
-    printf("FAIL  real-mode GUS test      no GUS at 240h: DRAM reads %02X %02X\n", a, b);
+    printf("FAIL  " MODE "  no GUS at 240h: DRAM reads %02X %02X\n", a, b);
     return 5;
   }
 
-  old_isr = _dos_getvect(VEC);
-  _dos_setvect(VEC, isr);
+  old_isr = GETVECT(VEC);
+#ifdef PM16
+  pm16_body = isr;
+  SETVECT(VEC, 0);
+#else
+  SETVECT(VEC, isr);
+#endif
   mask = (u8)inp(0x21);
   outp(0x21, mask & ~0x20);
   outp(BASE, 8);
@@ -123,12 +161,21 @@ int main(void) {
   i = timers;
   wr8(0x45, 0);
   outp(0x21, mask);
-  _dos_setvect(VEC, old_isr);
+  SETVECT(VEC, old_isr);
   wr8(0x4C, 0);
   (void)inp(BASE + 6);
 
   fail = k != UPLOADS || bad || i < 90u || i > 110u;
-  printf("%s  real-mode GUS test      %u of %u uploads, %u of %u bytes wrong, %u timer interrupts in 1 s\n",
+#ifdef PM16
+  if (popf != 2u) {
+    puts("FAIL  " MODE "  interrupts stay off behind a POPF");
+    fail = 1;
+  }
+#endif
+  printf("%s  " MODE "  %u of %u uploads, %u of %u bytes wrong, %u timer interrupts in 1 s\n",
          fail ? "FAIL" : "PASS", k, UPLOADS, bad, checked, i);
+#ifdef PM16
+  pm16_exit(fail ? 5 : 0);
+#endif
   return fail ? 5 : 0;
 }

@@ -1,0 +1,36 @@
+diff --git a/src/gui/render.cpp b/src/gui/render.cpp
+--- a/src/gui/render.cpp
++++ b/src/gui/render.cpp
+@@ -482,6 +482,9 @@
+ 
+     if (!abort && render.active && RENDER_DrawLine == RENDER_ClearCacheHandler)
+         render.scale.clearCache = false;
++
++    void ISA8888_Screen(const uint8_t *src, unsigned pitch); /* isa8888_picogfx.cpp */
++    if (!abort && render.active) ISA8888_Screen(scalerSourceCacheBuffer, (unsigned)render.scale.cachePitch);
+ 
+     RENDER_DrawLine = RENDER_EmptyLineHandler;
+     if (render.disablerender) {
+diff --git a/src/hardware/Makefile.am b/src/hardware/Makefile.am
+--- a/src/hardware/Makefile.am
++++ b/src/hardware/Makefile.am
+@@ -8,7 +8,7 @@
+ noinst_LIBRARIES = libhardware.a
+ 
+ libhardware_a_SOURCES = isa8888.cpp isa8888_bridge.c isa8888_backend_win32.c isa8888_backend_sim.c \
+-			isa8888_fdc.cpp isa8888core/cards/isa8888_floppy.c isa8888core/fdc/fdc.c isa8888core/backends/sim/isa8888_fdc_sim.c isa8888core/hw/it8888_cfg.c isa8888core/cards/isa8888_share.c isa8888core/cards/isa8888_pair.c isa8888core/backends/sim/isa8888_pair_sim.c isa8888_cd.cpp isa8888core/cards/isa8888_mke.c isa8888_scsi.cpp isa8888core/cards/isa8888_scsi.c adlib.cpp dma.cpp gameblaster.cpp hardware.cpp imfc.cpp iohandler.cpp joystick.cpp keyboard.cpp \
++			isa8888_fdc.cpp isa8888core/cards/isa8888_floppy.c isa8888core/fdc/fdc.c isa8888core/backends/sim/isa8888_fdc_sim.c isa8888core/hw/it8888_cfg.c isa8888core/cards/isa8888_share.c isa8888core/cards/isa8888_pair.c isa8888core/backends/sim/isa8888_pair_sim.c isa8888_cd.cpp isa8888core/cards/isa8888_mke.c isa8888_picogfx.cpp isa8888_scsi.cpp isa8888core/cards/isa8888_scsi.c adlib.cpp dma.cpp gameblaster.cpp hardware.cpp imfc.cpp iohandler.cpp joystick.cpp keyboard.cpp \
+ 			memory.cpp mixer.cpp pcspeaker.cpp pci_bus.cpp pic.cpp sblaster.cpp tandy_sound.cpp timer.cpp \
+ 			vga.cpp vga_attr.cpp vga_crtc.cpp vga_dac.cpp vga_draw.cpp vga_gfx.cpp vga_other.cpp \
+ 			vga_memory.cpp vga_misc.cpp vga_seq.cpp vga_xga.cpp vga_s3.cpp vga_s3d.cpp vga_tseng.cpp vga_paradise.cpp \
+diff --git a/vs/dosbox-x.vcxproj b/vs/dosbox-x.vcxproj
+--- a/vs/dosbox-x.vcxproj
++++ b/vs/dosbox-x.vcxproj
+@@ -1580,6 +1580,7 @@
+     </ClCompile>
+     <ClCompile Include="..\src\hardware\esfmu\esfm.c" />
+     <ClCompile Include="..\src\hardware\esfmu\esfm_registers.c" />
++    <ClCompile Include="..\src\hardware\isa8888_picogfx.cpp" />
+     <ClCompile Include="..\src\hardware\floppy.cpp" />
+     <ClCompile Include="..\src\hardware\gameblaster.cpp" />
+     <ClCompile Include="..\src\hardware\gus.cpp" />

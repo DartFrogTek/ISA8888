@@ -41,8 +41,8 @@ typedef struct isa8888_sim_opts {
   int opl_status_low;
   /* 2026-12-26: a Sound Blaster 16 (DSP 4.11, the CT2230's) instead of a
      DSP 2.1: 41h/42h rates and the 8-bit transfers C0h-CFh.  A game's sound
-     code then asks mixer 82h whether an IRQ is the card's.  No 16-bit
-     transfers. */
+     code then asks mixer 82h whether an IRQ is the card's.  2026-12-27:
+     16-bit transfers B0h-BFh too, over the same channel. */
   int sb16;
 } isa8888_sim_opts;
 

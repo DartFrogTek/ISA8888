@@ -135,6 +135,11 @@ typedef struct isa8888_config {
      does nothing else then: Duke Nukem 3D sends 200 to 400 uploads of about
      100 bytes a second (2026-12-25: slow on real DOS). */
   uint32_t gus_pio_max;
+  /* GUS PIO while another card has the DMA for long (be.dma_busy): larger
+     uploads go out in slices of this many us from isa8888_tick, with as long a
+     rest after each, and the guest goes on; it gets the end of the upload after the last.
+     0 (default) = in one go. */
+  uint32_t gus_pio_slice_us;
   /* GUS PIO: set the DRAM address with one 16-bit write to base+104h (the
      IT8888 splits it into 104h then 105h for the 8-bit card) instead of two
      byte writes.  Needs backend port_write16.  Default on for GUS (proven on
@@ -227,6 +232,12 @@ typedef struct isa8888_config {
      the guest's 8237 position says (0 = none).  At most one block, or half of
      the guest's buffer when that has 8 blocks or more. */
   uint32_t sb_lag_us;
+  /* with sb_lag_us: 1 = a byte that the guest's 8237 has passed is final, as on
+     a real card, so a game may write the half it has just heard at once.  The
+     lag then only covers the time between two looks (real DOS, 1 ms).  0 = the
+     guest's data is read again until the card takes it (DOSBox-X: a game that
+     comes late still gets its data in). */
+  int sb_lag_final;
   /* sb ring, auto-init, with sb_lag_us over one block: a guest that looks at
      its 8237 late still sees every block (see ses_hold).  0 = off. */
   uint32_t sb_hold;
@@ -355,6 +366,11 @@ typedef struct isa8888_backend {
   /* Optional: 1 = ddma_arm_start would not wait for another card's transfer
      now; 0 = it would, and the next turn is kept for it.  Ask again until 1. */
   int (*arm_ready)(void *ctx);
+  /* Optional, with arm_ready: asked when the guest cannot run on before the
+     upload that waits.  1 = the other card's transfer cannot end while this
+     program waits (DOS: the game's interrupt handler runs inside the floppy
+     driver's own wait), so the upload goes by port writes.  NULL = 0. */
+  int (*arm_stuck)(void *ctx);
   /* Optional (2026-12-14): how the last ddma_arm_ring set 8237 auto-init, for
      the "SB ring: armed" log line.  NULL = not reported. */
   const char *(*ddma_ring_path)(void *ctx);
@@ -389,6 +405,14 @@ typedef struct isa8888_backend {
   /* Optional: 1 = another card on this ISA8888 has the DMA for long
      (isa8888_pair): a GUS upload goes by port writes this time. */
   int (*dma_busy)(void *ctx);
+  /* Optional (2026-12-27), for the SB session ring next to a card that needs
+     the DMA now and then (a floppy controller).  dma_wanted: 1 = it waits.  The
+     bridge pauses the Sound Blaster (D0h), finishes the ring, and arms it again
+     and lets the card play on once ring_ready says 1: ddma_arm_ring would have
+     the turn now.  The ring is also let go when the card has been idle for two
+     seconds.  NULL = the ring stays armed until the end, as before. */
+  int (*dma_wanted)(void *ctx);
+  int (*ring_ready)(void *ctx);
 } isa8888_backend;
 
 /* The emulator. */
@@ -442,6 +466,7 @@ typedef struct isa8888_stats {
   uint32_t gus_deferred;      /* uploads that waited for another card's transfer while the guest ran on */
   uint64_t gus_deferred_us;   /* ... how long */
   uint32_t gus_deferred_max_us;
+  uint32_t pio_sliced;        /* gus_pio_slice_us: uploads that went out in slices */
   uint32_t gus_deferred_joins; /* ... of them the guest waited for in the end */
   uint32_t gap_waits;     /* gus reg write gap: waits */
   uint64_t gap_us;        /* and microseconds waited */
@@ -488,6 +513,10 @@ typedef struct isa8888_stats {
   int32_t sb_clock_steer_ppm;    /* sb_clock_steer: the steering found from card IRQs (against the model) */
   uint32_t sb_clock_steer_updates; /* steering updates (fresh IRQ pairs at least 1 s apart) */
   uint32_t sb_mix_0e_restored;   /* sb_mixer_0e_restore: 0Eh put back to mono at exit (0/1) */
+  uint32_t sb_ring_rests;        /* dma_wanted: times the ring was let go */
+  uint32_t sb_ring_pauses;       /* ... of them, while the card played */
+  uint32_t sb_ring_held;         /* start commands that waited for the ring */
+  uint32_t sb_ring_away_ms_max;  /* the longest pause while playing */
   uint32_t sb16_w16_starts;      /* SB16 16-bit (Bxh) transfers started on the session ring */
   uint32_t sb_irq_merge_held;    /* sb_clock_steer: a block end NOT counted as merged (estimate within a block + late window) */
   uint32_t sb_ring_ddma_late; /* DDMA calls after the session arm other than the exit finish (must stay 0) */
@@ -564,6 +593,13 @@ void isa8888_io_write16(isa8888_bridge *br, uint16_t port, uint16_t val);
    a backend without port_read16/port_write16): then nothing was accessed. */
 int isa8888_port_read16(isa8888_bridge *br, uint16_t port, uint16_t *val);
 int isa8888_port_write16(isa8888_bridge *br, uint16_t port, uint16_t val);
+/* The same for one 32-bit write to a port that is a multiple of 4. The IT8888
+   makes four byte cycles of it on an 8-bit card, lowest port first. */
+int isa8888_port_write32(isa8888_bridge *br, uint16_t port, uint32_t val);
+/* n (up to ISA8888_POST_MAX) such 16-bit and 32-bit writes in order, in one
+   driver call.  0 = not possible (also: a backend without port_batch). */
+#define ISA8888_POST_MAX 256u
+int isa8888_port_write_batch(isa8888_bridge *br, const isa8888_port_op *ops, unsigned n);
 
 /* Emulated 8237 mask bit of the configured channel changed. */
 void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked);

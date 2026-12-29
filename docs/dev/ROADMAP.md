@@ -24,24 +24,26 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 9. [Core modules: one module per function](#core-modules-one-module-per-function): autoconfiguration and new card types plug into these. New functions come one at a time.
 10. [ISA Plug and Play cards](#isa-plug-and-play-cards): probably the most common cards users will try.
 11. [Card control app: taskbar icon and volume control](#card-control-app-taskbar-icon-and-volume-control): shows and sets what the items above provide.
-12. [Release for end users](#release-for-end-users): once setup needs no scripts. Start the driver signing paperwork earlier.
+12. [Reference board: everything connected, everything optional](#reference-board-everything-connected-everything-optional): added 2026-12-28. The next board revision, before any production run.
+13. [Release for end users](#release-for-end-users): once setup needs no scripts. Start the driver signing paperwork earlier.
 
 **Then: real DOS and more platforms**
 
-13. [Native DOS support and testing, higher in the stack](#native-dos-support-and-testing-higher-in-the-stack): the resident DOS driver is the base for the throttler.
-14. [CPU throttler for real DOS (DOSBox-X style cycles)](#cpu-throttler-for-real-dos-dosbox-x-style-cycles): the no-card prototype can start any time; the full version needs the DOS driver.
-15. [Other emulators](#other-emulators): 86Box also covers Windows 3.1, 95 and 98 guests.
-16. [Linux driver](#linux-driver): reuses the core once it has settled.
+14. [Native DOS support and testing, higher in the stack](#native-dos-support-and-testing-higher-in-the-stack): the resident DOS driver is the base for the throttler. Since 2026-12-27 with a plan for [everything DOSBox-X can do and DOS cannot yet](#the-dosbox-x-to-dos-pass).
+15. [More operating systems: Windows XP to 11, and Linux](#more-operating-systems-windows-xp-to-11-and-linux): added 2026-12-28, with the Linux driver moved up into it. The core already compiles for 32-bit Windows XP; the driver and the tools need work.
+16. [CPU throttler for real DOS (DOSBox-X style cycles)](#cpu-throttler-for-real-dos-dosbox-x-style-cycles): the no-card prototype can start any time; the full version needs the DOS driver.
+17. [Other emulators](#other-emulators): 86Box also covers Windows 3.1, 95 and 98 guests.
 
 **Last: bigger or narrower jobs**
 
-17. [16-bit cards and ISA bus masters](#16-bit-cards-and-isa-bus-masters): SCSI and VGA depend on it.
-18. [Card BIOS ROMs](#card-bios-roms): needs the ISA memory cycles from the 16-bit item.
-19. [Motherboards with an IT8888 on board](#motherboards-with-an-it8888-on-board): needs a board to test on.
-20. [ISA over LPC](#isa-over-lpc): a different bus backend, with open questions about DMA on new boards.
-21. [Direct DMA and IRQs on ICH5 boards](#direct-dma-and-irqs-on-ich5-boards-low-priority-to-investigate): helps only a few old boards.
-22. [Windows interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority): a convenience, the scripts already ask for it again after a restart.
-23. [What switches the DOS timer off](#what-switches-the-dos-timer-off-low-priority): `gus8888` starts it again by itself.
+18. [16-bit cards and ISA bus masters](#16-bit-cards-and-isa-bus-masters): SCSI and VGA depend on it.
+19. [Card BIOS ROMs](#card-bios-roms): needs the ISA memory cycles from the 16-bit item.
+20. [Motherboards with an IT8888 on board](#motherboards-with-an-it8888-on-board): needs a board to test on.
+21. [ISA over LPC](#isa-over-lpc): a different bus backend, with open questions about DMA on new boards.
+22. [Direct DMA and IRQs on ICH5 boards](#direct-dma-and-irqs-on-ich5-boards-low-priority-to-investigate): helps only a few old boards.
+23. [Windows interrupt straight from boot](#windows-interrupt-straight-from-boot-low-priority): a convenience, the scripts already ask for it again after a restart.
+24. [What switches the DOS timer off](#what-switches-the-dos-timer-off-low-priority): `gus8888` starts it again by itself.
+25. [An online game on FreeDOS, all on ISA cards](#an-online-game-on-freedos-all-on-isa-cards-future-task): a showcase that puts the DOS drivers above together. Its parts can be done one at a time.
 
 ## Left to test on hardware
 
@@ -66,9 +68,9 @@ Added 2026-12-27. Everything here is written and has passed in simulation. Take 
 | Card memory, video | [`mem-open`, `card = vga`](#16-bit-cards-and-isa-bus-masters) | the SerdaVision or the TVGA8900 (ordered) |
 | PicoMEM: BIOS, EMS, disks, network | `card = picomem` | the PicoMEM 2 (ordered) |
 | Four interrupt lines | [driver 0.7.4](#hardware-interrupts-after-the-circuit-change) | a board with the new PCB |
-| 16-bit cards on the backplane | the tests above | the 16-bit part of the male-to-male connector |
+| IDE on the backplane | `ide-test` | a drive for the CT2940. The NE2000 and the SCSI card passed there with 16-bit transfers (2026-12-29) |
 
-**Not written yet:** the PicoMEM 2's sound cards, USB mouse, joystick and clock; 16-bit DMA (channels 5 to 7), 16-bit memory and bus mastering; network cards that are not NE2000 (3Com 3C509); sound cards with a mode of their own (Windows Sound System, Pro Audio Spectrum 16).
+**Not written yet:** the PicoMEM 2's sound cards, USB mouse, joystick and clock; 16-bit DMA for games (`dma16-test` passed on channel 5 on 2026-12-29: the IT8888 counts words there, and `ddma.c` still writes a byte address and count), 16-bit memory and bus mastering; network cards that are not NE2000 (3Com 3C509); sound cards with a mode of their own (Windows Sound System, Pro Audio Spectrum 16).
 
 ## The goal: a plug and play ISA bus
 
@@ -313,7 +315,7 @@ Added 2026-12-20. Part of the plug and play goal.
 | Sound Blaster 16 CT2230 (1994) | no: [jumpers for the port, IRQ and DMA set by software](https://www.dosdays.co.uk/topics/sb16.php) | first real Sound Blaster. Real OPL3 (CT1747). From a photo all jumpers are closed, as from the factory: 220h, MIDI at 330h. The card setup gives it IRQ 5 and DMA 1 since 2026-12-26. Passed that day: 8-bit and 16-bit tones over DMA 1, and Doom with its own OPL3 ([how to](../isa8888/testbed.md#a-sound-blaster-16-ct2230)) |
 | Sound Blaster 16 CT4170 | [yes](https://retronn.de/imports/hwgal/hw_ct4170.html), Vibra16XV | first Plug and Play test, passed 2026-12-26. [Reported to work with 8-bit DMA alone, in an 8-bit slot](https://www.vogons.org/viewtopic.php?p=858264). FM is Creative's own copy of the OPL3 |
 | Sound Blaster 16 CT2940 | [yes](https://www.dosdays.co.uk/topics/sb16.php) | second Plug and Play test, passed 2026-12-26 |
-| UMAX UDS-IS11 (970160-07, 1996), SCSI for scanners | not this revision, from a photo: chip DTCT-436, port set by J2-J4 and IRQ by J5-J9, all empty pads. CON1, also empty, is the usual 50-pin connector for a ribbon (its grounds and pin 26 are where the standard has them); the card has terminators for its end of the cable. No jumper = 340h-35Fh by the table on the board. [The later 970160-16 has Plug and Play](https://lkml.rescloud.iu.edu/9901.0/0121.html) | `it8888ctl scsi-test` (2026-12-26): the chip, its bus lines, and reading from a drive, without DMA or interrupt, about 5 port accesses a byte. On the M93p (2026-12-26) the card did not answer at 340h with a normal setup. Now the test sends the wake-up of [g_NCR5380.c](https://github.com/torvalds/linux/blob/master/drivers/scsi/g_NCR5380.c) through 779h, which `setup scsi` opens in place of the PicoGUS control port: **with that the chip and all its bus lines passed.** **A drive passed too:** a BlueSCSI v2 with a blank 100 MB disk at ID 1, 64 KB read twice at 38 KB/s, both readings the same. Writing passed on 2026-12-27 (22 KB/s). The card has address lines A0 to A10 only (photo), so it cannot be used at 280h-2DFh here. **In DOSBox-X** the disk is a drive letter with `dev_scsi.ps1`, through the chip's 128-byte buffer (2026-12-27, simulation only). 340h clashes with the PicoGUS in GUS mode (340h-34Fh); a jumper on J4 alone should give 320h-33Fh |
+| UMAX UDS-IS11 (970160-07, 1996), SCSI for scanners | not this revision, from a photo: chip DTCT-436, port set by J2-J4 and IRQ by J5-J9, all empty pads. CON1, also empty, is the usual 50-pin connector for a ribbon (its grounds and pin 26 are where the standard has them); the card has terminators for its end of the cable. No jumper = 340h-35Fh by the table on the board. [The later 970160-16 has Plug and Play](https://lkml.rescloud.iu.edu/9901.0/0121.html) | `it8888ctl scsi-test` (2026-12-26): the chip, its bus lines, and reading from a drive, without DMA or interrupt, about 5 port accesses a byte. On the M93p (2026-12-26) the card did not answer at 340h with a normal setup. Now the test sends the wake-up of [g_NCR5380.c](https://github.com/torvalds/linux/blob/master/drivers/scsi/g_NCR5380.c) through 779h, which `setup scsi` opens in place of the PicoGUS control port: **with that the chip and all its bus lines passed.** **A drive passed too:** a BlueSCSI v2 with a blank 100 MB disk at ID 1, 64 KB read twice at 38 KB/s, both readings the same. Writing passed on 2026-12-27 (22 KB/s). The card has address lines A0 to A10 only (photo), so it cannot be used at 280h-2DFh here. **In DOSBox-X** the disk is a drive letter with `dev_scsi.ps1`, through the chip's 128-byte buffer ([passed on the M93p on 2026-12-27](../isa8888/dosbox-x.md#a-disk-on-a-scsi-card)). 340h clashes with the PicoGUS in GUS mode (340h-34Fh); a jumper on J4 alone should give 320h-33Fh |
 | Jaton Communicator V.90 modem (1999) | [by jumpers](https://www.manualsdir.com/manuals/131713/jaton-communicator-v90.html?page=15): COM1-4 or Plug and Play (all of 9 to 27 fitted). On the photo it looks set to COM2, IRQ 3 | Plug and Play test with a card that is not a sound card, passed 2026-12-26: it calls itself CIR3000, gets COM1 and IRQ 4, and answers `ATI3` with CL-MD56xx. The chip has no loopback, and the first `AT` after the start gets no answer. Ambient MD4450C and MD5650D with their own flash and RAM, so it looks like a real modem and not a software one. COM1 and COM2 are reached at 87F8h and 86F8h, inside today's windows. It has speaker and microphone jacks: in voice mode it plays and records 8-bit samples at up to 11025 Hz through the serial port, with AT commands and no DMA ([CL-MD56XX Programmer's Guide v0.7](https://www.arxvaldex.com/pb/files/manuals/modem/CirrusLogic-CL-MD56-Modem.PDF), chapter 6). It is no Sound Blaster, so DOS games cannot use it. `it8888ctl modem-sound` tries both jacks. **2026-12-26:** the beep and 8-bit samples at 8000 Hz came out of the speaker jack, without a gap. Recording works in 16 bits (signed, low byte first; half a second in a quiet room at three gains: -456 to 344 at gain 128, less at 124 and 121). In 8 bits the chip cuts the same samples off at 127 and -128, so that format is of no use for recording, and `modem-sound` now records in 16 bits. A 5-second recording with a DJI Mic Mini that way is clean (loudest 24651 of 32767, and it sounds good on the PC's speakers). From the modem's speaker jack it was distorted with peaks at 100 of 127, and just as badly at 50. Those were signed samples, as the guide says. Unsigned 8-bit samples sounded best, and the 16-bit format plays as 8-bit too (4.1 s for 2 s of notes, and they sounded wrong). So `modem-sound` now plays unsigned 8-bit samples. **Passed the same day:** the notes and a voice sound clean at half and at full level |
 
 A Sound Blaster at 220h and the PicoGUS in Sound Blaster mode clash: keep the PicoGUS in GUS mode or take it out.
@@ -360,6 +362,61 @@ Heard again on 2026-12-26 with `dev_sb.ps1 -CardOpl` (Doom, music and effects bo
 - dev_sb.ps1 `-MixerFm`/`-MixerVoice`.
 - tools\audiocap (record and levels.ps1) to measure with line-in.
 
+## Reference board: everything connected, everything optional
+
+Added 2026-12-28.
+
+**Why:** the board should work like a chip maker's development board. Every signal that the IT8888, PCI and ISA offer is brought out, and every helper circuit can be left off or swapped with a jumper, a 0 ohm link or an empty pad. People then take away what they do not need. Someone else has already built their own version and had to add some of this by hand. It belongs in the board before any production run.
+
+**Rule:** with the jumpers as delivered, the board behaves exactly as today's.
+
+**What is open today** (read from the board files on 2026-12-28; the PCI board with the male ISA edge is the same as the PCI board):
+
+| Signal | PCI board | PCIe board | For the next revision |
+| --- | --- | --- | --- |
+| NOGO/CLKRUN#, IT8888 pin 133, the chip's only open pin | open | open | pads for a pull-up, a pull-down and a wire; on PCIe also a link to the ASM1083's CLKRUN# |
+| PRSNT1#, PRSNT2# | PRSNT1# to ground, PRSNT2# open | PCIe has its own, connected | a link on each, since together they tell the PC how much power the card takes |
+| TDI, TDO | open | open | a link from TDI to TDO, which PCI asks of cards without JTAG |
+| PME#, 3.3VAUX | open | WAKE# and 3.3VAUX open | pads only: the IT8888 has no wake-up pin |
+| SMBus (A40, A41; on PCIe SMCLK, SMDAT) | open | open | pads. Not joined to the IT8888's EEPROM bus, which allows no second master |
+| VIO, the other reserved pins, REQ64#, ACK64# | open | not on PCIe | VIO as a test point. The rest stay open on a 32-bit card |
+| SERIRQ, IT8888 pin 134 | only its pull-up R17 | the same | a header pin, with ground next to it |
+| ASM1083: GPIO1 to 7, second clock output, GNT1#, GNT2#, CLKREQ#, WAKE# | not there | open | test pads |
+
+All ISA signals are connected already.
+
+**Pin 133 needs care.** The [datasheet](https://dtsheet.com/doc/1257323/it8888f-pci-to-isa-bridge-chip--code-name) says that register 54h bit 20 chooses its function, not a resistor, and that it is NOGO after power-on. NOGO is an input that switches subtractive decode off. Our setup leaves the bit at 0, so today the pin is an open input. That has not shown up as a problem, and our setup opens its address windows with positive decode. The text we have does not say which level switches it off, so measure that before choosing the pull that is fitted by default.
+
+**What is optional today, and what is missing:**
+
+| Circuit | Today | Missing |
+| --- | --- | --- |
+| -5V | MAX660, with the 0 ohm link R29; empty place for an LM7905 | a warning on the board: never both |
+| -12V, +12V | PCI: from the slot only. PCIe: +12V by links from the slot, SATA or Molex; -12V made on the board | PCI: a power plug with the same links. PCIe: a link after the -12V converter |
+| +5V | PCI: from the slot only. PCIe: links for the converter, SATA or Molex | PCI: the power plug |
+| +3.3V | PCI: from the slot only | a place for a regulator from +5V, for old PCs whose slots give no 3.3V |
+| 14.318 MHz for ISA (Y1) | J4 switches it on or off | a series link and a pad to feed in another clock |
+| PCI clock | PCI: from the slot. PCIe: from the ASM1083, with an empty place for a 33 MHz oscillator | nothing |
+| PC/PCI DMA | J5 to J7: from the PCI slot or by wire from the motherboard | a proper header with ground, together with SERIRQ |
+| Start-up straps (BALE, AEN, TC) | J3 with R3 to R5 | their meaning printed on the board |
+| IT8888 settings from the EEPROM (U2) | fitted, address and write protect fixed to ground | a link for write protect |
+| Hardware interrupts | J8, J9 and two 74HCT05 | links to choose INTA# to INTD# |
+| PCI device number | PCIe: fixed by R103 to AD16 | not needed with one IT8888 behind the bridge |
+
+**To do:**
+1. Agree on the list above.
+2. PCI board first, as a new revision. Then the male ISA edge version and the PCIe board from the same schematic parts.
+3. Print the default position of every jumper on the board, and add one table of all jumpers to the hardware README.
+4. A power-on test with the default jumpers against today's board, then each option alone.
+
+**Watch out for:**
+- PCI bus signals and clocks must stay short. Links on those go in line as 0 ohm parts, not as jumpers on a side branch.
+- Two supplies must never feed the same rail. Use one three-way link in place of two separate ones where possible.
+- An open strap or a floating input is a setting too. Every option needs a defined state with nothing fitted.
+- The [power switch](#slot-power-a-check-in-the-control-panel-and-a-power-switch-board) wants its place in the same revision.
+
+**Also to correct:** `docs/reference/PinMapping.md` gives pin 136 for NOGO/CLKRUN#. It is 133; 136 is ground.
+
 ## Release for end users
 
 Added 2026-12-20.
@@ -385,7 +442,7 @@ Added 2026-12-20.
 
 - A resident driver answers the BIOS disk calls (INT 13h) for A: with the floppy core (`cards/isa8888_floppy.c`) on `service_hw`. It waits with interrupts on, as a BIOS does, so music played from interrupts goes on. No multitasking is needed.
 - It does not need the port trapping that sound cards need, so it can come first.
-- It takes about 64 KB of conventional memory. To check on the card: speed, and music from interrupts during a read.
+- It takes about 53 KB of conventional memory (64 KB until 2026-12-27). To check on the card: speed, and music from interrupts during a read.
 - Sound cards on real DOS are the larger part: games use ports such as 240h and the PC's own DMA controller, so both have to be trapped and passed to the card (see the throttler item).
 
 **PicoGUS sound in games on real DOS** (started 2026-12-24). **Status:** written, `gus8888` ([how to](../../software/drivers/dos/it8dos/README_DOS.md#a-picogus-in-dos-games-gus8888)). Shareware Doom passed on the M93p the same day, from a FreeDOS stick, with music and effects: about 80 seconds, 6047 uploads, every one finished, slowest access 273 us, longest time with interrupts off 33 ms.
@@ -393,7 +450,7 @@ Added 2026-12-20.
 - *Catching the accesses:* [Jemm](https://github.com/Baron-von-Riedesel/Jemm) with its QPIEMU module for real-mode programs, HDPMI32i from [HX](https://github.com/Baron-von-Riedesel/HX) for 32-bit protected-mode games such as Doom. [VSBHDA](https://github.com/Baron-von-Riedesel/VSBHDA) uses the same two. It is GPL: read its documentation, take no code from it.
 - *Our part:* a resident 32-bit program. Card ports go to the bridge core DOSBox-X uses (`isa8888_bridge.c`), 8237 ports to a shadow 8237, and the card's interrupt is a call of the game's handler. The last two are core `cards/isa8888_dosfront.c`.
 - *Interrupts:* the real-time clock (IRQ 8), which few games need, runs about 1,000 times a second. With the interrupt board the card's own interrupt says when to ask the card, else each of these ticks does.
-- *Limits of the first version:* no games with a 16-bit DOS extender, and not together with `fd8888`, because both would drive the ISA8888.
+- *Limits of the first version:* no games with a 16-bit DOS extender, and not together with `fd8888`, because both would drive the ISA8888. Both are gone since 2026-12-27, simulation only (the DOSBox-X to DOS pass, below).
 - *More games:* Duke Nukem 3D and Rise of the Triad play in simulation (2026-12-24), with `STACKS=18,512` in `CONFIG.SYS`, and `regress` runs them on the card ([how to](../../software/drivers/dos/it8dos/README_DOS.md#all-cards-and-three-games-in-one-go-regress)).
 - *Result (2026-12-25):* the whole `regress` run passed on the card. Doom ran well; Duke Nukem 3D and Rise of the Triad ran slowly. Two causes: a DMA upload takes 3 ms however small (Duke sends about 200 a second), and timer interrupts were lost while the games' sound handlers ran. Simulated with the card's measured access times, Duke's clock ran at 60% of real time. Now small uploads go without DMA and lost timer interrupts are made up: 101% and 100% in simulation, not run on the card yet. On the way a rare freeze of Doom was found and fixed (its sound library bears three interrupts inside each other): 51 stress runs in simulation without one.
 - *Second run (2026-12-25):* Doom passed. In Duke Nukem 3D the clock interrupt (IRQ 8) stopped after 31 seconds and stayed dead; cause unknown. `gus8888` now notices, writes down what the interrupt controllers and the clock chip say, and starts it again (simulated four ways of stopping it).
@@ -403,6 +460,82 @@ Added 2026-12-20.
 - *Fifth run (2026-12-26):* with the newer card setup, everything passed: 27,337 uploads, every one finished, 17,252 interrupts from the card's own line and none missed, the PC's clock at 95% to 103%, all three games sounded good. The clock interrupt stopped once and was started again.
 - *Black screen (2026-12-26):* on the M93p the picture stays black for about 28 seconds after a game starts, while its sound plays. It is not `gus8888`: `doom -nosound` right after the start of the PC, without it, stays black for about 90 seconds. It was the monitor, an old Acer on VGA that is slow to lock on to the games' video mode: its Auto button brings the picture at once.
 - *Next:* is it only Duke whose effects sound wrong? Then Sound Blaster mode for the DOS driver; the 50 us wait after each voice register write; real-mode games (only a test program in simulation so far); shorter waits with interrupts off (up to 80 ms in the simulation when the game waits for its own upload).
+
+### The DOSBox-X to DOS pass
+
+Added 2026-12-27. Goal: what the cards do in DOSBox-X, they do on real DOS. Started the same day: everything is tried in a simulated PC first, then on the cards in one go.
+
+Already on real DOS: the card setup, `it8dos test`, the floppy as A: (`fd8888`), and the PicoGUS in GUS mode with its real interrupt (`gus8888`: Doom, Duke Nukem 3D, Rise of the Triad).
+
+In this order:
+
+| | What | In DOSBox-X | On real DOS today | What it takes |
+| --- | --- | --- | --- | --- |
+| 1 | Several cards at the same time | passed: PicoGUS, NE2000 and floppy in one run | `it8dos test` does it as a test. `gus8888`, `fd8888` and `ne8888` load together and take turns, passed on the M93p (2026-12-27, [how](../../software/drivers/dos/it8dos/README_DOS.md#gus8888-and-fd8888-together)) | done for these three. The next drivers use the same turns (`it8share.h`) |
+| 2 | Network card | passed: DHCP, ping, telnet | a packet driver of our own, `ne8888`, passed on the M93p (2026-12-27, [how](../../software/drivers/dos/it8dos/README_DOS.md#a-network-card-for-dos-programs-ne8888)): DHCP and pings, also while the PicoGUS plays and a floppy is read | mTCP, then a game |
+| 3 | Disk on a SCSI card | passed: C:, reading at 317 KB/s | a resident driver, `hd8888`, simulation only (2026-12-27, [how](../../software/drivers/dos/it8dos/README_DOS.md#a-disk-on-a-scsi-card-as-a-drive-letter-hd8888)): FAT16, every write compared, also while the other three drivers work | on the card, which gets an ISA8888 of its own: `regress` has two steps for it. `it8dos -c 2` sets up the second ISA8888 |
+| 4 | PicoGUS: AdLib, MIDI, Tandy, CMS, joystick | passed | `gus8888` in every mode but Sound Blaster and USB, and `it8dos mode` to switch. The switch, MIDI and the joystick port passed on the M93p, the rest in simulation only (2026-12-27, [how](../../software/drivers/dos/it8dos/README_DOS.md#the-picogus-in-its-other-modes-pgmode)) | on the card: `pgmode adlib`, `psg` and `midi`, one start of the PC each. `regress` has a step for MIDI and the joystick |
+| 5 | Sound Blaster: the PicoGUS in that mode, CT2230, CT4170, CT2940 | passed with Doom | `gus8888` plays it, also next to the floppy and the network, simulation only (2026-12-27, [how](../../software/drivers/dos/it8dos/README_DOS.md#a-sound-blaster-in-dos-games)) | on the cards: `pgmode sb` for the PicoGUS, `pgmode sbcard` for the others. The sound pauses while a floppy is read, because one DMA channel is armed at a time. Whether two at once work on the card is a question for later |
+| 6 | CD-ROM drive of the PicoGUS | passed: Quake with its CD music | a CD driver of our own, `cd8888`, simulation only (2026-12-27, [how](../../software/drivers/dos/it8dos/README_DOS.md#the-picoguss-cd-rom-drive-cd8888)): reading and CD music, also next to the Sound Blaster and the floppy | on the card: `pgmode sb` has a step for it. The drive letter comes from SHSUCDX or MSCDEX, not tried yet |
+| 7 | Sound Blaster and GUS in one game | passed with Doom | `gusload /both`, simulation only (2026-12-27, [how](../../software/drivers/dos/it8dos/README_DOS.md#a-sound-blaster-and-a-gus-in-one-game)): Doom with effects on the one and music on the other | on the cards: `pgmode both`. The Sound Blaster has to be on DMA 3 |
+| 8 | More games: 16-bit DOS extenders, real-mode games | work, DOSBox-X does it | `gusload /16` with a new `gus16` for 16-bit extenders, simulation only (2026-12-27, [how](../../software/drivers/dos/it8dos/README_DOS.md#games-with-a-16-bit-dos-extender-gus16)): our own tests on the GUS and the Sound Blaster. Real mode: Scream Tracker 3 plays | on the cards: `regress` has a step for it. Then a real game with such an extender, and Second Reality. Speed is the [throttler](#cpu-throttler-for-real-dos-dosbox-x-style-cycles) |
+| 9 | Picture on the PicoGFX | shows Doom, but the PC froze | nothing | the freeze first, then a driver of its own |
+| 10 | Cards with memory: PicoMEM, VGA cards, card BIOSes | simulation only, cards ordered | no card memory at all | on the real cards in DOSBox-X first. On DOS the memory manager may be able to show the card's memory window at its usual address by itself. If so, it could be faster than in DOSBox-X. To find out |
+
+**First: one owner of the ISA8888.** (Built on 2026-12-27, but without an owner: the drivers share a small block of memory that says whose turn it is, and never call each other.) The first goal is small: `gus8888` and `fd8888` loaded together, with music playing while a floppy is read. It needs no new card, both drivers exist, and the rules are known from DOSBox-X:
+
+- One DMA channel is armed at a time. An upload that comes during a floppy track waits for the end of the track, and the game goes on.
+- Port accesses during a floppy track are at least 20 us apart.
+- A slow access on any card stops all of them.
+- All cards share one interrupt wire. Whoever owns the ISA8888 asks each card and calls the driver of the one that asked.
+
+Idea: `gus8888` becomes the owner, and the other drivers ask it for a turn when it is loaded. Without it they work alone, as `fd8888` does today. To find out first: `fd8888` is 16-bit code and `gus8888` 32-bit, so how they call each other from inside an interrupt; and `fd8888` was made for plain DOS, without the JEMMEX that `gus8888` needs.
+
+**For every step:** first in simulation in DOSBox-X, then on the card, then a line in `regress`, so that it stays working.
+
+**To check on the way:** two ISA8888s in one PC. DOSBox-X can use both. The DOS tools have only been run with one.
+
+## More operating systems: Windows XP to 11, and Linux
+
+Added 2026-12-28.
+
+**Why:** someone else has built their own version of the board and has it in a PC with PCI slots only, which looks like Windows XP in their photo. Old PCs like that are natural homes for the card. Today the driver is for 64-bit Windows 10 only.
+
+**What was checked (2026-12-28):** every file of `core/hw`, `core/fdc` and `core/cards`, and the Windows backend, compiles for 32-bit Windows with the Windows version set to XP (Open Watcom, no errors). Nothing was linked or run on XP. The structures between the driver and the programs are packed and hold no pointers, so 32-bit and 64-bit agree on them.
+
+**What each part needs for XP:**
+
+| Part | Today | For XP |
+| --- | --- | --- |
+| Core | compiles for XP | a build check that keeps it so |
+| Driver `it8888vdma` | KMDF 1.15, x64, the INF lists only `NTamd64` | KMDF 1.9 from the Windows 7 WDK, [the last one that runs on XP](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/kmdf-version-history), with its co-installer; a 32-bit build; an x86 section in the INF |
+| Driver calls that XP lacks | `MmMapIoSpaceEx` (Windows 10), `NonPagedPoolNx` (Windows 8), `KeQueryActiveProcessorCountEx` (Windows 7), `KeIpiGenericCall` (Server 2003) | older calls in their place. The last two are only in the interrupt code |
+| Hardware interrupt | `IoConnectInterruptEx`, fully specified | the same call works through [`Iointex.lib`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-ioconnectinterruptex-prior-to-windows-vista). How the driver finds and gets its IRQ is not tried on XP, so start without it |
+| `it8888ctl` | uses `GetTickCount64` and `CM_Get_DevNode_PropertyW`, both newer than XP, so it would not start | look them up at run time with a fallback, and build with [Visual Studio 2017 and `v141_xp`](https://learn.microsoft.com/en-us/cpp/build/configuring-programs-for-windows-xp?view=msvc-170) |
+| Setup and test scripts | PowerShell 5.1 | XP stops at PowerShell 2.0: a batch file, or the steps inside `it8888ctl` |
+| DOSBox-X | our build is for Windows 10 | DOSBox-X has [XP builds](https://github.com/joncampbell123/dosbox-x/blob/master/INSTALL.md); ours would be one of those with the bridge in it |
+| Floppy driver `dftfdc` | KMDF, x64 | the same changes as `it8888vdma`, after it |
+
+**To do, in this order:**
+1. An XP compile check of the core in the core tests. Small, and can be done at any time.
+2. One driver source with two builds: KMDF 1.15 for Windows 10 and 11, and KMDF 1.9 for XP to 8.1, 32-bit and 64-bit. First only port I/O, card memory and DMA, without the interrupt.
+3. `it8888ctl` for XP. With step 2 this is enough to read the bridge's settings and to test a card.
+4. The hardware interrupt, then DOSBox-X, then `dftfdc`.
+5. Signing: 32-bit XP loads an unsigned driver after a warning. 64-bit Windows Vista and later need a signature or test mode, see [Release for end users](#release-for-end-users).
+
+**Test machine:** a PC with a PCI slot and XP, with no PCIe in the way. The first outside case is an Ortec ADC card: 8-bit, memory at D000h and I/O between 290h and 380h. It would also be the first real card with ISA memory behind the bridge. Its own software may talk to the card directly; then it needs only the bridge set up, not our programs. Which Windows it needs is not known yet.
+
+**Not looked at:** Windows 95, 98 and 2000. KMDF does not run on 95 and 98, so they would need a driver of their own; [native DOS](#native-dos-support-and-testing-higher-in-the-stack) or 86Box is closer.
+
+### Linux driver
+
+Added 2026-12-20.
+
+**Why:** `hw/service_hw.c` was built so that DOS and later Linux need no IPC: a platform fills in `isa8888_platform` (port I/O, config space, clock, DMA buffer) and gets the same bus cycles as Windows.
+
+**To do:**
+- A Linux kernel module, or a user-space tool with `ioperm`/`iopl` and a DMA buffer, on that contract.
+- The card modules and the DOSBox-X bridge on Linux, on the same core.
 
 ## CPU throttler for real DOS (DOSBox-X style cycles)
 
@@ -449,16 +582,6 @@ Added 2026-12-20.
 **Why:** the DOSBox-X glue is thin over the core bridge (`cards/isa8888_bridge.c`).
 
 **To do:** a second front end, for 86Box or PCem, on the same bridge and backends. It also tests that the core has no DOSBox-X assumptions left in it.
-
-## Linux driver
-
-Added 2026-12-20.
-
-**Why:** `hw/service_hw.c` was built so that DOS and later Linux need no IPC: a platform fills in `isa8888_platform` (port I/O, config space, clock, DMA buffer) and gets the same bus cycles as Windows.
-
-**To do:**
-- A Linux kernel module, or a user-space tool with `ioperm`/`iopl` and a DMA buffer, on that contract.
-- The card modules and the DOSBox-X bridge on Linux, on the same core.
 
 ## 16-bit cards and ISA bus masters
 
@@ -571,3 +694,45 @@ Added 2026-12-26.
 
 - When it happens: which game, and whether at its start, in the middle or at its end. `gus8888` could write down the time and the video mode.
 - Who does it. A guess: the PC's BIOS or the game.
+
+## An online game on FreeDOS, all on ISA cards (future task)
+
+Added 2026-12-27. An idea for later, nothing of it is started.
+
+**Goal:** the PC starts FreeDOS from a USB stick, with no Windows and no DOSBox-X. A game starts from a disk on the ISA SCSI card and is played online through the ISA Ethernet card, with sound and music from a PicoGUS and the picture on a PicoGFX. First Doom deathmatch, later a real-time strategy game.
+
+| Part | Works today | Missing |
+| --- | --- | --- |
+| FreeDOS from USB | yes, on the M93p | nothing |
+| Sound and music: PicoGUS | yes, `gus8888`: Doom, Duke Nukem 3D and Rise of the Triad on the M93p | sharing the ISA8888 with the other drivers (below) |
+| Game disk: SCSI card (UMAX UDS-IS11) | C: in DOSBox-X on the M93p with a BlueSCSI: 21 MB copied and compared, reading at 317 KB/s | a resident DOS driver that makes the disk a drive letter, like `fd8888` for the floppy. The core code (`cards/isa8888_scsi.c`) is written to build for DOS |
+| Network: NE2000 | `it8dos test` checks its address and buffer RAM on real DOS. DHCP, ping and telnet in DOSBox-X | a packet driver that works on real DOS behind the ISA8888, then the online part (below) |
+| Picture: PicoGFX | Doom showed in DOSBox-X on Windows, but the PC froze after some seconds | the cause of that freeze first, then a DOS driver of its own |
+
+**What has to be solved:**
+
+- **One owner for the ISA8888.** `gus8888` and `fd8888` cannot be loaded together today, because both would drive the ISA8888. Here sound, disk, network and picture need it at the same time. Either one resident program with a module for each card, or a small shared part that hands out turns. DOSBox-X already does this for the PicoGUS, the NE2000 and the floppy. This comes first: every other part builds on it. It is step 1 of [the DOSBox-X to DOS pass](#the-dosbox-x-to-dos-pass).
+- **Picture.** `screen = picogfx` gets finished pictures from DOSBox-X, and real DOS has nothing like it.
+  - Simplest idea: the game draws on the PC's own graphics as always, and a resident part copies the picture from there, packs it and sends it to the card.
+  - Doom's video mode keeps its pixels in four planes. Reading them back changes the graphics chip's registers while the game draws, so that has to be kept apart.
+  - Time: on the M93p 1,224 recorded Doom pictures took 39 s to send, and 25 s of that were port accesses. In DOSBox-X another thread does that. On DOS it comes out of the game's own time, next to sound and network, so expect fewer pictures a second.
+- **Two PicoGUS boards.** A PicoGFX is itself a PicoGUS with a Pico Plus 2, and has no GUS sound today. So the sound comes from a second PicoGUS, and there is one (2026-12-27). To check with two: that both do not answer at the same ports, the PicoGUS control port included.
+- **Ports.** The SCSI card's 340h clashes with the PicoGUS in GUS mode (340h-34Fh). A jumper on J4 should move it to 320h-33Fh, not tried. Its wake-up port 779h is opened in place of the PicoGUS control port today. Then check that the windows for all the cards fit in the IT8888's six.
+- **Slots.** The SCSI card's fast mode was tried 16 bits at a time, which needs the ISA8888's own 16-bit slot. On the backplane with the other cards it may be about four times slower. A second ISA8888 for the SCSI card would avoid that, and the port clash too.
+- **Packet driver.** The usual `NE2000.COM` expects the card at 300h, a 16-bit slot and an ISA interrupt. Here the card is at 8300h, may sit in an 8-bit slot, and interrupts on a PCI line that the PicoGUS uses too.
+  - Written on 2026-12-27, a packet driver of our own on the core code: `ne8888`, simulation only.
+- **Online.** Doom and most DOS games of its time play over a local network (IPX), not over the internet.
+  - [Dali](https://github.com/fragglet/dali) lets a real DOS PC join a DOSBox network server through a packet driver, so the other players can use DOSBox. Its page calls it very alpha.
+  - [udpsetup](https://github.com/fragglet/vanilla-utilities) is a network driver for DOS Doom alone. Not looked into yet.
+  - [ipxbox](https://github.com/fragglet/ipxbox) is such a server to run ourselves.
+  - Not tried here with any of them. Check the licenses before anything is copied to a stick by our scripts.
+- **Memory.** Count what is left for the game with all the drivers loaded. Since 2026-12-27 `fd8888` takes about 53 KB of conventional memory, `hd8888` 30 KB and `ne8888` 26 KB.
+
+**Steps, each one useful by itself:**
+
+1. The shared owner: `gus8888` and `fd8888` loaded together, music playing during a floppy read.
+2. The packet driver on real DOS: DHCP and ping, then ping while Doom plays.
+3. The SCSI disk as a drive letter: start Doom from it, with PicoGUS sound.
+4. Doom deathmatch against a second PC on the local network, then over the internet.
+5. The picture on the PicoGFX, once Doom runs on it in Windows without a freeze.
+6. A strategy game, for example Warcraft II or Command & Conquer. New for `gus8888`: test its sound alone first. If it runs too fast, it needs the [throttler](#cpu-throttler-for-real-dos-dosbox-x-style-cycles).

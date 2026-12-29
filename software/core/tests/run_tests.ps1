@@ -9,6 +9,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 # name -> sources (relative to core/), include dirs
 $tests = @(
     @{ Name = "test_bridge";   Src = @("tests/test_bridge.c", "cards/isa8888_bridge.c"); Inc = @("cards") },
+    @{ Name = "test_sb_lend";  Src = @("tests/test_sb_lend.c", "cards/isa8888_bridge.c"); Inc = @("cards") },
     @{ Name = "test_vdma8237"; Src = @("tests/test_vdma8237.c", "hw/vdma8237.c");        Inc = @() },
     @{ Name = "test_fdc";      Src = @("tests/test_fdc.c", "fdc/fdc.c");                Inc = @() },
     @{ Name = "test_floppy";   Src = @("tests/test_floppy.c", "cards/isa8888_floppy.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @() },
@@ -25,10 +26,12 @@ $tests = @(
     @{ Name = "test_card_select"; Src = @("tests/test_card_select.c"); Inc = @("cards") },
     @{ Name = "test_mem"; Src = @("tests/test_mem.c", "cards/isa8888_mem.c", "hw/it8888_cfg.c", "hw/pci_path.c"); Inc = @() },
     @{ Name = "test_ne2k"; Src = @("tests/test_ne2k.c", "cards/isa8888_ne2k.c"); Inc = @() },
+    @{ Name = "test_nic"; Src = @("tests/test_nic.c", "cards/isa8888_nic.c"); Inc = @() },
     @{ Name = "test_setup"; Src = @("tests/test_setup.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
     @{ Name = "test_find"; Src = @("tests/test_find.c", "cards/isa8888_find.c", "cards/isa8888_mem.c", "cards/isa8888_gf1.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
     @{ Name = "test_pnp"; Src = @("tests/test_pnp.c", "cards/isa8888_pnp.c", "cards/isa8888_find.c", "cards/isa8888_mem.c", "cards/isa8888_gf1.c", "hw/setup.c", "hw/it8888_cfg.c"); Inc = @() },
     @{ Name = "test_scsi"; Src = @("tests/test_scsi.c", "cards/isa8888_scsi.c"); Inc = @() },
+    @{ Name = "test_scsi_disk"; Src = @("tests/test_scsi_disk.c", "cards/isa8888_scsi_disk.c", "cards/isa8888_scsi.c"); Inc = @() },
     @{ Name = "test_ide"; Src = @("tests/test_ide.c", "cards/isa8888_ide.c"); Inc = @() },
     @{ Name = "test_multi"; Src = @("tests/test_multi.c", "cards/isa8888_multi.c"); Inc = @() },
     @{ Name = "test_pgus"; Src = @("tests/test_pgus.c", "cards/isa8888_pgus.c", "cards/isa8888_mke.c", "cards/isa8888_gf1.c"); Inc = @() },
@@ -37,7 +40,8 @@ $tests = @(
     @{ Name = "test_irqline"; Src = @("tests/test_irqline.c"); Inc = @() },
     @{ Name = "test_irqwire"; Src = @("tests/test_irqwire.c"); Inc = @() },
     @{ Name = "test_recover"; Src = @("tests/test_recover.c", "hw/recover.c"); Inc = @() },
-    @{ Name = "test_dosfront"; Src = @("tests/test_dosfront.c", "cards/isa8888_dosfront.c", "cards/isa8888_bridge.c", "hw/vdma8237.c"); Inc = @() }
+    @{ Name = "test_dosfront"; Src = @("tests/test_dosfront.c", "cards/isa8888_dosfront.c", "cards/isa8888_bridge.c", "hw/vdma8237.c"); Inc = @() },
+    @{ Name = "test_dosfront_pair"; Src = @("tests/test_dosfront_pair.c", "cards/isa8888_dosfront.c", "cards/isa8888_pair.c", "cards/isa8888_bridge.c", "hw/vdma8237.c", "backends/sim/isa8888_pair_sim.c", "backends/sim/isa8888_backend_sim.c", "backends/sim/isa8888_fdc_sim.c", "fdc/fdc.c"); Inc = @("cards") }
 )
 
 $cc = $env:CC

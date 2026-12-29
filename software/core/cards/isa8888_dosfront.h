@@ -12,7 +12,8 @@
  *     env.port_out the PC's own 8237 gets them too, with the card's channel
  *     always masked there, so the other channels keep working,
  *   - the card's interrupt is a call of the game's handler, made from the
- *     tick when env.irq_open says the PC would take it.
+ *     tick when env.irq_open says the PC would take it.  So is the MIDI port's
+ *     (cfg.midi_irq), an interrupt of its own.
  *
  * No OS headers, no globals.  One thread.  A tick may interrupt a port access
  * only if the caller lets it: it then does nothing but count (`busy_ticks`).
@@ -44,6 +45,8 @@ typedef struct isa8888_dosfront_env {
   /* Optional: uploads in the background, as in isa8888_host. */
   int (*job_start)(void *ctx, void (*fn)(void *arg), void *arg);
   int (*job_done)(void *ctx, int wait);
+  /* Optional: the time in us, for the joystick port, as in isa8888_host. */
+  uint64_t (*guest_us)(void *ctx);
 } isa8888_dosfront_env;
 
 typedef struct isa8888_dosfront_stats {
@@ -54,13 +57,21 @@ typedef struct isa8888_dosfront_stats {
   uint32_t irq_waits;     /* ticks on which an interrupt could not be given */
   uint32_t reentered;     /* accesses that came during another one: refused (must be 0) */
   uint32_t irq_stays;     /* handler calls that left the card asking, after five rounds of that */
+  uint32_t midi_irqs;     /* handler calls for the MIDI port (cfg.midi_irq) */
+  uint32_t irqs2;         /* of irqs: those of the second card */
 } isa8888_dosfront_stats;
 
 /* cfg as for isa8888_create; its ranges are the ports to catch.  NULL when
    the bridge refuses or the memory is not there. */
 isa8888_dosfront *isa8888_dosfront_create(const isa8888_config *cfg, const isa8888_backend *be,
                                           const isa8888_dosfront_env *env);
-/* The card silenced and let go of. */
+/* A second card for the same game, as a Sound Blaster and a GUS, right after
+   the create: another backend of the same ISA8888 (isa8888_pair makes the
+   two), with ports, an IRQ and a DMA channel of its own.  Not for a Sound
+   Blaster: the uploads in the background (env.job_start), one job at a time.
+   The real interrupt (_wire, _look) is the first card's.  0 = ok. */
+int isa8888_dosfront_add(isa8888_dosfront *f, const isa8888_config *cfg, const isa8888_backend *be);
+/* The cards silenced and let go of. */
 void isa8888_dosfront_destroy(isa8888_dosfront *f);
 
 /* 1 = this port must be caught (card or 8237). */
@@ -84,6 +95,7 @@ int isa8888_dosfront_wire(isa8888_dosfront *f, int *asked);
 int isa8888_dosfront_look(isa8888_dosfront *f);
 
 isa8888_bridge *isa8888_dosfront_bridge(isa8888_dosfront *f);
+isa8888_bridge *isa8888_dosfront_bridge2(isa8888_dosfront *f); /* the second card's, or NULL */
 void isa8888_dosfront_get_stats(const isa8888_dosfront *f, isa8888_dosfront_stats *st);
 
 #ifdef __cplusplus

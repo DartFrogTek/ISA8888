@@ -8,6 +8,8 @@ mkdir -p "$out"
 cflags="-std=c99 -O1 -g -Wall -Wextra"
 ${CC:-cc} $cflags -I"$core/cards" \
   "$here/test_bridge.c" "$core/cards/isa8888_bridge.c" -o "$out/test_bridge"
+${CC:-cc} $cflags -D_DEFAULT_SOURCE -I"$core/cards" \
+  "$here/test_sb_lend.c" "$core/cards/isa8888_bridge.c" -o "$out/test_sb_lend"
 ${CC:-cc} $cflags \
   "$here/test_vdma8237.c" "$core/hw/vdma8237.c" -o "$out/test_vdma8237"
 ${CC:-cc} $cflags \
@@ -46,6 +48,8 @@ ${CC:-cc} $cflags \
 ${CC:-cc} $cflags \
   "$here/test_ne2k.c" "$core/cards/isa8888_ne2k.c" -o "$out/test_ne2k"
 ${CC:-cc} $cflags \
+  "$here/test_nic.c" "$core/cards/isa8888_nic.c" -o "$out/test_nic"
+${CC:-cc} $cflags \
   "$here/test_setup.c" "$core/hw/setup.c" "$core/hw/it8888_cfg.c" -o "$out/test_setup"
 ${CC:-cc} $cflags \
   "$here/test_find.c" "$core/cards/isa8888_find.c" "$core/cards/isa8888_mem.c" "$core/cards/isa8888_gf1.c" "$core/hw/setup.c" \
@@ -55,6 +59,8 @@ ${CC:-cc} $cflags \
   "$core/hw/setup.c" "$core/hw/it8888_cfg.c" -o "$out/test_pnp"
 ${CC:-cc} $cflags \
   "$here/test_scsi.c" "$core/cards/isa8888_scsi.c" -o "$out/test_scsi"
+${CC:-cc} $cflags \
+  "$here/test_scsi_disk.c" "$core/cards/isa8888_scsi_disk.c" "$core/cards/isa8888_scsi.c" -o "$out/test_scsi_disk"
 ${CC:-cc} $cflags \
   "$here/test_ide.c" "$core/cards/isa8888_ide.c" -o "$out/test_ide"
 ${CC:-cc} $cflags \
@@ -74,7 +80,12 @@ ${CC:-cc} $cflags \
 ${CC:-cc} $cflags \
   "$here/test_dosfront.c" "$core/cards/isa8888_dosfront.c" "$core/cards/isa8888_bridge.c" "$core/hw/vdma8237.c" \
   -o "$out/test_dosfront"
+${CC:-cc} $cflags -D_DEFAULT_SOURCE -I"$core/cards" \
+  "$here/test_dosfront_pair.c" "$core/cards/isa8888_dosfront.c" "$core/cards/isa8888_pair.c" "$core/cards/isa8888_bridge.c" \
+  "$core/hw/vdma8237.c" "$core/backends/sim/isa8888_pair_sim.c" "$core/backends/sim/isa8888_backend_sim.c" \
+  "$core/backends/sim/isa8888_fdc_sim.c" "$core/fdc/fdc.c" -o "$out/test_dosfront_pair"
 "$out/test_bridge"
+"$out/test_sb_lend"
 "$out/test_vdma8237"
 "$out/test_fdc"
 "$out/test_floppy"
@@ -91,10 +102,12 @@ ${CC:-cc} $cflags \
 "$out/test_card_select"
 "$out/test_mem"
 "$out/test_ne2k"
+"$out/test_nic"
 "$out/test_setup"
 "$out/test_find"
 "$out/test_pnp"
 "$out/test_scsi"
+"$out/test_scsi_disk"
 "$out/test_ide"
 "$out/test_multi"
 "$out/test_pgus"
@@ -104,3 +117,4 @@ ${CC:-cc} $cflags \
 "$out/test_irqline"
 "$out/test_irqwire"
 "$out/test_dosfront"
+"$out/test_dosfront_pair"

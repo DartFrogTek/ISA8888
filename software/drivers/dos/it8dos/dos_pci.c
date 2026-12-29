@@ -38,7 +38,11 @@ void it8_pci_write(u8 bus, u8 dev, u8 fn, u8 off, u8 width, u32 val) {
     it8_out32(0xCFC, val);
 }
 
-int it8_pci_find(u16 vendor, u16 device, IT8_PCI_DEV *out) {
+unsigned it8_card = 1;
+
+int it8_pci_find(u16 vendor, u16 device, IT8_PCI_DEV *out) { return it8_pci_find_n(vendor, device, 1, out); }
+
+int it8_pci_find_n(u16 vendor, u16 device, unsigned n, IT8_PCI_DEV *out) {
   u16 v, d;
   unsigned int bus, dev, fn;
   for (bus = 0; bus < 256u; ++bus) {
@@ -51,7 +55,7 @@ int it8_pci_find(u16 vendor, u16 device, IT8_PCI_DEV *out) {
           continue;
         }
         d = (u16)it8_pci_read((u8)bus, (u8)dev, (u8)fn, 0x02, 2);
-        if (v == vendor && d == device) {
+        if (v == vendor && d == device && --n == 0) {
           if (out) {
             out->bus = (u8)bus;
             out->dev = (u8)dev;

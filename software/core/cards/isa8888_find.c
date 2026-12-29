@@ -35,7 +35,7 @@ static void fc_wait_us(const isa8888_backend *be, uint32_t us)
   while (be->now_us(be->ctx) < t) { }
 }
 
-static int fc_pgus(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
+int isa8888_find_pgus(const isa8888_backend *be, uint16_t alias, isa8888_found *f)
 {
   uint16_t ctrl = isa8888_setup_port(alias, 0x1D0);
   uint8_t c = 0;
@@ -238,7 +238,7 @@ int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int opened, is
     f->picomem = v == (uint8_t)(w + 1u);
   }
 
-  if ((opened & ISA8888_OPEN_PGUS) && fc_pgus(be, alias, f) != 0) return -1;
+  if ((opened & ISA8888_OPEN_PGUS) && isa8888_find_pgus(be, alias, f) != 0) return -1;
   if (isa8888_find_sb(be, alias, f) != 0) return -1;
 
   if (fc_video(be, alias, opened & ISA8888_OPEN_VGA, f) != 0) return -1;

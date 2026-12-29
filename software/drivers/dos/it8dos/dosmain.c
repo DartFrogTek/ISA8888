@@ -9,6 +9,8 @@ static void usage(void) {
   puts("  it8dos test [sha=..] [out=..]        ; card setup, then test every card that answers (README_DOS.md)");
   puts("  it8dos cards                         ; card setup, then the list of cards that answer");
   puts("  it8dos setup                         ; the card setup alone: once per boot, for every card type");
+  puts("  it8dos mode adlib                    ; PicoGUS to another mode: gus, sb, adlib, midi, psg, usb");
+  puts("  it8dos dma                           ; after jemmex: keeps memory below 16 MB for gus8888");
   puts("  it8dos info");
   puts("  it8dos init");
   puts("  it8dos dumpcfg");
@@ -26,9 +28,12 @@ static void usage(void) {
   puts("  it8dos gusup [bytes] [dram_addr]     ; one GUS DDMA upload + read-back (8192 at 100h)");
   puts("  it8dos clock                         ; check the microsecond clock");
   puts("  it8dos -sim[:mode] <command>         ; run on a simulated machine, no real port");
+  puts("                                         modes: ok notc nocard gone slow asm stall two bus");
   puts("  it8dos -a <aliashex> <command>       ; alias block other than 8000 (also: set IT8ALIAS=A000)");
-  puts("                                         modes: ok notc nocard gone slow asm stall");
+  puts("  it8dos -c 2 <command>                ; the second ISA8888 of this PC, ports 9000-9FFF");
+  puts("  it8dos -c 2 setup scsi               ; ... with a SCSI card on it, for hd8888");
   puts("  it8dos <command> + <command> ...     ; several commands in one run, stop at a failure");
+  puts("                                         (\"card 2\" in between: the rest is for the second ISA8888)");
   puts("notes:");
   puts("  DOS buffer is conventional memory; physical address is "
        "segment*16+offset.");
@@ -41,11 +46,8 @@ static u32 num(const char *s) { return strtoul(s, NULL, 0); }
 
 static int find_ctx(IT8_CONTEXT *ctx) {
   it8_zero_context(ctx);
-  if (!it8_pci_find(IT8888_VENDOR_ID_DEFAULT, IT8888_DEVICE_ID_DEFAULT,
-                    &ctx->pci)) {
-    puts("IT8888 not found by vendor/device 1283:8888");
+  if (!it8_find_card(&ctx->pci))
     return 0;
-  }
   it8_refresh_ddma_bases(ctx);
   return 1;
 }
@@ -71,11 +73,25 @@ static void print_info(IT8_CONTEXT *ctx) {
 
 static int run(int argc, char **argv);
 
+static u16 first_alias = 0x8000u;      /* the first ISA8888's port block: IT8ALIAS is that one's */
+static void card_alias(void) {
+  it8_alias = it8_card > 1u ? (u16)(0x8000u + (it8_card - 1u) * 0x1000u) : first_alias;
+}
+static int pick_card(const char *n) {
+  unsigned k = (unsigned)strtoul(n, NULL, 10);
+  if (k < 1u || k > 8u) {
+    printf("card %s: must be 1 for the first ISA8888, 2 for the second, and so on\n", n);
+    return 0;
+  }
+  it8_card = k;
+  return 1;
+}
+
 /* "a + b": run a, then b in the same process (for -sim, whose simulated
    machine lives only as long as one it8dos run), stopping at the first
    command that fails. */
 int main(int argc, char **argv) {
-  int s, e, rc = 0;
+  int s, e, rc = 0, given = 0;
   if (argc < 2) {
     usage();
     return 1;
@@ -83,13 +99,22 @@ int main(int argc, char **argv) {
 
   {
     const char *env = getenv("IT8ALIAS");
-    if (env && *env) it8_alias = (u16)strtoul(env, NULL, 16);
+    if (env && *env) it8_alias = first_alias = (u16)strtoul(env, NULL, 16);
   }
-  if (argc >= 3 && !strcmp(argv[1], "-a")) {
-    it8_alias = (u16)strtoul(argv[2], NULL, 16);
+  while (argc >= 3 && (!strcmp(argv[1], "-a") || !strcmp(argv[1], "-c"))) {
+    if (argv[1][1] == 'a') {
+      it8_alias = (u16)strtoul(argv[2], NULL, 16);
+      given = 1;
+    } else {
+      if (!pick_card(argv[2]))
+        return 1;
+    }
     argv += 2;
     argc -= 2;
   }
+  if (!given)
+    card_alias();
+  first_alias = it8_card > 1u && given ? 0x8000u : it8_alias;
   if ((it8_alias & 0x0FFFu) != 0 || it8_alias < 0x1000u) {
     printf("alias %04X: must be a 4 KB block from 1000 to F000\n", it8_alias);
     return 1;
@@ -125,8 +150,16 @@ int main(int argc, char **argv) {
 
 static int run(int argc, char **argv) {
   IT8_CONTEXT ctx;
+  if (!strcmp(argv[1], "card") && argc >= 3) {   /* the commands after it are for that ISA8888 */
+    if (!pick_card(argv[2]))
+      return 1;
+    card_alias();
+    return 0;
+  }
   if (!strcmp(argv[1], "setup") || !strcmp(argv[1], "cards") || !strcmp(argv[1], "test"))
     return it8_cmd_cards(argc, argv);
+  if (!strcmp(argv[1], "mode"))
+    return it8_cmd_mode(argc, argv);
   if (!strcmp(argv[1], "path"))
     return it8_cmd_path();
   if (!strcmp(argv[1], "gussetup"))
@@ -135,6 +168,8 @@ static int run(int argc, char **argv) {
     return it8_cmd_gusup(argc, argv);
   if (!strcmp(argv[1], "clock"))
     return it8_cmd_clock();
+  if (!strcmp(argv[1], "dma"))
+    return it8_cmd_dma();
 
   if (!strcmp(argv[1], "bridge")) {
     if (argc < 7) {

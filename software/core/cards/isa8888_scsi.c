@@ -54,6 +54,8 @@
 #define NC_ACK_US  1000000ul
 #define NC_BUF_US  2000000ul    /* for 128 bytes, once the drive has begun */
 
+/* ISA8888_SCSI_SMALL: a resident driver does without the tests of the bus lines */
+#ifndef ISA8888_SCSI_SMALL
 const char *isa8888_scsi_line_name(int line)
 {
   static const char *const n[ISA8888_SCSI_LINES] = {
@@ -66,6 +68,7 @@ int isa8888_scsi_line_pin(int line)
   static const uint8_t p[ISA8888_SCSI_LINES] = { 2, 4, 6, 8, 10, 12, 14, 16, 18, 44, 36, 32, 38, 48, 42, 46, 50, 40 };
   return line >= 0 && line < ISA8888_SCSI_LINES ? p[line] : 0;
 }
+#endif
 
 static uint8_t nc_rd(isa8888_scsi *s, int reg)
 {
@@ -175,6 +178,7 @@ static int nc_odd(uint8_t v)
   v ^= (uint8_t)(v >> 4); v ^= (uint8_t)(v >> 2); v ^= (uint8_t)(v >> 1);
   return v & 1;
 }
+#ifndef ISA8888_SCSI_SMALL
 static uint32_t nc_lines(isa8888_scsi *s)
 {
   static const uint8_t st[8][2] = {
@@ -266,6 +270,7 @@ long isa8888_scsi_patterns(isa8888_scsi *s, unsigned n, uint32_t *lines)
   nc_release(s);
   return s->failed ? -1 : bad;
 }
+#endif
 
 int isa8888_scsi_reset(isa8888_scsi *s)
 {
@@ -465,7 +470,15 @@ static int nc_cmd(isa8888_scsi *s, int id, const uint8_t *cdb, int n, uint8_t *b
     for (;;) {
       st = nc_rd(s, NC_R_STAT);
       if (s->failed) return -1;
-      if (st & NC_ST_RST) { s->why = "somebody reset the bus"; break; }
+      if (st & NC_ST_RST) {                    /* 2026-12-29: seen once after "command complete", with all the data right */
+        uint8_t again = nc_rd(s, NC_R_STAT);
+        if (s->failed) return -1;
+        if (!(again & NC_ST_RST) && ++flaps < 1000) {
+          if (!s->unsure++) { s->looks[0] = st; s->looks[1] = again; }
+          continue;
+        }
+        s->why = "somebody reset the bus"; break;
+      }
       if (!(st & NC_ST_BSY)) { if (!(nc_rd(s, NC_R_STAT) & NC_ST_BSY)) break; continue; }
       if (st & NC_ST_REQ) break;
       if (s->be->now_us ? (++tries & 15) == 0 && s->be->now_us(s->be->ctx) >= end : ++tries > NC_REQ_US) { s->why = "the drive stopped asking (no REQ)"; break; }

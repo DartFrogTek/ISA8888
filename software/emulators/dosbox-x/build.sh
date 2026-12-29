@@ -93,8 +93,17 @@ else
   git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-scsi.patch"
   echo "SCSI build entries applied"
 fi
+# the PicoGFX as a second monitor (2026-12-27): one hook after each picture
+if grep -q isa8888_picogfx.cpp "$dbx/vs/dosbox-x.vcxproj"; then
+  echo "screen hook already applied"
+else
+  git -C "$dbx" apply --ignore-whitespace "$here/patches/dosbox-x-screen.patch"
+  echo "screen hook applied"
+fi
 
-cp "$here/glue/isa8888.cpp" "$here/glue/isa8888_fdc.cpp" "$here/glue/isa8888_cd.cpp" "$here/glue/isa8888_scsi.cpp" "$hw/"
+cp "$here/glue/isa8888.cpp" "$here/glue/isa8888_fdc.cpp" "$here/glue/isa8888_cd.cpp" "$here/glue/isa8888_scsi.cpp" "$here/glue/isa8888_picogfx.cpp" "$hw/"
+mkdir -p "$hw/picogfx"
+cp "$here/glue/picogfx/pgfx_pack.h" "$here/glue/picogfx/pgfx_code.h" "$here/glue/picogfx/pgfx_protocol.h" "$hw/picogfx/"
 cp "$core/cards/isa8888_bridge.c" "$core/cards/isa8888_bridge.h" "$core/cards/isa8888_gf1.h" "$hw/"
 cp "$core/backends/win32/isa8888_backend_win32.c" "$core/backends/win32/isa8888_backend_win32.h" "$hw/"
 cp "$core/backends/sim/isa8888_backend_sim.c" "$core/backends/sim/isa8888_backend_sim.h" "$hw/"
