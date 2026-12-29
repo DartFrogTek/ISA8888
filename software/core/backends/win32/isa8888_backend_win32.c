@@ -57,6 +57,10 @@ typedef struct win32_ctx {
   int ring_last;                         /* last ring arm: 0 none, 1 port path, 2 driver flag */
   IT8888_VERSION ver;                    /* what the driver reported at open */
   isa8888_card_id card;                  /* which card this is */
+  unsigned ch16;                         /* w_dma16_open: the 16-bit channel, 0 = none */
+  uint32_t ch16_off, ch16_len;           /* ... its buffer offset for the ring, the ring's bytes */
+  uint32_t ch16_mask;                    /* ... the driver's allowed channels before */
+  int ch16_undo;
 } win32_ctx;
 
 static BOOL raw_ioctl(win32_ctx *c, DWORD code, void *in, DWORD inb, void *out,
@@ -573,10 +577,11 @@ static int w_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count) {
   IT8888_DDMA_STATUS st;
   ULONG f = 0;
   int via_driver, rc = -1;
+  const int w16 = c->ch16 && ch == c->ch16;
 
-  if (ch != 1 && ch != 3)
+  if (ch != 1 && ch != 3 && !(w16 && count <= c->ch16_len))
     return -1;
-  via_driver = c->ring_via_driver &&
+  via_driver = c->ring_via_driver && !w16 &&
                dev_ioctl(c, IOCTL_IT8888_GET_FEATURES, NULL, 0, &f, sizeof(f)) &&
                (f & IT8888_FEATURE_DDMA_AUTOINIT);
   c->ring_last = via_driver ? 2 : 1;
@@ -585,8 +590,8 @@ static int w_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count) {
   memset(&q, 0, sizeof(q));
   q.Channel = (uint8_t)ch;
   q.Direction = IT8888_DIR_RAM_TO_ISA;
-  q.BufferOffset = 0;
-  q.Count = count;
+  q.BufferOffset = w16 ? c->ch16_off : 0;
+  q.Count = w16 ? count / 2u : count;
   q.Flags = IT8888_DDMA_FLAG_MASTER_CLEAR | IT8888_DDMA_FLAG_NO_CFG_INIT |
             (via_driver ? IT8888_DDMA_FLAG_AUTOINIT : 0u);
 
@@ -620,6 +625,60 @@ static int w_ddma_arm_ring(void *ctx, unsigned ch, uint32_t count) {
   }
   LeaveCriticalSection(&c->lock);
   return rc;
+}
+
+/* The 16-bit channel (2026-12-29).  Measured with `it8888ctl dma16-test`: the
+   IT8888's channel 5 counts words and takes address bits A16-A1, like the second
+   8237 of an AT, with page bit 0 unused.  The driver writes the plain byte
+   address and count-1, so it gets the buffer offset whose byte address reads as
+   the ring's word address, and the count in words.  Asks for one more allowed
+   channel in the driver; w_close and ch = 0 take that back.  No bus cycle. */
+static int w_dma16_open(void *ctx, unsigned ch, uint32_t len, char *err, size_t errlen) {
+  win32_ctx *c = (win32_ctx *)ctx;
+  IT8888_CHANNELS k;
+  uint32_t p = (uint32_t)c->buf_phys, a;
+  if (!ch) {
+    if (c->ch16_undo) {
+      memset(&k, 0, sizeof(k));
+      k.Mask = c->ch16_mask;
+      (void)raw_ioctl(c, IOCTL_IT8888_SET_CHANNELS, &k, sizeof(k), &k, sizeof(k));
+    }
+    c->ch16 = 0;
+    c->ch16_undo = 0;
+    return 0;
+  }
+  if (ch != 5 || !ISA8888_IS_DDMA_BASE(c->ddma_base[ch])) {
+    snprintf(err, errlen, "the IT8888 has no registers for DMA %u", ch);
+    return -1;
+  }
+  a = (p & 0xFFFE0000u) | ((p >> 1) & 0xFFFFu);
+  if (a < p)
+    a += 0x10000u; /* page bit 0 does not count */
+  if (c->buf_phys >= 0x1000000u || (p & 1u) || (len & 1u) || (p & 0x1FFFFu) + len > 0x20000u || a < p ||
+      a - p + len / 2u > c->buf_size || (a & 0xFFFFu) + len / 2u > 0x10000u) {
+    snprintf(err, errlen, "the driver's buffer at %08X has no place for it", (unsigned)p);
+    return -1;
+  }
+  memset(&k, 0, sizeof(k));
+  if (!c->ch16_undo) {
+    IT8888_STATE st;
+    memset(&st, 0, sizeof(st));
+    if (!raw_ioctl(c, IOCTL_IT8888_GET_STATE, NULL, 0, &st, sizeof(st)) || st.Version != IT8888_STATE_VERSION) {
+      snprintf(err, errlen, "this it8888vdma driver cannot allow another channel; install the current one");
+      return -1;
+    }
+    k.Mask = st.ChannelAllowMask | (1u << ch);
+    if (!raw_ioctl(c, IOCTL_IT8888_SET_CHANNELS, &k, sizeof(k), &k, sizeof(k))) {
+      snprintf(err, errlen, "the driver refused DMA %u, error %lu", ch, (unsigned long)GetLastError());
+      return -1;
+    }
+    c->ch16_mask = k.OldMask;
+    c->ch16_undo = 1;
+  }
+  c->ch16 = ch;
+  c->ch16_off = a - p;
+  c->ch16_len = len;
+  return 0;
 }
 
 /* For the bridge's "SB ring: armed" line. */
@@ -940,6 +999,7 @@ int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_c
   be->stop_all = w_stop_all;
   be->was_slow = w_was_slow;
   be->ddma_ring_path = w_ring_path;
+  be->dma16_open = w_dma16_open;
   /* DDMA uploads only with a driver that does a config read before every
      DDMA-window burst (IOCTL_IT8888_GET_FEATURES bit 2, 2026-12-12): after
      a GUS port access the window does not answer until a bus-3 config cycle
@@ -1002,6 +1062,7 @@ void isa8888_win32_close(isa8888_backend *be) {
   if (c->armed)
     finish_locked(c, NULL);
   LeaveCriticalSection(&c->lock);
+  (void)w_dma16_open(c, 0, 0, NULL, 0);
   /* Rule 6: the next process's first config read must not follow a card write. */
   if (c->g_port && c->g_wpend && !c->g_block) {
     IT8888_PORT_ACCESS a;

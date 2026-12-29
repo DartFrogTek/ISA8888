@@ -36,9 +36,10 @@
 /* 8237 state the stream mapping was built from at arm time. */
 typedef struct stream_map {
   uint32_t page_base;
-  uint16_t start_addr;
+  uint32_t page_len;  /* 64 KB; 128 KB for a 16-bit channel.  Everything here is in bytes */
+  uint32_t start_addr;
   uint32_t rem0;      /* bytes left before the first terminal count */
-  uint16_t base_addr;
+  uint32_t base_addr;
   uint32_t base_len;
   int autoinit;
 } stream_map;
@@ -76,6 +77,9 @@ typedef struct sb_run {
    absolute counts of bytes the card has taken from the host ring since the
    arm; ring offset = count % len. */
 typedef struct sb_ses {
+  unsigned gch;      /* the transfer's channel in the guest, 0 = cfg.dma */
+  int loose;         /* the card was stopped mid-transfer since the arm: its place in the ring is an estimate */
+  uint64_t t_loose;  /* ... at this time */
   int on;            /* channel armed for the session */
   int exiting;       /* ses_exit / emergency stop: the one finish allowed */
   uint32_t len;      /* host ring bytes */
@@ -271,6 +275,9 @@ struct isa8888_bridge {
   uint8_t opl_sh[2][256];  /* AdLib: the value each register holds on the card */
   uint32_t opl_log_n;      /* AdLib: guest data writes logged ("sb opl log") */
   uint32_t dsp_log_n;      /* DSP commands and resets logged ("sb dsp log") */
+  unsigned card_ch;        /* the card's channel for the session ring, 0 = cfg.dma */
+  int d16;                 /* cfg.dma16 and the card's own 16-bit channel in use */
+  uint8_t sb_mix81, sb_mix81_old, sb_mix81_set; /* mixer 81h now, before, and written by d16_card_on */
   uint8_t sb_mixinit_done; /* "sb mixer fm/voice" written */
   uint16_t sb_tc_prev;     /* the guest's previous 40h time constant + 1; 0: none yet */
   uint8_t opl_shk[2][32];  /* ... known (bit per register) */
@@ -857,7 +864,7 @@ static int ddma_arm(isa8888_bridge *br, const uint8_t *data, uint32_t n,
 
 /* Is the emulated channel usable for a RAM->ISA transfer? */
 static int dma_state_ok(isa8888_bridge *br, const isa8888_dma_state *st) {
-  if (st->is16) {
+  if (st->is16 && br->cfg.dma16 < 0) {
     warn_once(br, WARN_DMA16, "16-bit DMA channels are not supported yet");
     return 0;
   }
@@ -870,15 +877,27 @@ static int dma_state_ok(isa8888_bridge *br, const isa8888_dma_state *st) {
   return 1;
 }
 
+/* The guest's channel: the session ring's transfer may use the 16-bit one. */
+static unsigned ses_gch(const isa8888_bridge *br) {
+  return br->ses.on && br->ses.gch ? br->ses.gch : (unsigned)br->cfg.dma;
+}
+
+/* The card's channel that the session ring is armed on, or will be. */
+static unsigned ses_cch(const isa8888_bridge *br) {
+  return br->card_ch ? br->card_ch : (unsigned)br->cfg.dma;
+}
+
 /* Advance the emulated 8237 the way the real one would have moved. */
 static void dma_advance(isa8888_bridge *br, uint32_t bytes) {
   isa8888_dma_state st;
   if (br->cfg.dma < 0 || bytes == 0)
     return;
-  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0)
+  if (br->host.dma_get(br->host.ctx, ses_gch(br), &st) != 0)
     return;
   if (st.masked)
     return;
+  if (st.is16)
+    bytes /= 2u; /* words; ses_account passes whole ones */
   while (bytes) {
     uint32_t rem = (uint32_t)st.cur_count + 1u;
     uint32_t step = bytes < rem ? bytes : rem;
@@ -898,17 +917,19 @@ static void dma_advance(isa8888_bridge *br, uint32_t bytes) {
       st.cur_count = (uint16_t)(st.cur_count - step);
     }
   }
-  br->host.dma_set(br->host.ctx, (unsigned)br->cfg.dma, &st);
+  br->host.dma_set(br->host.ctx, ses_gch(br), &st);
 }
 
 /* --------------------------------------------------------- stream mapping */
 
 static void map_from_state(stream_map *m, const isa8888_dma_state *st) {
+  const unsigned sh = st->is16 ? 1u : 0u; /* the second 8237 counts words */
   m->page_base = st->page_base;
-  m->start_addr = st->cur_addr;
-  m->rem0 = (uint32_t)st->cur_count + 1u;
-  m->base_addr = st->base_addr;
-  m->base_len = (uint32_t)st->base_count + 1u;
+  m->page_len = 0x10000u << sh;
+  m->start_addr = (uint32_t)st->cur_addr << sh;
+  m->rem0 = ((uint32_t)st->cur_count + 1u) << sh;
+  m->base_addr = (uint32_t)st->base_addr << sh;
+  m->base_len = ((uint32_t)st->base_count + 1u) << sh;
   m->autoinit = st->autoinit;
 }
 
@@ -920,11 +941,11 @@ static void stream_read(isa8888_bridge *br, const stream_map *m, uint32_t s,
   while (n) {
     uint32_t addr, chunk;
     if (s < m->rem0) {
-      addr = (uint16_t)(m->start_addr + s);
+      addr = (m->start_addr + s) & (m->page_len - 1u);
       chunk = m->rem0 - s;
     } else if (m->autoinit) {
       uint32_t t = (s - m->rem0) % m->base_len;
-      addr = (uint16_t)(m->base_addr + t);
+      addr = (m->base_addr + t) & (m->page_len - 1u);
       chunk = m->base_len - t;
     } else {
       memset(dst, 0x80, n);
@@ -932,8 +953,8 @@ static void stream_read(isa8888_bridge *br, const stream_map *m, uint32_t s,
     }
     if (chunk > n)
       chunk = n;
-    if (chunk > 0x10000u - addr) /* the 8237 wraps inside its 64 KB page */
-      chunk = 0x10000u - addr;
+    if (chunk > m->page_len - addr) /* the 8237 wraps inside its page */
+      chunk = m->page_len - addr;
     br->host.mem_read(br->host.ctx, m->page_base + addr, dst, chunk);
     dst += chunk;
     s += chunk;
@@ -2932,6 +2953,8 @@ static uint64_t ses_card_bytes(const isa8888_bridge *br, uint64_t now) {
 static void ses_freeze(isa8888_bridge *br, uint64_t now) {
   sb_ses *z = &br->ses;
   z->c_base = ses_card_bytes(br, now);
+  if (ses_cch(br) >= 4u)
+    z->c_base &= ~1ull; /* the card takes words */
   z->t_anchor = now;
   z->unsure = 0;
   z->clocking = 0;
@@ -3140,6 +3163,8 @@ void isa8888_sb_guest_looks(isa8888_bridge *br) {
 
 static void ses_account(isa8888_bridge *br, uint64_t k) {
   sb_ses *z = &br->ses;
+  if (ses_gch(br) >= 4u)
+    k -= k & 1u; /* that 8237 moves by words */
   if (k <= z->reported)
     return;
   if (br->tap && z->xfer)
@@ -3226,10 +3251,10 @@ static int ses_ring_arm(isa8888_bridge *br, uint32_t n, int late) {
   if (r6_guard(br, late ? "session ring arm (late)" : "session ring arm") != 0)
     return -1;
   tr_add(br, 'A', 1, n, br->be.now_us(br->be.ctx), 0);
-  if (br->be.ddma_arm_ring(br->be.ctx, (unsigned)br->cfg.dma, n) != 0) {
+  if (br->be.ddma_arm_ring(br->be.ctx, ses_cch(br), n) != 0) {
     logf_(br, ISA8888_LOG_ERROR, "SB ring: the session arm failed (ch %d, %u bytes; a slow "
           "gate read refuses it): no more card access. Close DOSBox-X; power the PC off "
-          "before using the card again.", br->cfg.dma, (unsigned)n);
+          "before using the card again.", (int)ses_cch(br), (unsigned)n);
     br->dead = 1;
     return -1;
   }
@@ -3264,20 +3289,25 @@ static int ses_arm(isa8888_bridge *br, int late, uint8_t cmd) {
     br->stats.sb_late_arms++;
     logf_(br, ISA8888_LOG_WARN, "SB ring: LATE arm at DSP %02Xh (no 40h time constant came "
           "first): %u-byte ring on channel %d armed before the command's last byte; no DDMA "
-          "call after this until exit%s%s", cmd, (unsigned)n, br->cfg.dma,
+          "call after this until exit%s%s", cmd, (unsigned)n, (int)ses_cch(br),
           br->be.ddma_ring_path ? "; " : "",
+          br->be.ddma_ring_path ? br->be.ddma_ring_path(br->be.ctx) : "");
+  } else if (br->d16) {
+    logf_(br, ISA8888_LOG_INFO, "SB ring: armed once before the start command %02Xh: %u-byte ring on "
+          "channel %d; armed anew when the game changes between 8 and 16 bits%s%s", cmd, (unsigned)n,
+          (int)ses_cch(br), br->be.ddma_ring_path ? "; " : "",
           br->be.ddma_ring_path ? br->be.ddma_ring_path(br->be.ctx) : "");
   } else if (br->ses_arm_by == 0x41 || br->ses_arm_by == 0x42) {
     /* 2026-12-14 (Doom on the SB16 card: the line said "time constant (40h 11)") */
     logf_(br, ISA8888_LOG_INFO, "SB ring: armed once for the session after the guest's SB16 "
           "rate (%02Xh %u Hz): %u-byte ring on channel %d, guard read + gate first; no DDMA "
-          "call after this until exit%s%s", br->ses_arm_by, (unsigned)br->sb16_rate, (unsigned)n, br->cfg.dma,
+          "call after this until exit%s%s", br->ses_arm_by, (unsigned)br->sb16_rate, (unsigned)n, (int)ses_cch(br),
           br->be.ddma_ring_path ? "; " : "",
           br->be.ddma_ring_path ? br->be.ddma_ring_path(br->be.ctx) : "");
   } else {
     logf_(br, ISA8888_LOG_INFO, "SB ring: armed once for the session after the guest's time "
           "constant (40h %02X): %u-byte ring on channel %d, guard read + gate first; no DDMA "
-          "call after this until exit%s%s", cmd, (unsigned)n, br->cfg.dma,
+          "call after this until exit%s%s", cmd, (unsigned)n, (int)ses_cch(br),
           br->be.ddma_ring_path ? "; " : "",
           br->be.ddma_ring_path ? br->be.ddma_ring_path(br->be.ctx) : "");
   }
@@ -3385,7 +3415,7 @@ static void ses_xfer_report(isa8888_bridge *br, const char *how, uint64_t now) {
   if (z->x_reported || br->stats.sb_ses_starts > 20u)
     return;
   z->x_reported = 1;
-  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) == 0)
+  if (br->host.dma_get(br->host.ctx, ses_gch(br), &st) == 0)
     moved = st.cur_count != z->x_gcnt0;
   logf_(br, ISA8888_LOG_INFO, "SB ring: transfer %u ended (%s): clock %s, at %llu of %u bytes; %u mixer 82h polls; "
         "%u card IRQs, %u timed; guest channel %s at the start%s, its 8237 count %s",
@@ -3696,7 +3726,11 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
      transfer is acknowledged, not taken for this transfer's end (a single
      cycle's timed end comes about 8 ms after the clock's end anyway) */
   z->guest_acked = 1;
-  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) == 0 && !st.masked &&
+  z->gch = (unsigned)br->cfg.dma;
+  if (z->w16 && br->cfg.dma16 >= 0 && (br->host.dma_get(br->host.ctx, z->gch, &st) != 0 || st.masked ||
+      (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma16, &st) == 0 && !st.masked)))
+    z->gch = (unsigned)br->cfg.dma16; /* a game set to H1 has only the 8-bit channel unmasked */
+  if (br->host.dma_get(br->host.ctx, z->gch, &st) == 0 && !st.masked &&
       dma_state_ok(br, &st)) {
     map_from_state(&z->map, &st);
     z->masked = 0;
@@ -3709,15 +3743,19 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
       z->lag = most;
   }
   if (z->w16)
+    z->lag &= ~3u; /* whole frames */
+  if (z->w16)
     br->stats.sb16_w16_starts++;
+  if (z->w16 && ses_cch(br) >= 4u)
+    br->stats.sb16_ch5_starts++;
   if (br->stats.sb_ses_starts++ < 20u)
     logf_(br, ISA8888_LOG_INFO, "SB ring: transfer %u: DSP %02Xh, %s, %u bytes%s at %u Hz; guest 8237 "
-          "ch %d: %05Xh, %u bytes (now at +%u), %s%s", (unsigned)br->stats.sb_ses_starts,
+          "ch %d: %05Xh, %u bytes (now at +%u), %s%s; the card's DMA %u", (unsigned)br->stats.sb_ses_starts,
           br->dsp_cmd, autoinit ? "auto-init" : "single cycle", (unsigned)n,
-          autoinit ? " a block" : "", (unsigned)rate, br->cfg.dma,
+          autoinit ? " a block" : "", (unsigned)rate, (int)ses_gch(br),
           (unsigned)(z->map.page_base + z->map.base_addr), (unsigned)z->map.base_len,
           (unsigned)(z->map.start_addr - z->map.base_addr), z->map.autoinit ? "auto-init" : "single",
-          z->masked ? ", MASKED" : "");
+          z->masked ? ", MASKED" : "", ses_cch(br));
   if (z->masked)
     br->stats.sb_ses_masked_start++;
   z->x_polls = 0;
@@ -3725,7 +3763,7 @@ static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rat
   z->x_masked0 = z->masked;
   z->x_unmasked = 0;
   z->x_reported = 0;
-  z->x_gcnt0 = br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) == 0 ? st.cur_count : 0;
+  z->x_gcnt0 = br->host.dma_get(br->host.ctx, ses_gch(br), &st) == 0 ? st.cur_count : 0;
   z->sc_counted = 0;
   z->tap_from = z->tap_to = 0;
   z->xfer = 1;
@@ -3746,8 +3784,10 @@ static void ses_pause(isa8888_bridge *br) {
      until one more DACK; the live channel serves it, so the card has taken
      one more byte than it played. */
   if (was) {
-    z->c_base++;
-    z->s0b++;
+    z->c_base += ses_cch(br) >= 4u ? 2u : 1u;
+    z->s0b += ses_cch(br) >= 4u ? 2u : 1u;
+    z->loose = 1;
+    z->t_loose = z->t_anchor;
   }
   z->paused = 1;
 }
@@ -3796,7 +3836,11 @@ static void ses_reset(isa8888_bridge *br) {
       at = br->t_reset_hi;
     ses_freeze(br, at);
     if (was)
-      z->c_base++; /* the request a reset leaves raised, served by the live channel */
+      z->c_base += ses_cch(br) >= 4u ? 2u : 1u; /* the request a reset leaves raised, served by the live channel */
+    if (was) {
+      z->loose = 1;
+      z->t_loose = now;
+    }
     ses_xfer_report(br, "DSP reset", now);
     z->xfer = 0;
   }
@@ -3821,12 +3865,14 @@ static void ses_mask(isa8888_bridge *br, int masked) {
     z->masked = 1;
     return;
   }
-  if (br->host.dma_get(br->host.ctx, (unsigned)br->cfg.dma, &st) != 0 || st.masked ||
+  if (br->host.dma_get(br->host.ctx, ses_gch(br), &st) != 0 || st.masked ||
       !dma_state_ok(br, &st))
     return;
   map_from_state(&z->map, &st);
   {
     uint64_t c = ses_card_bytes(br, br->be.now_us(br->be.ctx));
+    if (z->w16)
+      c = z->s0 + ((c - z->s0 + 1u) & ~1ull); /* the guest's first word starts on a word */
     z->map_j0 = c - z->s0; /* the guest's position now */
     z->masked = 0;
     z->x_unmasked = 1;
@@ -3840,6 +3886,68 @@ static void ses_mask(isa8888_bridge *br, int masked) {
     z->fed_to = c;
     ses_feed(br, c);
   }
+}
+
+/* dma16: the first byte of a start command
+   says which channel the card will ask on, and only one can be armed.  The byte
+   has not reached the card yet, so a card that still plays is paused first.
+   The ring is also armed anew before a 16-bit start when the card was stopped
+   in the middle of a transfer: its place in the ring is then a few ms unsure,
+   and a word or a stereo pair must not be split. */
+static void ses_channel(isa8888_bridge *br, uint8_t c) {
+  sb_ses *z = &br->ses;
+  int w16 = c >= 0xB0 && c <= 0xBF, live;
+  unsigned want = w16 && (br->sb_mix81 & 0x20u) ? (unsigned)br->cfg.dma16 : (unsigned)br->cfg.dma;
+  switch (c) {
+  case 0x14: case 0x16: case 0x17: case 0x1C: case 0x1F: case 0x74: case 0x75: case 0x76: case 0x77:
+  case 0x7D: case 0x7F: case 0x90: case 0x91:
+    break;
+  default:
+    if (c < 0xB0 || c > 0xCF || (c & 8u))
+      return;
+  }
+  if (!br->d16) {
+    if (!z->on || br->be.dma_wanted) /* that ring comes and goes with the other card's turns */
+      return;
+    want = (unsigned)br->cfg.dma;
+  }
+  if (!z->on) {
+    br->card_ch = want;
+    (void)ses_arm(br, 0, c);
+    return;
+  }
+  if (want == ses_cch(br) && !(w16 && z->loose))
+    return;
+  live = z->xfer && z->clocking && !z->paused;
+  if (live) {
+    ses_dsp(br, z->w16 ? 0xD5 : 0xD0);
+    if (br->dead)
+      return;
+    ses_pause(br);
+  }
+  if (z->loose) { /* the last request is served by the live channel first */
+    uint64_t t = z->t_loose + SES_GO_US;
+    if (br->be.now_us(br->be.ctx) < t)
+      sb_wait_until(br, t);
+  }
+  if (r6_guard(br, "changing the DMA channel") != 0)
+    return;
+  z->exiting = 1; /* this finish is meant */
+  ddma_finish(br);
+  z->exiting = 0;
+  if (br->dead)
+    return;
+  if (br->stats.sb16_ch_switches++ < 8u)
+    logf_(br, ISA8888_LOG_INFO, "SB ring: DMA %u finished, armed on DMA %u for DSP %02Xh (%s)", ses_cch(br), want, c,
+          want == ses_cch(br) ? "a new start after a stop" : w16 ? "16 bits" : "8 bits");
+  br->card_ch = want;
+  if (ses_ring_arm(br, z->len, 1) != 0)
+    return;
+  z->c_base = (z->c_base + 3u) & ~3ull;
+  z->ring0 = z->c_base;
+  z->fed_to = z->sil_to = 0;
+  z->loose = 0;
+  z->t_busy = br->be.now_us(br->be.ctx);
 }
 
 static void ses_exit(isa8888_bridge *br) {
@@ -4054,6 +4162,8 @@ static void sb_exec(isa8888_bridge *br) {
     br->sb_tc_rate = sb_tc_to_rate(a[0]);
     br->sb16_rate = 0; /* PicoGUS: 40h sets sample_rate = 0 (the time constant drives) */
     if (ses_mode(br)) {
+      if (!br->ses.on && br->d16)
+        break; /* the start command says which channel (ses_channel) */
       if (!br->ses.on)
         br->ses_arm_due = 1, br->ses_arm_by = 0x40; /* once this byte has landed (sb_write) */
       else
@@ -4062,7 +4172,7 @@ static void sb_exec(isa8888_bridge *br) {
     break;
   case 0x41: case 0x42:
     br->sb16_rate = ((uint32_t)a[0] << 8) | a[1];
-    if (!br->ses.on && ses_mode(br) && br->sb16_rate)
+    if (!br->ses.on && !br->d16 && ses_mode(br) && br->sb16_rate)
       br->ses_arm_due = 1, br->ses_arm_by = c; /* an SB16 program may never send 40h: arm after its rate, as after a first 40h */
     break;
   case 0x48:
@@ -4161,11 +4271,65 @@ static void sb_dsp_reset(isa8888_bridge *br) {
   irq_lower(br);
 }
 
+/* Mixer 81h bit 5: the card asks for its 16-bit sound on DMA 5 (CT2230; the
+   Plug and Play cards ignore it).  Each write followed by a read. */
+static uint8_t mix81(isa8888_bridge *br, int v) {
+  raw_write(br, (uint16_t)(br->cfg.base + 4), 0x81);
+  (void)raw_read(br, br->cfg.base);
+  if (v >= 0) {
+    raw_write(br, (uint16_t)(br->cfg.base + 5), (uint8_t)v);
+    (void)raw_read(br, br->cfg.base);
+  }
+  return raw_read(br, (uint16_t)(br->cfg.base + 5));
+}
+
+static void d16_off(isa8888_bridge *br, const char *why) {
+  br->d16 = 0;
+  (void)br->be.dma16_open(br->be.ctx, 0, 0, NULL, 0);
+  if (why)
+    logf_(br, ISA8888_LOG_WARN, "SB16: %s: a game's 16-bit sound goes over the card's DMA %d", why, br->cfg.dma);
+}
+
+/* Before the game's first access: the card is idle and no channel armed. */
+static void d16_card_on(isa8888_bridge *br) {
+  uint8_t v;
+  if (!br->d16 || br->dead || br->ses.on)
+    return;
+  br->guest_io = 0;
+  br->sb_mix81_old = mix81(br, -1);
+  v = br->dead ? 0 : mix81(br, (br->sb_mix81_old & 0x1F) | 0x20);
+  br->guest_io = 1;
+  if (br->dead)
+    return;
+  br->sb_mix81 = v;
+  if ((v & 0xE0) != 0x20) {
+    br->guest_io = 0;
+    (void)mix81(br, br->sb_mix81_old);
+    br->guest_io = 1;
+    d16_off(br, "the card did not take DMA 5 in mixer 81h");
+    return;
+  }
+  br->sb_mix81_set = 1;
+  logf_(br, ISA8888_LOG_INFO, "SB16: mixer 81h was %02X, now %02X: 16-bit sound on DMA %d", br->sb_mix81_old, v, br->cfg.dma16);
+}
+
+/* Letting go: the channel is finished, the card idle. */
+static void d16_card_off(isa8888_bridge *br) {
+  if (!br->d16)
+    return;
+  if (br->sb_mix81_set && !br->dead && !br->r6_block && !br->armed) {
+    (void)mix81(br, br->sb_mix81_old);
+    logf_(br, ISA8888_LOG_INFO, "SB16: mixer 81h back to %02X", br->sb_mix81_old);
+  }
+  d16_off(br, NULL);
+}
+
 static void sb_mixer_init(isa8888_bridge *br) {
   static const uint8_t reg[2] = {0x26, 0x04};
   uint32_t v[2];
   unsigned i;
   br->sb_mixinit_done = 1;
+  d16_card_on(br);
   v[0] = br->cfg.sb_mixer_fm; v[1] = br->cfg.sb_mixer_voice;
   if ((!v[0] && !v[1]) || br->dead || br->ses.on)
     return;
@@ -4185,6 +4349,10 @@ static void sb_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
   uint16_t off = (uint16_t)(port - br->cfg.base);
   if (!br->sb_mixinit_done)
     sb_mixer_init(br);
+  if (off == SB_WRITE && br->cfg.dma16 >= 0 && !br->dsp_highspeed && !br->dsp_in_cmd && !br->dsp_reset_high && !br->dead && ses_mode(br))
+    ses_channel(br, val);
+  if (off == 5 && br->sb_mix_idx == 0x81)
+    br->sb_mix81 = val; /* the game picks the card's 16-bit channel itself */
   if (sb_is_opl(port)) {
     unsigned bank = (port >> 1) & 1u, reg;
     br->stats.sb_opl_writes++;
@@ -4435,6 +4603,7 @@ void isa8888_config_defaults(isa8888_config *cfg, int card) {
   cfg->irq = -1;
   cfg->midi_irq = -1;
   cfg->dma = -1;
+  cfg->dma16 = -1;
   if (card == ISA8888_CARD_GUS) {
     cfg->base = 0x240;
     cfg->irq = 5;
@@ -4578,6 +4747,13 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
           "config settle (GET_FEATURES bit 2). Using PIO uploads.");
     br->cfg.gus_upload_ddma = 0;
   }
+  if (br->cfg.dma16 == 0)
+    br->cfg.dma16 = -1;
+  if (br->cfg.dma16 >= 0 && (br->cfg.dma16 != 5 || br->cfg.card != ISA8888_CARD_SB || !br->cfg.sb_ring || br->cfg.dma < 0)) {
+    logf_(br, ISA8888_LOG_WARN, "dma16 = %d not used: it must be 5, for a Sound Blaster 16 with the session ring (sb ring) and dma set",
+          br->cfg.dma16);
+    br->cfg.dma16 = -1;
+  }
   if (br->cfg.dma >= 0) {
     /* Rule 3: never unmask a channel nothing drives (the channel-0 freeze). */
     if (br->cfg.dma != 1 && br->cfg.dma != 3) {
@@ -4643,6 +4819,21 @@ isa8888_bridge *isa8888_create(const isa8888_config *cfg,
       isa8888_destroy(br);
       return NULL;
     }
+  }
+  if (br->cfg.dma < 0)
+    br->cfg.dma16 = -1;
+  if (br->cfg.dma16 >= 0) {
+    char err[200] = "this backend, or a second card on the ISA8888, leaves only the 8-bit channel";
+    uint32_t n = br->cfg.sb_ring_len ? br->cfg.sb_ring_len : SES_RING_DEFAULT;
+    if (n > br->buf_size)
+      n = br->buf_size;
+    if (n < 4096u)
+      n = 4096u;
+    if (br->be.dma16_open && br->be.dma16_open(br->be.ctx, (unsigned)br->cfg.dma16, n, err, sizeof(err)) == 0)
+      br->d16 = 1; /* the card's mixer at the first access */
+    else
+      logf_(br, ISA8888_LOG_WARN, "SB16: the card's DMA %d is not used (%s): a game's 16-bit sound goes over the card's DMA %d",
+            br->cfg.dma16, err, br->cfg.dma);
   }
   if (br->cfg.dma >= 0) {
     br->shadow = (uint8_t *)calloc(1, br->buf_size);
@@ -5238,7 +5429,21 @@ void isa8888_io_write(isa8888_bridge *br, uint16_t port, uint8_t val) {
 }
 
 void isa8888_dma_mask_event(isa8888_bridge *br, unsigned ch, int masked) {
-  if (br->cfg.dma < 0 || ch != (unsigned)br->cfg.dma)
+  if (br->cfg.dma < 0)
+    return;
+  if (br->cfg.dma16 >= 0 && br->ses.on && br->ses.xfer && br->ses.w16 &&
+      (ch == (unsigned)br->cfg.dma || ch == (unsigned)br->cfg.dma16)) {
+    /* the start found both of the guest's channels masked: the one it
+       unmasks now is the transfer's */
+    if (br->dead)
+      return;
+    if (!masked && br->ses.masked && !br->ses.x_unmasked)
+      br->ses.gch = ch;
+    if (ch == ses_gch(br))
+      ses_mask(br, masked);
+    return;
+  }
+  if (ch != (unsigned)br->cfg.dma)
     return;
   gus_uploads_done(br); /* the guest sets the channel up anew */
   if (br->dead)
@@ -5349,6 +5554,7 @@ void isa8888_quiesce(isa8888_bridge *br) {
   if (br->cfg.card == ISA8888_CARD_SB && br->run.active && !br->run.silence)
     sb_card_stop(br, "emulator letting go of the card");
   ddma_finish(br);
+  d16_card_off(br);
   /* Rule 6: never leave a card write as the last cycle (the next process's
      first config read would follow it: the 16:28 freeze). */
   if (!br->dead)
@@ -5359,6 +5565,7 @@ void isa8888_quiesce(isa8888_bridge *br) {
 
 void isa8888_finish_upload(isa8888_bridge *br) { gus_uploads_done(br); }
 int isa8888_is_dead(const isa8888_bridge *br) { return !br->xf_run && br->dead; }
+unsigned isa8888_sb_guest_dma(const isa8888_bridge *br) { return ses_gch(br); }
 uint32_t isa8888_sb_ring_lag(const isa8888_bridge *br) { return br->ses.xfer ? br->ses.lag : 0u; }
 int isa8888_sb_ring_tap(const isa8888_bridge *br, uint64_t j, uint64_t *view) {
   const sb_ses *z = &br->ses;

@@ -41,6 +41,8 @@ typedef struct sim_ctx {
   /* host DMA buffer + DDMA channel */
   uint8_t *hbuf, own[SIM_BUF];
   int armed, ring;
+  unsigned ch;               /* the armed channel */
+  int ch16;                  /* dma16_open: channel 5 allowed */
   uint32_t count, pos;
   /* DSP */
   int in_reset;
@@ -143,15 +145,21 @@ static void wav_put(sim_wav *w, uint8_t b, uint32_t rate) {
 
 #endif
 
+/* Armed on the channel the card asks on: 16-bit sound on DMA 5 when mixer 81h
+   has bit 5 (CT2230), else everything on the 8-bit one. */
+static int s_served(const sim_ctx *s) {
+  return s->armed && (s->ch == 5u) == (s->w16 && (s->mix[0x81] & 0x20));
+}
+
 /* The card on the clock: bytes taken since the last call. */
 static void s_advance(sim_ctx *s) {
   uint64_t now = s_now(s), dt = now - s->last, bytes;
   s->last = now;
   if (!s->playing) {
-    if (s->req && s->armed) { /* a raised request left by D0h/reset: one more byte */
+    if (s->req && s_served(s)) { /* a raised request left by D0h/reset: one more byte */
       if (s->pos >= s->count)
         s->pos = 0;
-      s->pos++;
+      s->pos += s->ch == 5u ? 2u - (s->pos & 1u) : 1u; /* a word is taken whole */
       s->req = 0;
     }
     return;
@@ -169,7 +177,7 @@ static void s_advance(sim_ctx *s) {
       continue;
     }
     s->hold = 0;
-    if (!s->armed) {
+    if (!s_served(s)) {
       s->st.stalled++;
       continue;
     }
@@ -388,7 +396,7 @@ static int s_port_write(void *c, uint16_t port, uint8_t v) {
   }
   switch (off) {
   case 0x4: s->mix_idx = v; break;
-  case 0x5: if (s->mix_idx == 0) memset(s->mix, 0, sizeof(s->mix)); else s->mix[s->mix_idx] = v; break;
+  case 0x5: if (s->mix_idx == 0) memset(s->mix, 0, 0x80); else s->mix[s->mix_idx] = v; break;
   case 0x6:
     if (v & 1) {
       /* PicoGUS v4.1.1 sbdsp.cpp 1138-1148: the write of 1 stops the DMA
@@ -444,11 +452,12 @@ static int s_dma_write(void *c, uint32_t off, const uint8_t *d, uint32_t n) {
 
 static int s_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline) {
   sim_ctx *s = (sim_ctx *)c;
-  (void)ch; (void)deadline;
+  (void)deadline;
   if (s->stopped || count == 0 || count > SIM_BUF)
     return -1;
   s_advance(s);
   s->armed = 1;
+  s->ch = ch;
   s->ring = 0;
   s->count = count;
   s->pos = 0;
@@ -457,10 +466,21 @@ static int s_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline) {
 
 static int s_arm_ring(void *c, unsigned ch, uint32_t count) {
   sim_ctx *s = (sim_ctx *)c;
-  int rc = s_arm(c, ch, count, 0);
+  int rc = ch == 5u && !s->ch16 ? -1 : s_arm(c, ch, count, 0);
   if (rc == 0)
     s->ring = 1;
   return rc;
+}
+
+static int s_dma16_open(void *c, unsigned ch, uint32_t len, char *err, size_t errlen) {
+  sim_ctx *s = (sim_ctx *)c;
+  (void)len;
+  if (ch && !s->o.sb16) {
+    snprintf(err, errlen, "the simulated card is no Sound Blaster 16");
+    return -1;
+  }
+  s->ch16 = ch == 5u;
+  return 0;
 }
 
 static int s_finish(void *c, int *gone) {
@@ -527,6 +547,7 @@ int isa8888_sim_open(isa8888_backend *be, const isa8888_sim_opts *o) {
   be->dma_write = s_dma_write;
   be->ddma_arm_start = s_arm;
   be->ddma_arm_ring = s_arm_ring;
+  be->dma16_open = s_dma16_open;
   be->ddma_finish = s_finish;
   be->now_us = s_now;
   be->sleep_ms = s_sleep;

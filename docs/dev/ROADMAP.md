@@ -70,7 +70,7 @@ Added 2026-12-27. Everything here is written and has passed in simulation. Take 
 | Four interrupt lines | [driver 0.7.4](#hardware-interrupts-after-the-circuit-change) | a board with the new PCB |
 | IDE on the backplane | `ide-test` | a drive for the CT2940. The NE2000 and the SCSI card passed there with 16-bit transfers (2026-12-29) |
 
-**Not written yet:** the PicoMEM 2's sound cards, USB mouse, joystick and clock; 16-bit DMA for games (`dma16-test` passed on channel 5 on 2026-12-29: the IT8888 counts words there, and `ddma.c` still writes a byte address and count), 16-bit memory and bus mastering; network cards that are not NE2000 (3Com 3C509); sound cards with a mode of their own (Windows Sound System, Pro Audio Spectrum 16).
+**Not written yet:** the PicoMEM 2's sound cards, USB mouse, joystick and clock; 16-bit DMA for games other than Sound Blaster 16 sound on channel 5 (that is `dma16 = 5` in DOSBox-X, passed on the M93p on 2026-12-29 with a CT2230 and Duke Nukem 3D; `dma16-test` passed on channel 5 the same day: the IT8888 counts words there, and `ddma.c` still writes a byte address and count, so the DOSBox-X backend passes a shifted buffer offset), 16-bit memory and bus mastering; network cards that are not NE2000 (3Com 3C509); sound cards with a mode of their own (Windows Sound System, Pro Audio Spectrum 16).
 
 ## The goal: a plug and play ISA bus
 
@@ -718,7 +718,7 @@ Added 2026-12-27. An idea for later, nothing of it is started.
   - Time: on the M93p 1,224 recorded Doom pictures took 39 s to send, and 25 s of that were port accesses. In DOSBox-X another thread does that. On DOS it comes out of the game's own time, next to sound and network, so expect fewer pictures a second.
 - **Two PicoGUS boards.** A PicoGFX is itself a PicoGUS with a Pico Plus 2, and has no GUS sound today. So the sound comes from a second PicoGUS, and there is one (2026-12-27). To check with two: that both do not answer at the same ports, the PicoGUS control port included.
 - **Ports.** The SCSI card's 340h clashes with the PicoGUS in GUS mode (340h-34Fh). A jumper on J4 should move it to 320h-33Fh, not tried. Its wake-up port 779h is opened in place of the PicoGUS control port today. Then check that the windows for all the cards fit in the IT8888's six.
-- **Slots.** The SCSI card's fast mode was tried 16 bits at a time, which needs the ISA8888's own 16-bit slot. On the backplane with the other cards it may be about four times slower. A second ISA8888 for the SCSI card would avoid that, and the port clash too.
+- **Slots.** The SCSI card's fast mode was tried 16 bits at a time, which needs all of the slot's 16-bit part. With that part added to the backplane's connector it reads about 400 KB/s there too, next to three other cards (2026-12-29). A second ISA8888 for the SCSI card would still avoid the port clash.
 - **Packet driver.** The usual `NE2000.COM` expects the card at 300h, a 16-bit slot and an ISA interrupt. Here the card is at 8300h, may sit in an 8-bit slot, and interrupts on a PCI line that the PicoGUS uses too.
   - Written on 2026-12-27, a packet driver of our own on the core code: `ne8888`, simulation only.
 - **Online.** Doom and most DOS games of its time play over a local network (IPX), not over the internet.

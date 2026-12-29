@@ -31,6 +31,7 @@ It checks out DOSBox-X at the pinned commit as the submodule `software/emulators
 | `dev_sb.ps1` | PicoGUS in Sound Blaster mode | `.\dev_sb.ps1 -CardOpl` (Doom; without `-CardOpl` there is no music), `.\dev_sb.ps1 -Game duke3d` |
 | `dev_sb.ps1` | the same, with a game of your own | `.\dev_sb.ps1 -Dir C:\GAMES\X -Run X.EXE`; `-Cd` adds [the CD-ROM drive](#the-cd-rom-drive) |
 | `dev_sb.ps1` | Sound Blaster 16 CT2230 ([setup](testbed.md#a-sound-blaster-16-ct2230)) | `.\dev_sb.ps1 -Card sb16-ct2230 -CardOpl` |
+| `dev_sb.ps1` | the same card, [16-bit sound over DMA 5](#16-bit-sound-over-dma-5) | `.\dev_sb.ps1 -Card sb16-ct2230 -Game duke3d -Stereo -Dma16` |
 | `dev_sb.ps1` | Sound Blaster 16 CT4170, Plug and Play ([setup](testbed.md#a-plug-and-play-sound-blaster-16-ct4170)) | `.\dev_sb.ps1 -Card sb16-ct4170 -CardOpl` |
 | `dev_scsi.ps1` | the disk on a SCSI card as C: ([more](#a-disk-on-a-scsi-card)) | `.\dev_scsi.ps1 -Format` |
 | `dev_pgus.ps1` | PicoGUS in its other modes ([more](#the-other-parts-of-a-picogus)) | `.\dev_pgus.ps1 adlib -Joy` |
@@ -143,6 +144,20 @@ For an ISA8888 with the small board that pulls the slot's INTA# from the ISA IRQ
 - `card = ne2k` and `generic` are for one card. Other cards may stay fitted if they do not hold their IRQ.
 - If the driver has no interrupt, the log says why. The PicoGUS and the NE2000 are then polled as before, and a `generic` card has no IRQ.
 - When DOSBox-X closes, the log counts the interrupts and how long they took to reach DOS.
+
+### 16-bit sound over DMA 5
+
+**Passed on the M93p on 2026-12-29 with a CT2230 on the backplane:** Duke Nukem 3D in 16-bit stereo at 11 kHz for five minutes, 13 MB over DMA 5, every sound interrupt from the card, clean sound with left and right the right way round. Changing between 8 and 16 bits in one run has only been tested in simulation. A Sound Blaster 16 can ask for its 16-bit sound on a 16-bit DMA channel, the `H5` in `SET BLASTER=A220 I5 D1 H5 T6`. With `dma16 = 5` in `[isa8888]` a game may do that:
+
+```powershell
+.\dev_sb.ps1 -Card sb16-ct2230 -Game duke3d -Stereo -Dma16
+```
+
+- The card plays it over its own DMA 5 when its mixer register 81h takes that channel. The CT2230 does, the Plug and Play cards do not. It must sit in the 16-bit slot or on a backplane with the 16-bit part connected; [`dma16-test`](testbed.md) checks that first.
+- With any other card, or a second one on the same ISA8888, the game still gets its DMA 5 and the card plays the sound over its 8-bit channel. The log says so.
+- The driver runs one channel at a time. When a game changes between 8 and 16 bits, the bridge finishes one channel and arms the other before the start command reaches the card. That takes some 10 ms.
+- When DOSBox-X closes, the card's mixer and the driver's channels are put back. After a crash, run `it8888ctl setup` once.
+- Without `dma16` nothing changes: 16-bit sound goes over DMA 1 (`H1`).
 
 ### A 16-bit NE2000 in an 8-bit slot
 
@@ -345,7 +360,7 @@ Passed on the M93p on 2026-12-27 with a BlueSCSI v2: it made the partition and c
 - A disk with anything in its first 64 KB is not formatted.
 - What DOS writes is on the disk within half a second, and is read back and compared. Close the DOSBox-X window before you switch the disk off.
 - A write that the disk refuses is sent again, up to four times. If it is still refused, nothing more is written, and the script says FAIL. A file copy that stopped there leaves the disk's file table incomplete: start again with a blank image (`fsutil file createnew`, see [the test](testbed.md#a-scsi-card)) and `-Format`.
-- The card's fast mode is tried at every start, 16 bits at a time first. For that the card has to be in the ISA8888's own 16-bit slot, not on the backplane. When `scsi-test` says `FAST MODE: none`, the script leaves it out. If a byte is wrong in it, the rest goes by hand, about four times slower. Linux limits writes on this chip because some of them corrupt longer ones, so writes go out 512 bytes at a time here too. `-Slow` does all of it by hand.
+- The card's fast mode is tried at every start, 16 bits at a time first. For that the card has to be in the ISA8888's own 16-bit slot, or on a backplane whose connector has the 16-bit part. When `scsi-test` says `FAST MODE: none`, the script leaves it out. If a byte is wrong in it, the rest goes by hand, about four times slower. Linux limits writes on this chip because some of them corrupt longer ones, so writes go out 512 bytes at a time here too. `-Slow` does all of it by hand.
 - DOSBox-X waits for the card. A DOS program's interrupts get their time after every 4 KB, so its sound goes on.
 - Sound is DOSBox-X's own Sound Blaster, on Windows' sound output.
 - In DOSBox-X, `ISASCSI /?` has the rest: another disk on the cable, read only, what was read and written.

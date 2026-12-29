@@ -34,7 +34,7 @@ MusicDevice = 3
 FXVolume = 220
 MusicVolume = 200
 NumVoices = 8
-NumChannels = 1
+NumChannels = 2
 NumBits = 16
 MixRate = 11000
 MidiPort = 0x330
@@ -42,7 +42,7 @@ BlasterAddress = 0x220
 BlasterType = 6
 BlasterInterrupt = 5
 BlasterDma8 = 1
-BlasterDma16 = 1
+BlasterDma16 = 5
 BlasterEmu = 0x620
 ReverseStereo = 0
 ; 

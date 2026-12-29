@@ -169,6 +169,15 @@ typedef struct sim {
   /* emulator side */
   uint8_t ram[1 << 20];
   isa8888_dma_state dma;
+  isa8888_dma_state dma5;  /* the guest's channel 5, in words */
+  /* dma16: the card's mixer 81h; its 16-bit sound asks on DMA 5 with bit 5 set */
+  uint8_t mix81;
+  int mix81_ro, ch16_ok;   /* a card that ignores bit 5; the driver allows channel 5 */
+  int ch16_refuse;
+  unsigned v_ch5;          /* channel 5 armed without the driver's leave, or before the card drives its DREQ */
+  unsigned v_odd;          /* a word split */
+  unsigned starts5;
+  uint32_t s_at;           /* played_n at the last Bxh/Cxh */
   unsigned irq_raised;
   int irq_line;
   unsigned log_errors;
@@ -200,8 +209,9 @@ static void sim_gus_advance(sim *s) {
   }
 }
 
+static unsigned sim_want(const sim *s) { return s->s_w16 && (s->mix81 & 0x20) ? 5u : 1u; }
 static int sim_sb_live(const sim *s) {
-  return s->armed && (s->ring_mode || s->pos < s->count);
+  return s->armed && (s->arm_ch == 5u) == (sim_want(s) == 5u) && (s->ring_mode || s->pos < s->count);
 }
 
 static int g_sim_no91;            /* the simulated card ignores 91h (no transfer, no IRQ) */
@@ -229,6 +239,8 @@ static void sim_sb_advance(sim *s) {
       if (s->pos >= s->count)
         s->pos = 0;
       s->pos++;
+      if (s->arm_ch == 5u)
+        s->pos++;
       s->s_req = 0;
     }
     sim_sb_strand(s);
@@ -238,7 +250,7 @@ static void sim_sb_advance(sim *s) {
   bytes = s->s_frac / 1000000000000ull;
   s->s_frac %= 1000000000000ull;
   while (bytes--) {
-    if (!s->armed) { /* DREQ pending, nobody serves it: the card just waits */
+    if (!s->armed || (s->arm_ch == 5u) != (sim_want(s) == 5u)) { /* DREQ pending, nobody serves it: the card just waits */
       s->s_stall_us += 1000000u / s->s_rate;
       continue;
     }
@@ -379,7 +391,7 @@ static int b_port_read(void *c, uint16_t port, uint8_t *val) {
       if (s->s_w16) s->s_irq = 0;
       s->s_ack16++;
     } else if (p == 0x225) {
-      *val = s->mix_dead ? 0xFF : s->mix_idx == 0x82 ? (uint8_t)(s->s_irq ? (s->s_w16 ? 2 : 1) : 0) : 0x00;
+      *val = s->mix_dead ? 0xFF : s->mix_idx == 0x82 ? (uint8_t)(s->s_irq ? (s->s_w16 ? 2 : 1) : 0) : s->mix_idx == 0x81 ? s->mix81 : 0x00;
     } else {
       *val = 0;
     }
@@ -395,7 +407,7 @@ static void sim_sb_cmd(sim *s) {
   case 0x40: s->s_rate = 1000000u / (256u - s->s_args[0]); s->s_sr = 0; break;
   case 0x41: case 0x42: s->s_sr = ((uint32_t)s->s_args[0] << 8) | s->s_args[1]; break;
   case 0xD9: s->s_auto = 0; break;
-  case 0xD5: s->s_playing = 0; break;
+  case 0xD5: s->s_playing = 0; if (s->armed && s->arm_ch == 5u) s->pos += s->pos & 1u; break;
   case 0xD6: s->s_playing = 1; s->s_req = 1; break;
   case 0x48: s->s_block = len; break;
   case 0x14: s->s_left = len; s->s_auto = 0; s->s_playing = 1; s->s_req = 1; break;
@@ -415,6 +427,11 @@ static void sim_sb_cmd(sim *s) {
       int w16 = s->s_cmd < 0xC0, st = (s->s_args[0] & 0x20) != 0;
       uint32_t n = (((uint32_t)s->s_args[1] | ((uint32_t)s->s_args[2] << 8)) + 1u) * (w16 ? 2u : 1u);
       s->s_w16 = w16;
+      s->s_at = s->played_n;
+      if (w16 && s->arm_ch == 5u && s->armed) {
+        s->starts5++;
+        if (s->pos & 1u) s->v_odd++;
+      }
       if (s->s_sr) s->s_rate = s->s_sr * (w16 ? 2u : 1u) * (st ? 2u : 1u);
       s->s_block = n; s->s_left = n; s->s_auto = (s->s_cmd & 0x04) != 0; s->s_playing = 1; s->s_req = 1; s->o_k = 0;
     }
@@ -500,12 +517,18 @@ static int b_port_write(void *c, uint16_t port, uint8_t val) {
       if (sim_sb_live(s))
         s->s_resets_live++;
       s->s_playing = 0;
+      if (s->armed && s->arm_ch == 5u && (s->pos & 1u))
+        s->pos++; /* a word is taken whole */
       s->s_auto = 0;
       s->s_in = 0;
     }
   } else if (s->card == ISA8888_CARD_SB && p == 0x224) {
     s->mix_idx = val;
     s->mix_writes++;
+  } else if (s->card == ISA8888_CARD_SB && p == 0x225 && s->mix_idx == 0x81) {
+    if (s->armed && s->arm_ch == 5u)
+      s->v_ch5++;
+    s->mix81 = s->mix81_ro ? (uint8_t)(val & 0x0F) : val;
   } else if (s->card == ISA8888_CARD_SB && p == 0x22C) {
     s->dsp_writes++;
     if (!s->s_in) {
@@ -624,11 +647,26 @@ static int b_arm(void *c, unsigned ch, uint32_t count, uint64_t deadline) {
 static int b_arm_ring(void *c, unsigned ch, uint32_t count) {
   sim *s = (sim *)c;
   int rc = b_arm(c, ch, count, 0);
+  if (ch == 5u && (s->ch16_ok != 5 || !(s->mix81 & 0x20)))
+    s->v_ch5++;
   if (rc == 0) {
     s->ring_mode = 1;
     s->ring_arms++;
   }
   return rc;
+}
+
+static int b_dma16_open(void *c, unsigned ch, uint32_t len, char *err, size_t errlen) {
+  sim *s = (sim *)c;
+  (void)len;
+  if (s->armed)
+    s->v_ch5++;
+  if (ch && s->ch16_refuse) {
+    snprintf(err, errlen, "refused by the test");
+    return -1;
+  }
+  s->ch16_ok = (int)ch;
+  return 0;
 }
 
 static const char *b_ring_path(void *c) {
@@ -673,14 +711,13 @@ static void b_spin(void *c, uint32_t us) { sim_step((sim *)c, us); }
 /* host */
 static void h_raise(void *c, unsigned irq) { sim *s = (sim *)c; (void)irq; s->irq_raised++; s->irq_line = 1; }
 static void h_lower(void *c, unsigned irq) { (void)irq; ((sim *)c)->irq_line = 0; }
-static int h_dma_get(void *c, unsigned ch, isa8888_dma_state *st) { (void)ch; *st = ((sim *)c)->dma; return 0; }
+static int h_dma_get(void *c, unsigned ch, isa8888_dma_state *st) { *st = ch == 5u ? ((sim *)c)->dma5 : ((sim *)c)->dma; return 0; }
 static void h_dma_set(void *c, unsigned ch, const isa8888_dma_state *st) {
-  sim *s = (sim *)c;
-  (void)ch;
-  s->dma.cur_addr = st->cur_addr;
-  s->dma.cur_count = st->cur_count;
-  s->dma.tc = st->tc;
-  s->dma.masked = st->masked;
+  isa8888_dma_state *d = ch == 5u ? &((sim *)c)->dma5 : &((sim *)c)->dma;
+  d->cur_addr = st->cur_addr;
+  d->cur_count = st->cur_count;
+  d->tc = st->tc;
+  d->masked = st->masked;
 }
 static void h_mem_read(void *c, uint32_t phys, uint8_t *dst, uint32_t n) { memcpy(dst, ((sim *)c)->ram + phys, n); }
 static void h_log(void *c, int level, const char *msg) {
@@ -712,6 +749,7 @@ static int make_was_slow;
 static int make_ring;             /* sb ring = true, backend has ddma_arm_ring */
 static int make_gus_r6;           /* gus read after write */
 static int make_mixrestore;       /* sb mixer restore */
+static int make_d16;              /* dma16 = 5: 1, 2 the card ignores mixer 81h, 3 the driver refuses, 4 no dma16_open */
 static int make_0e;               /* sb mixer 0e restore */
 static int make_async;            /* gus upload background, with a host that has a job thread */
 static int make_steer = -1;       /* sb clock steer: 0/1, -1: g_steer_all */
@@ -768,6 +806,13 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   cfg.gus_watch_ms = make_watch;
   cfg.gus_pio_verify = make_verify;
   cfg.sb_ring = make_ring;
+  if (make_d16)
+    cfg.dma16 = 5;
+  s->mix81 = make_d16 ? 0x02 : 0;
+  s->dma.masked = s->dma5.masked = 1;
+  s->dma5.is16 = 1;
+  s->mix81_ro = make_d16 == 2;
+  s->ch16_refuse = make_d16 == 3;
   cfg.gus_rule6_read = make_gus_r6;
   cfg.sb_mixer_restore = make_mixrestore;
   cfg.sb_clock_steer = make_steer >= 0 ? make_steer : g_steer_all;
@@ -792,6 +837,8 @@ static isa8888_bridge *make(sim *s, int card, const char *ports) {
   if (make_ring) {
     be.ddma_arm_ring = b_arm_ring;
     be.ddma_ring_path = b_ring_path;
+    if (make_d16 && make_d16 != 4)
+      be.dma16_open = b_dma16_open;
   }
   be.now_us = b_now;
   be.sleep_ms = b_sleep;
@@ -2885,6 +2932,169 @@ static void test_sb16(void) {
   sb16_run(1, 1);
 }
 
+/* dma16 = 5 (2026-12-29): a game's 16-bit sound over DMA 5, in the guest and on
+   the card.  Every transfer is compared from its first byte: a split word or
+   a stereo pair out of step shows at once. */
+static void program_5(sim *s, uint32_t phys, uint32_t bytes, int autoinit) {
+  memset(&s->dma5, 0, sizeof(s->dma5));
+  s->dma5.page_base = phys & 0xFE0000u;
+  s->dma5.base_addr = s->dma5.cur_addr = (uint16_t)((phys & 0x1FFFFu) >> 1);
+  s->dma5.base_count = s->dma5.cur_count = (uint16_t)(bytes / 2u - 1u);
+  s->dma5.autoinit = (uint8_t)autoinit;
+  s->dma5.dir = 2;
+  s->dma5.is16 = 1;
+}
+static void d16_start(isa8888_bridge *br, uint8_t cmd, uint8_t mode, uint32_t units) {
+  dsp(br, cmd); dsp(br, mode); dsp(br, (uint8_t)((units - 1u) & 0xFF)); dsp(br, (uint8_t)((units - 1u) >> 8));
+}
+/* ms with ticks; the guest acknowledges each IRQ at ack. */
+static unsigned d16_run(sim *s, isa8888_bridge *br, unsigned ms, uint16_t ack) {
+  unsigned r0 = s->irq_raised, i;
+  for (i = 0; i < ms * 2u; ++i) {
+    sim_step(s, 500);
+    isa8888_tick(br);
+    if (s->irq_line)
+      (void)isa8888_io_read(br, ack);
+  }
+  return s->irq_raised - r0;
+}
+/* bytes of the last start that are not the guest's looping buffer, from its first byte */
+static uint32_t d16_wrong(const sim *s, uint32_t phys, uint32_t len, uint32_t n) {
+  uint32_t k, bad = 0;
+  if (s->played_n < s->s_at + n)
+    return 0xFFFFFFFFu;
+  for (k = 0; k < n; ++k)
+    bad += s->played[s->s_at + k] != s->ram[phys + k % len];
+  return bad;
+}
+static void d16_run_mode(int how, const char *what) {
+  sim *s = (sim *)malloc(sizeof(sim));
+  isa8888_bridge *br;
+  isa8888_stats st;
+  const uint32_t p16 = 0x4E000u, p8 = 0x32000u, len = 16384u; /* 4E000 + 16384 crosses a 64 KB line, inside one 128 KB page */
+  const int real5 = how == 1;
+  uint32_t i, bad;
+  unsigned n;
+  printf("dma16 = 5: %s\n", what);
+  make_ring = 1; make_d16 = how;
+  br = make(s, ISA8888_CARD_SB, "220-22f,388-38b:8788");
+  make_ring = 0; make_d16 = 0;
+  CHECK(br != NULL, "create");
+  s->played_cap = 1 << 22;
+  s->played = (uint8_t *)malloc(s->played_cap);
+  for (i = 0; i < len; ++i) {
+    s->ram[p16 + i] = (uint8_t)((i * 7u) ^ (i >> 8) ^ 0x55u);
+    s->ram[p8 + i] = (uint8_t)(i * 11u + (i >> 7));
+  }
+  dsp(br, 0xE1); /* the first access: mixer 81h is set */
+  CHECK((s->mix81 & 0x20) == (real5 ? 0x20 : 0), "mixer 81h = %02X", s->mix81);
+  dsp(br, 0x41); dsp(br, 0x56); dsp(br, 0x22); /* 22050 */
+
+  /* auto-init, 16-bit stereo */
+  program_5(s, p16, len, 1);
+  d16_start(br, 0xB6, 0x30, 2048); /* 4096 bytes a block */
+  n = d16_run(s, br, 1000, 0x22F);
+  bad = d16_wrong(s, p16, len, 80000);
+  CHECK(bad == 0, "auto-init 16-bit stereo: %u of 80000 bytes wrong", (unsigned)bad);
+  CHECK(n >= 20 && n <= 22, "one IRQ per block (%u, about 21)", n);
+  {
+    uint32_t card = (s->played_n - s->s_at) % len, guest = ((uint32_t)(uint16_t)(s->dma5.cur_addr - s->dma5.base_addr)) * 2u;
+    uint32_t d = (card + len - guest) % len;
+    CHECK(d < 600u || d > len - 600u, "the guest's channel 5 is where the card is (%u, card %u)", (unsigned)guest, (unsigned)card);
+  }
+  CHECK(s->arm_ch == (real5 ? 5u : 1u), "over the card's DMA %u", s->arm_ch);
+
+  /* a reset in the middle, then the same again */
+  isa8888_io_write(br, 0x226, 1); sim_step(s, 20); isa8888_io_write(br, 0x226, 0);
+  d16_run(s, br, 3, 0x22F);
+  dsp(br, 0x41); dsp(br, 0x56); dsp(br, 0x22);
+  program_5(s, p16, len, 1);
+  d16_start(br, 0xB6, 0x30, 2048);
+  d16_run(s, br, 300, 0x22F);
+  {
+    bad = d16_wrong(s, p16, len, 20000);
+    CHECK(bad == 0, "after a reset in the middle: %u of 20000 bytes wrong", (unsigned)bad);
+  }
+  dsp(br, 0xD9);
+  d16_run(s, br, 100, 0x22F);
+
+  /* single cycle, 8 and 16 bits in turn */
+  for (i = 0; i < 6; ++i) {
+    const int w = i != 1 && i != 4;
+    if (w) program_5(s, p16 + 256u * i, 4096, 0); else program_8237(s, p8, 4096, 0);
+    d16_start(br, w ? 0xB0 : 0xC0, w ? 0x10 : 0x00, w ? 2048 : 4096);
+    n = d16_run(s, br, w ? 110 : 200, w ? 0x22F : 0x22E);
+    bad = w ? d16_wrong(s, p16 + 256u * i, 4096, 4096) : d16_wrong(s, p8, 4096, 4096);
+    CHECK(bad == 0, "single %u, %u bits: %u of 4096 bytes wrong", (unsigned)i, w ? 16u : 8u, (unsigned)bad);
+    CHECK(n == 1, "single %u: one IRQ (%u)", (unsigned)i, n);
+    CHECK(w ? (s->dma5.masked && s->dma5.tc) : (s->dma.masked && s->dma.tc), "single %u: the guest's 8237 at its end", (unsigned)i);
+  }
+
+  /* a change while the card plays: 8-bit auto-init, then 16-bit without a stop */
+  program_8237(s, p8, 4096, 1);
+  d16_start(br, 0xC6, 0x00, 2048);
+  d16_run(s, br, 150, 0x22E);
+  s->dma.masked = 1; isa8888_dma_mask_event(br, 1, 1);
+  program_5(s, p16, 8192, 1);
+  d16_start(br, 0xB6, 0x30, 1024);
+  d16_run(s, br, 200, 0x22F);
+  if (real5) {
+    bad = d16_wrong(s, p16, 8192, 12000);
+    CHECK(bad == 0, "16 bits over a running 8-bit transfer: %u of 12000 bytes wrong", (unsigned)bad);
+  }
+  dsp(br, 0xD5); sim_step(s, 300); /* pause, go on */
+  d16_run(s, br, 50, 0x22F);
+  dsp(br, 0xD6);
+  d16_run(s, br, 100, 0x22F);
+  dsp(br, 0xD9);
+  d16_run(s, br, 100, 0x22F);
+
+  /* started with its channel masked: unmasked after 5 ms, heard from its first word */
+  program_5(s, p16, 4096, 1);
+  s->dma5.masked = 1;
+  d16_start(br, 0xB6, 0x10, 2048);
+  d16_run(s, br, 5, 0x22F);
+  s->dma5.masked = 0; isa8888_dma_mask_event(br, 5, 0);
+  d16_run(s, br, 60, 0x22F);
+  {
+    uint32_t k = s->s_at, m = 0;
+    while (k < s->played_n && !(s->played[k] == s->ram[p16] && s->played[k + 1] == s->ram[p16 + 1] && s->played[k + 2] == s->ram[p16 + 2])) ++k;
+    for (i = 0; i < 2000; ++i) m += k + i < s->played_n && s->played[k + i] == s->ram[p16 + i];
+    CHECK(m == 2000 && !((k - s->s_at) & 1u), "masked start: %u of 2000 bytes right from byte %u on", (unsigned)m, (unsigned)(k - s->s_at));
+  }
+  dsp(br, 0xD9);
+  d16_run(s, br, 100, 0x22F);
+
+  /* a game set to H1: only its channel 1 is unmasked */
+  s->dma5.masked = 1;
+  program_8237(s, p8, 8192, 1);
+  d16_start(br, 0xB6, 0x10, 2048);
+  d16_run(s, br, 300, 0x22F);
+  if (real5) {
+    bad = d16_wrong(s, p8, 8192, 12000);
+    CHECK(bad == 0, "the game on H1: %u of 12000 bytes wrong", (unsigned)bad);
+  }
+  isa8888_quiesce(br);
+  isa8888_get_stats(br, &st);
+  printf("  %u 16-bit starts, %u over DMA 5, %u ring changes, %u ring arms\n", st.sb16_w16_starts, st.sb16_ch5_starts, st.sb16_ch_switches, st.sb_ring_arms);
+  CHECK(real5 ? st.sb16_ch5_starts == st.sb16_w16_starts && s->starts5 == st.sb16_w16_starts && st.sb16_ch_switches >= 5u
+              : !st.sb16_ch5_starts && !s->starts5 && st.sb_ring_arms <= 4u, "the card's channel (%u of %u)", s->starts5, st.sb16_w16_starts);
+  CHECK(s->mix81 == 0x02 && !s->ch16_ok, "at exit mixer 81h is back (%02X) and the driver's channel given up", s->mix81);
+  isa8888_destroy(br);
+  settle(s, NULL);
+  r6_police(s);
+  CHECK(!s->v_ch5 && !s->v_odd, "channel 5 only while allowed and driven (%u), no word split (%u)", s->v_ch5, s->v_odd);
+  CHECK(!s->armed && violations(s) == 0 && !s->log_errors, "exit clean (%u violations, strand %u, %u errors)", violations(s), s->v_strand, s->log_errors);
+  free(s->played);
+  free(s);
+}
+static void test_dma16(void) {
+  d16_run_mode(1, "the card on DMA 5");
+  d16_run_mode(2, "a card that ignores mixer 81h: the same over its DMA 1");
+  d16_run_mode(3, "a driver that refuses: over DMA 1");
+  d16_run_mode(4, "a backend without 16-bit DMA: over DMA 1");
+}
+
 static void test_sb_ring_single(void) {
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br;
@@ -4658,6 +4868,7 @@ int main(int argc, char **argv) {
   test_sb_clock_steer();
   test_sb_mixer_0e_restore();
   test_sb16();
+  test_dma16();
   test_sb_ring_events();
   test_sb_ring_refill();
   test_sb_late_mixer();

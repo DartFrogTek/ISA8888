@@ -72,6 +72,11 @@ typedef struct isa8888_config {
   uint16_t base; /* guest base port of the card (0x240 GUS, 0x220 SB) */
   int irq;       /* guest IRQ to raise, -1 = none */
   int dma;       /* guest/real 8-bit DMA channel (1 or 3), -1 = none */
+  int dma16;     /* sb ring, a Sound Blaster 16: 5 = the guest may play 16-bit sound over
+                    DMA 5 (BLASTER H5).  The card plays it over its own DMA 5 when the
+                    backend has dma16_open and the card takes it in mixer 81h (each
+                    change between 8 and 16 bits then finishes the ring and arms it on
+                    the other channel), else over `dma`.  -1 = none */
   int midi_irq;  /* guest IRQ of a MIDI port at 330h/331h in its intelligent mode, -1 (default) = none */
 
   isa8888_port_range ranges[ISA8888_MAX_RANGES];
@@ -295,8 +300,8 @@ typedef struct isa8888_config {
 
 /* Emulated 8237 channel as the core needs to see it (8-bit channels). */
 typedef struct isa8888_dma_state {
-  uint32_t page_base;  /* physical address of the 64 KB page */
-  uint16_t base_addr;
+  uint32_t page_base;  /* physical address of the 64 KB page (is16: 128 KB) */
+  uint16_t base_addr;  /* a 16-bit channel: words, as the registers have it */
   uint16_t cur_addr;
   uint16_t base_count; /* programmed count (bytes - 1) */
   uint16_t cur_count;  /* remaining count (bytes - 1) */
@@ -413,6 +418,10 @@ typedef struct isa8888_backend {
      seconds.  NULL = the ring stays armed until the end, as before. */
   int (*dma_wanted)(void *ctx);
   int (*ring_ready)(void *ctx);
+  /* Optional (cfg.dma16): ddma_arm_ring may be called for 16-bit channel ch,
+     with a ring of ring_len bytes at buffer offset 0 (count stays in bytes).
+     ch 0 = no more; nothing is armed then.  0 = done, else why in err. */
+  int (*dma16_open)(void *ctx, unsigned ch, uint32_t ring_len, char *err, size_t errlen);
 } isa8888_backend;
 
 /* The emulator. */
@@ -518,6 +527,8 @@ typedef struct isa8888_stats {
   uint32_t sb_ring_held;         /* start commands that waited for the ring */
   uint32_t sb_ring_away_ms_max;  /* the longest pause while playing */
   uint32_t sb16_w16_starts;      /* SB16 16-bit (Bxh) transfers started on the session ring */
+  uint32_t sb16_ch5_starts;      /* dma16: ... of them over the card's own DMA 5 */
+  uint32_t sb16_ch_switches;     /* dma16: ring finished and armed on the other channel, or anew after a stop */
   uint32_t sb_irq_merge_held;    /* sb_clock_steer: a block end NOT counted as merged (estimate within a block + late window) */
   uint32_t sb_ring_ddma_late; /* DDMA calls after the session arm other than the exit finish (must stay 0) */
   uint32_t sb_ses_starts;  /* session ring: guest transfers started */
@@ -637,6 +648,8 @@ void isa8888_sb_guest_looks(isa8888_bridge *br);
 /* sb ring: bytes the card runs behind the guest's 8237 view in the current
    auto-init transfer (cfg.sb_lag_us); 0 otherwise. */
 uint32_t isa8888_sb_ring_lag(const isa8888_bridge *br);
+/* The guest's DMA channel of the running (or last) transfer: cfg.dma, or cfg.dma16. */
+unsigned isa8888_sb_guest_dma(const isa8888_bridge *br);
 /* backend=sim with cfg.sb_tap: byte j of the current transfer as the guest's
    emulated 8237 delivered it (read from guest memory when the 8237 view moved
    past it); -1 if j is not recorded (not reached yet, older than 64 KB); -2 if

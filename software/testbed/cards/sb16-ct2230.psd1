@@ -5,7 +5,7 @@
 # MSEL and MPUEN (MIDI at 330h), JYEN (joystick).  The card has no jumpers for IRQ and
 # DMA: it8888ctl setup writes IRQ 5 and DMA 1 to its mixer (80h, 81h) after each power-on
 # (core isa8888_sb16_config) and leaves the 16-bit channel out, so 16-bit sound goes over
-# DMA 1 too (BLASTER H1).  Next to a PicoGUS in GUS mode, which has IRQ 5 and DMA 1, the
+# DMA 1 too (BLASTER H1), unless dev_sb.ps1 has -Dma16 (DMA 5, H5).  Next to a PicoGUS in GUS mode, which has IRQ 5 and DMA 1, the
 # setup gives it IRQ 7 and DMA 3; AsksSetup makes dev_sb.ps1 take over what the setup says.
 @{
     Name        = 'sb16-ct2230'
@@ -55,8 +55,9 @@
     }
     # 2026-12-26: sb-step-test 7 sb16=1 (C6h, DAh) and sb16=2 (B6h, D9h), 10 s each, no
     # late card IRQ; Doom with -CardOpl (41h, C6h, E1h, F2h; 22050 bytes a second)
-    TestedDsp   = @('41','B6','C6','D1','D3','D9','DA','E1','F2')
-    TestedRates = @(22050, 44100)       # bytes a second: 44100 is 16-bit mono at 22050 Hz
+    # 2026-12-29: Duke3D, dev_sb.ps1 -Stereo -Dma16: 16-bit stereo at 11000 Hz over DMA 5 (42h, D0h, D5h new)
+    TestedDsp   = @('41','42','B6','C6','D0','D1','D3','D5','D9','DA','E1','F2')
+    TestedRates = @(22050, 44000, 44100)       # bytes a second: 44100 is 16-bit mono at 22050 Hz
     TestedModes = @('sb16-8bit','sb16-16bit')   # mono by the tool, 8-bit stereo by Doom
     TestedExits = @('card idle')
 }

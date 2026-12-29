@@ -23,6 +23,8 @@ gus = false
 # base    = 220
 # irq     = 5
 # dma     = 1
+# # a Sound Blaster 16 CT2230 in a 16-bit slot: 16-bit sound over its DMA 5 (SET BLASTER=A220 I5 D1 H5 T6)
+# # dma16   = 5
 # # ports default to 220-22f,388-38b:8788 (OPL at real 8788h: 8388h is inside
 # # the IT8888 DDMA registers 8380-83FF, which the bridge refuses to map)
 # # ports = 220-22f,388-38b:8788

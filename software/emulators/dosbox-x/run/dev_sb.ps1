@@ -23,6 +23,8 @@
 #   .\dev_sb.ps1 -Cd -Dir D:\GAMES\QUAKE -Run QUAKE.EXE -Cycles max   # and D: is the disc on the USB
 #                                #   stick in the PicoGUS, with CD music; without -Dir, -Run is a program
 #                                #   on the disc and C: is software\testbed\hdd\cd
+#   .\dev_sb.ps1 -Card sb16-ct2230 -Game duke3d -Stereo -Dma16   # 16-bit sound over the card's DMA 5
+#                                #   (BLASTER H5; the card in the 16-bit slot or a 16-bit backplane)
 #   .\dev_sb.ps1 -Segments       # the older segments (sb ring=false) instead of the session ring
 #   .\dev_sb.ps1 -ArmViaDriver   # session ring armed with the driver's auto-init flag (feature 08h,
 #                                #   isa8888 sb arm via driver=true): UNPROVEN on the card; default
@@ -76,6 +78,7 @@ param(
     [int]$DspLog = 0,       # log the game's first N DSP commands and resets (isa8888 sb dsp log; each line about 3 ms, so keep it small)       # -CardOpl: log the game's first N OPL writes to isa8888.log (slows startup; 0 = none)
     [string]$DoomArgs = "",  # extra Doom arguments, e.g. "-playdemo demo2" or "-warp 1 3"
     [switch]$NoSfx,         # music only, no SB DMA at all: Doom snd_sfxdevice 0 (with -CardOpl), Duke3D FXDevice 13, ROTT FXMode 0
+    [switch]$Dma16,         # an SB16 with a real 16-bit DMA channel in a 16-bit slot (sb16-ct2230): 16-bit sound over DMA 5, BLASTER H5 (isa8888 dma16=5)
     [switch]$Stereo,        # Duke3D/ROTT: SB Pro 2 stereo setup (sb_games.ps1 -Stereo), 11000 Hz a side; for card sbpro-picogus (2026-12-14)
     [int]$Rate = 0,         # the program profile's Rate variable (ST3 -m); 0 = its default (2026-12-14)
     [switch]$Ring,          # accepted for old command lines: the session ring is the default now
@@ -110,10 +113,15 @@ if ($own) {
     }
     $Program = "yours"
 }
+if ($Dma16 -and ($Segments -or $Emulated -or $GusMusic)) { Write-Host "-Dma16: not with -Segments, -Emulated or -GusMusic." -ForegroundColor Red; exit 2 }
 if (-not $Program) { $Program = $Game }
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..\..\..\testbed\testkit.ps1")
 $cardP = Get-TestCard $Card
 if ($cardP.Kind -ne "sb") { Write-Host "dev_sb.ps1 runs Sound Blaster cards; card $Card is '$($cardP.Kind)' (run_test.ps1 picks the runner)." -ForegroundColor Red; exit 2 }
+if ($Dma16) {
+    if ([int]$cardP.SbType -ne 6 -or $Card -like "*picogus*") { Write-Host "-Dma16 needs a Sound Blaster 16 with a 16-bit DMA channel, e.g. -Card sb16-ct2230." -ForegroundColor Red; exit 2 }
+    $cardP.Blaster = $cardP.Blaster -replace '\bH\d+', 'H5'
+}
 $progP = $(if ($own) { @{ Name = 'yours'; Title = $(if ($Run) { ($Run -split ' ')[0] } else { 'your program' }); Devices = @{ sb = @{ ExpectDsp = @() } }; Dosbox = @{}; Cycles = '' } } else { Get-TestProgram $Program })
 if ($Program -ne "doom" -and -not $PSBoundParameters.ContainsKey('Cycles') -and $progP.Cycles) { $Cycles = $progP.Cycles }
 # Other programs: the card's OPL is mapped (emulated OPL with -Emulated).
@@ -129,6 +137,7 @@ if ($Program -ne "doom") {
         # 2026-12-14: on an SB16 card profile (SbType 6) the games are set up as SB16
         # (sb_games.ps1 -Sb16: type 6, 16-bit, 16-bit DMA 1); NOT YET RUN
         if ([int]$cardP.SbType -eq 6) { $gameLevels.Sb16 = [switch]$true }
+        if ($Dma16) { $gameLevels.Dma16 = 5 }
         foreach ($v in $gameLevels.Values) { if ($v -is [int] -and ($v -lt 0 -or $v -gt 255)) { Write-Host "-MusicVol/-SfxVol 0-255 for $Program" -ForegroundColor Red; exit 2 } }
         $MusicVol = 8; $SfxVol = 8; $NoSfx = [switch]$false   # the Doom checks below
     } elseif ($Stereo) {
@@ -255,7 +264,7 @@ if ($Emulated) {
         if ("$($sl | Select-Object -First 1)" -notmatch ', IRQ (\d+), DMA (\d+)' -or $sl -match 'not right for the bridge') { Say "The setup does not say which IRQ and DMA channel this Sound Blaster has. Not started."; Finish }
         $null = "$($sl | Select-Object -First 1)" -match ', IRQ (\d+), DMA (\d+)'
         $cardP.Irq = [int]$Matches[1]; $cardP.Dma = [int]$Matches[2]
-        $cardP.Blaster = $cardP.Blaster -replace '\bI\d+', "I$($cardP.Irq)" -replace '\bD\d+', "D$($cardP.Dma)" -replace '\bH\d+', "H$($cardP.Dma)"
+        $cardP.Blaster = $cardP.Blaster -replace '\bI\d+', "I$($cardP.Irq)" -replace '\bD\d+', "D$($cardP.Dma)" -replace '\bH\d+', "H$(if ($Dma16) { 5 } else { $cardP.Dma })"
     }
     # The card-state marker it8888ctl writes, also written by this script after a
     # card run whose bridge did not reach its ring exit (E_Exit, crash, kill).
@@ -343,7 +352,7 @@ if ($own) {
     if (-not $Dir) { $Dir = Join-Path $t "cd"; if (-not $DryRun) { $null = New-Item -ItemType Directory -Force $Dir }; $first = "d:" } else { $first = "c:" }
     $cmds = @("set BLASTER=$($cardP.Blaster)", "z:", "mount -u c", "mount c `"$Dir`"") + $(if ($Cd) { "imgmount d ISA8888-CD -t iso" }) + @($first) + $(if ($Run) { $Run })
     $tk = [pscustomobject]@{ Program = $progP; Card = $cardP; Native = ''; Commands = @($cmds); What = "C: is $Dir$(if ($Cd) { ', D: is the disc in the PicoGUS' })$(if ($Run) { ", running $Run" })"
-                             Steps = @("in the game's setup choose Sound Blaster at 220h, IRQ $($cardP.Irq), DMA $($cardP.Dma), and AdLib for music. A game that reads BLASTER finds it itself."); Restore = $null; Dosbox = @{}; Cycles = ''; ExpectDsp = @(); Music = 'adlib' }
+                             Steps = @("in the game's setup choose Sound Blaster at 220h, IRQ $($cardP.Irq), DMA $($cardP.Dma)$(if ($Dma16) { ', 16-bit (high) DMA 5, as a Sound Blaster 16' }), and AdLib for music. A game that reads BLASTER finds it itself."); Restore = $null; Dosbox = @{}; Cycles = ''; ExpectDsp = @(); Music = 'adlib' }
 }
 else { $tk = Start-TestProgram -Program $progP -Card $cardP -Tests $t -DryRun:$DryRun -Levels $(if ($gameLevels) { $gameLevels } else { @{} }) -Vars $(if ($Rate) { @{ Rate = [string]$Rate } } else { @{} }) }
 if ($Program -ne "doom") {
@@ -403,6 +412,7 @@ if ($Emulated) {
     if ($Music) { $dbx['sblaster oplmode'] = 'opl2' }
     $brg = [ordered]@{}; foreach ($k in $cardP.Bridge.Keys) { if ($k -notlike 'sb mixer *') { $brg[$k] = $cardP.Bridge[$k] } }
     if ($Segments) { $brg['sb ring'] = 'false' }
+    if ($Dma16) { $brg['dma16'] = '5' }
     if ($ArmViaDriver) { $brg['sb arm via driver'] = 'true' }
     if ($TimeIrq)  { $brg['sb irq from card'] = 'false' }
     # 2026-12-14: index 82h back after a game's mixer access mid-transfer; proven on

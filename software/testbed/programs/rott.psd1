@@ -14,7 +14,7 @@
             Steps     = @('The title and demos play with sound and music.', 'Any key for the menu, Esc backs out, Quit ends the game.')
             ExpectDsp = @('1C', '40', '48', 'D1')
             # SB16 card (SBType 6, 16-bit): GUESS from Duke3D (same Apogee Sound System), NOT YET RUN
-            ExpectDspByCard = @{ 'sb16-picogus' = @('41', 'B6', 'D1') }
+            ExpectDspByCard = @{ 'sb16-picogus' = @('41', 'B6', 'D1'); 'sb16-ct2230' = @('41', 'B6') }
         }
         gus = @{ Native = 'rott' }
     }

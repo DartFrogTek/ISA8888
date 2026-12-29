@@ -431,9 +431,10 @@ static void sim_off_end(void) {
 }
 static int sim_oracle(void *, uint64_t k, uint32_t slot) {
     if (isa.cfg.dma < 0) return -1;
-    DmaChannel *c = GetDMAChannel((uint8_t)isa.cfg.dma);
+    DmaChannel *c = GetDMAChannel((uint8_t)(isa.br ? isa8888_sb_guest_dma(isa.br) : (unsigned)isa.cfg.dma));
     if (c == NULL || c->masked) return -1;
-    const uint64_t len = (uint64_t)c->basecnt + 1u, lag = isa.br ? isa8888_sb_ring_lag(isa.br) : 0u;
+    if (c->DMA16 && !isa.cfg.sb_tap) return -1; /* only the tap knows a 16-bit channel's bytes */
+    const uint64_t len = ((uint64_t)c->basecnt + 1u) << (c->DMA16 ? 1 : 0), lag = isa.br ? isa8888_sb_ring_lag(isa.br) : 0u;
     if (k < lag) return 0x80; /* the lag's silence */
     k -= lag;
     if (!c->autoinit && k >= len) return -1;
@@ -1521,6 +1522,11 @@ static void isa8888_hook_dma(void) {
     if (c == NULL) return; /* 8237 not up yet; the tick retries */
     isa.dma_hooked = true;
     c->Register_Callback(isa8888_dma_callback);
+    if (isa.cfg.dma16 > 0) {
+        c = GetDMAChannel((uint8_t)isa.cfg.dma16);
+        if (c != NULL) c->Register_Callback(isa8888_dma_callback);
+        else LOG_MSG("ISA8888: dma16 = %d: DOSBox-X has no such channel (machine without a second DMA controller)", isa.cfg.dma16);
+    }
 }
 
 /* gus irq poll us: an extra card IRQ status poll every this many us of
@@ -1922,6 +1928,7 @@ static void isa8888_stop(void) {
     if (isa.dma_hooked && isa.cfg.dma >= 0) {
         DmaChannel *c = GetDMAChannel((uint8_t)isa.cfg.dma);
         if (c != NULL) c->Register_Callback(NULL);
+        if (isa.cfg.dma16 > 0 && (c = GetDMAChannel((uint8_t)isa.cfg.dma16)) != NULL) c->Register_Callback(NULL);
     }
     isa.dma_hooked = false;
     if (isagus.dma_hooked) {
@@ -2044,6 +2051,9 @@ static void isa8888_close_bridge(void) {
                     (unsigned)st.sb_ring_arms, (unsigned)st.sb_late_arms, (unsigned)st.sb_ring_writes,
                     (unsigned)st.sb_irq_card, (unsigned)st.sb_mixer_polls, (unsigned)st.sb_irq_timed,
                     (unsigned)st.sb_ring_ddma_late);
+        if (isa.cfg.dma16 > 0)
+            LOG_MSG("ISA8888: SB16 16-bit sound (dma16 = %d): %u transfers started, %u of them over the card's DMA %d; the ring changed or armed anew %u times",
+                    isa.cfg.dma16, (unsigned)st.sb16_w16_starts, (unsigned)st.sb16_ch5_starts, isa.cfg.dma16, (unsigned)st.sb16_ch_switches);
         if (st.sb_ring_arms)
             LOG_MSG("ISA8888: SB card writes while the card was in a transfer: %u by the bridge on its own (must be 0), %u the game's own, %u the bridge's stop at exit; %u mixer polls skipped (the game's mixer index was on the card); %u mixer index restores to 82h (sb mixer restore%s)",
                     (unsigned)st.sb_bridge_writes_dma, (unsigned)st.sb_guest_writes_dma, (unsigned)st.sb_exit_writes_dma,
@@ -2644,6 +2654,7 @@ static void isa8888_start(Section *sec) {
     if (base != 0) isa.cfg.base = (uint16_t)base;
     isa.cfg.irq = section->Get_int("irq");
     isa.cfg.dma = section->Get_int("dma");
+    isa.cfg.dma16 = kind == ISA8888_CARD_SB && section->Get_int("dma16") > 0 ? section->Get_int("dma16") : -1;
     isa.cfg.midi_irq = section->Get_int("midi irq");
     if (isa.cfg.midi_irq == 2) isa.cfg.midi_irq = 9; /* the same line on an AT */
     if (isa.cfg.midi_irq < 3 || isa.cfg.midi_irq > 15) isa.cfg.midi_irq = -1;
@@ -3189,6 +3200,11 @@ void ISA8888_AddConfigSection(void) {
     Pint = secprop->Add_int("dma", Property::Changeable::OnlyAtStart, 1);
     Pint->Set_help("8-bit DMA channel the card is jumpered/configured for: 1 or 3 (-1 = no DMA).\n"
                    "Only a channel the card really drives may be used.");
+
+    Pint = secprop->Add_int("dma16", Property::Changeable::OnlyAtStart, 0);
+    Pint->Set_help("card=sb, a Sound Blaster 16: 5 = a game may play 16-bit sound over DMA 5 (SET BLASTER=... H5).\n"
+                   "The card then uses its own DMA 5 when its mixer takes it (CT2230) and it sits in a 16-bit slot;\n"
+                   "a card that cannot plays it over its 8-bit channel. 0 = off: 16-bit sound over dma (H1).");
 
     Pstring = secprop->Add_string("ports", Property::Changeable::OnlyAtStart, "");
     Pstring->Set_help("Guest ports to pass through, hex, e.g. 220-22f,388-38b:8220.\n"
