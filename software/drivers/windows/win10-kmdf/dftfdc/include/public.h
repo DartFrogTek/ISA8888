@@ -18,7 +18,8 @@
 #define DFTFDC_VERSION_BUILD    16u
 
 #define DFTFDC_DEVICE_TYPE      0x8337u
-#define DFTFDC_IOCTL(_index_)   CTL_CODE(DFTFDC_DEVICE_TYPE, (_index_), METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* a DWORD on every side, also if the device type is ever written without the u */
+#define DFTFDC_IOCTL(_index_)   ((unsigned long)CTL_CODE(DFTFDC_DEVICE_TYPE, (_index_), METHOD_BUFFERED, FILE_ANY_ACCESS))
 
 #define IOCTL_DFTFDC_GET_VERSION      DFTFDC_IOCTL(0x800)
 #define IOCTL_DFTFDC_PROBE_BRIDGE     DFTFDC_IOCTL(0x801)

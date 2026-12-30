@@ -2,7 +2,7 @@
 /*
  * isa8888_ide - an IDE port on an ISA card (a Sound Blaster's, for one) behind the
  * IT8888: which drives are on it, and reading from them.  Hard disks (ATA, LBA or
- * cylinders) and CD drives (ATAPI).  Nothing here writes to a drive's medium.
+ * cylinders) and CD drives (ATAPI).  Only isa8888_ide_write writes to a drive's medium.
  *
  * IDE's registers are bytes, but its data port gives 16 bits at each access and
  * has no other way.  So this needs the 16 data lines of a 16-bit slot, and a
@@ -50,6 +50,8 @@ int isa8888_ide_open(isa8888_ide *s, const isa8888_backend *be, uint16_t cmd, ui
 int isa8888_ide_identify(isa8888_ide *s, int unit, isa8888_ide_drive *d);
 /* `n` sectors (1 to 128) of 512 bytes from a hard disk. */
 int isa8888_ide_read(isa8888_ide *s, int unit, const isa8888_ide_drive *d, uint32_t lba, unsigned n, uint8_t *buf);
+/* ... to a hard disk, and what its own memory holds goes to the medium.  Nothing is compared here. */
+int isa8888_ide_write(isa8888_ide *s, int unit, const isa8888_ide_drive *d, uint32_t lba, unsigned n, const uint8_t *buf);
 /* A command of 12 bytes to an ATAPI drive that gives data or none; one that wants data is an error. */
 int isa8888_ide_packet(isa8888_ide *s, int unit, const uint8_t *cdb, uint8_t *buf, uint32_t len, uint32_t *got);
 

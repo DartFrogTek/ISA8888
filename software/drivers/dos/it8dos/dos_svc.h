@@ -29,5 +29,6 @@ int it8_clock_check(u32 *us);                      /* 4 BIOS ticks in us; 0 = go
 /* dos_cards.c */
 int it8_cmd_cards(int argc, char **argv);          /* setup, cards, test */
 int it8_cmd_mode(int argc, char **argv);           /* another mode for a PicoGUS */
+int it8_cmd_reboot(void);                          /* the PC starts again */
 
 #endif

@@ -18,7 +18,7 @@
    simulated SB is in a DMA transfer is a bridge-originated write during DMA
    (the 23:33 irqtime wedge): the invariant below fails the test on any. */
 static int g_gio, g_exiting;
-static unsigned g_bw_dma, g_gw_dma, g_mix_polls_seen; /* totals over every test */
+static unsigned g_bw_dma, g_gw_dma; /* totals over every test */
 static uint8_t t_io_read(isa8888_bridge *br, uint16_t port) {
   uint8_t v;
   g_gio = 1;
@@ -38,6 +38,7 @@ static void t_destroy(isa8888_bridge *br) { g_exiting = 1; isa8888_destroy(br); 
 #define isa8888_quiesce t_quiesce
 #define isa8888_destroy t_destroy
 
+#include "../backends/sim/isa8888_crt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -727,7 +728,7 @@ static void h_log(void *c, int level, const char *msg) {
     ((sim *)c)->log_trace++;
   if (!strncmp(msg, "SB ring: armed", 14) && strstr(msg, "; arm path: test backend"))
     ((sim *)c)->log_ring_path++;
-  if (getenv("ISA8888_TEST_VERBOSE"))
+  if (isa8888_getenv("ISA8888_TEST_VERBOSE"))
     printf("    [log %d] %s\n", level, msg);
 }
 
@@ -1004,8 +1005,8 @@ static void test_gus(void) {
   s->dma.masked = 0;
   isa8888_dma_mask_event(br, 1, 0);
   CHECK(s->arms == 2 && s->finishes == 2, "armed at unmask");
-  CHECK(s->dram_n == 512 && s->dram[0] == 200 && s->dram[256] == (uint8_t)(200 - 256) &&
-        s->dram[511] == (uint8_t)(200 - 511), "wrapped page copied in order");
+  CHECK(s->dram_n == 512 && s->dram[0] == 200 && s->dram[256] == (200 - 256 + 256) &&
+        s->dram[511] == (200 - 511 + 512), "wrapped page copied in order");
   CHECK(s->irq_raised == 1, "no IRQ when the game did not ask for one");
   isa8888_io_write(br, 0x343, 0x41);
   CHECK(isa8888_io_read(br, 0x345) & 0x40, "polled TC visible");
@@ -1279,7 +1280,7 @@ static void test_gus_async(void) {
   isa8888_tick(br);
   CHECK(s->irq_raised == raised + 1 && s->dma.tc && s->dma.masked, "TC and IRQ at the tick");
   CHECK(s->g_vsel == 5 && s->g_vctrl[5] == 0x03 && s->g_reg == 0x44, "held writes sent in order, selection as the guest left it (%02X)", s->g_reg);
-  CHECK(s->dram_n == 512 && s->dram[0] == 5 && s->dram[511] == (uint8_t)(511 * 13 + 5), "DRAM as at the kick");
+  CHECK(s->dram_n == 512 && s->dram[0] == 5 && s->dram[511] == ((511 * 13 + 5) & 0xFF), "DRAM as at the kick");
   CHECK(isa8888_io_read(br, 0x246) & 0x80, "status shows DMA TC");
   CHECK(guest_sees_tc(br), "41h shows TC");
   CHECK(s->max_tc_gap <= 1000u, "finish within one poll of TC (%u us)", (unsigned)s->max_tc_gap);
@@ -3653,8 +3654,8 @@ static void test_sb_opl(void) {
   v = isa8888_io_read(br, 0x389);
   v &= isa8888_io_read(br, 0x38B);
   isa8888_get_stats(br, &st);
-  CHECK(v == 0xFF && st.port_reads == st0.port_reads + 1, "389h/38Bh reads answered FFh with no card access (card reads %u -> %u)",
-        st0.port_reads, st.port_reads);
+  CHECK(v == 0xFF && st.port_reads == st0.port_reads + 1, "389h/38Bh reads answered FFh with no card access (card reads %llu -> %llu)",
+        (unsigned long long)st0.port_reads, (unsigned long long)st.port_reads);
   isa8888_io_write(br, 0x388, 0x04);
   isa8888_io_write(br, 0x389, 0x80); /* timers off, flags reset */
   isa8888_get_stats(br, &st0);
@@ -3840,7 +3841,7 @@ static void sc_loop_run(uint32_t L, int masked_ms) {
   sim *s = (sim *)malloc(sizeof(sim));
   isa8888_bridge *br;
   isa8888_stats st;
-  const uint32_t phys = 0x4D2D0 & ~0xFu, p_probe = 0x32DA0, n = 65001, chunk = 160;
+  const uint32_t phys = 0x4D2D0 & ~0xFu, p_probe = 0x32DA0, chunk = 160;
   uint32_t i, ms, p0, lap = 0, last_o = 0, w_next, view_bad = 0, tap_bad = 0, tap_n = 0, worst = 0;
   unsigned irq0, starts = 0, k;
   uint64_t t_start = 0, irq_at[4] = {0, 0, 0, 0};
@@ -4120,7 +4121,7 @@ static void st3_restart(st3seq *q) {
   isa8888_io_write(q->br, 0x226, 1); isa8888_io_write(q->br, 0x226, 0); (void)isa8888_io_read(q->br, 0x22A);
   dsp(q->br, 0xD1); dsp(q->br, 0x40); dsp(q->br, 0xCE);
 }
-static void st3_mask(st3seq *q, int m) { q->s->dma.masked = m; isa8888_dma_mask_event(q->br, 1, m ? 1 : 0); }
+static void st3_mask(st3seq *q, uint8_t m) { q->s->dma.masked = m; isa8888_dma_mask_event(q->br, 1, m ? 1 : 0); }
 static void st3_to_irq(st3seq *q) {
   unsigned irq0 = q->s->irq_raised, ms;
   for (ms = 0; ms < 3400 && q->s->irq_raised == irq0; ++ms) st3_ms(q, 1);

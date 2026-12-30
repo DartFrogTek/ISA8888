@@ -274,7 +274,7 @@ static uint8_t sc_read(scsi_card *c, int off)
     uint8_t v = (uint8_t)((c->csr & 0x50) | (c->run ? 0 : 0x80));
     sc_pump(c);
     if (!c->run || (c->dma == 1 ? !c->have : c->have >= 128)) v |= 4;
-    if (c->dma == 2 && (c->end || (c->run && c->have < 128))) v &= (uint8_t)~4;
+    if (c->dma == 2 && (c->end || (c->run && c->have < 128))) v &= 0xFBu;
     return (uint8_t)(v | (c->irq || c->end || (c->early_irq && c->run && c->dma == 1 && c->left <= 1) ? 1 : 0));
   }
   if (off == (c->plain400 ? 1 : 10)) return c->left;

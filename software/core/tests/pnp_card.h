@@ -67,7 +67,7 @@ static void pnp_io(pnp_card *c, int min, int max, int align, int len)
   pnp_byte(c, min & 255); pnp_byte(c, min >> 8); pnp_byte(c, max & 255); pnp_byte(c, max >> 8);
   pnp_byte(c, align); pnp_byte(c, len);
 }
-static void pnp_mem(pnp_card *c)
+static inline void pnp_mem(pnp_card *c)
 {
   int i;
   pnp_byte(c, 0x81); pnp_byte(c, 9); pnp_byte(c, 0);
@@ -83,7 +83,7 @@ static void pnp_end(pnp_card *c)
 }
 /* The Creative ViBRA16C PnP (CTL0070) as its published description has it: the
    CT4170 here is a relative.  Both parts look at 16 address bits. */
-static void pnp_vibra16(pnp_card *c, int all16)
+static inline void pnp_vibra16(pnp_card *c, int all16)
 {
   pnp_begin(c, "CTL0070", 0x0E8C0070u, "Creative ViBRA16C PnP");
   c->all16 = all16;

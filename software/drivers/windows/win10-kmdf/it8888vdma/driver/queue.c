@@ -249,9 +249,11 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
       GET_IN(IT8888_CFG_ACCESS, in);
       GET_OUT(IT8888_CFG_ACCESS, out);
       *out = *in;
+      ULONG v = in->Value;
       status = (in->Reserved & IT8888_CFG_FLAG_RAW)
-                   ? It8888PciReadRaw(ctx, in->Offset, in->Width, &out->Value)
-                   : It8888PciRead(ctx, in->Offset, in->Width, &out->Value);
+                   ? It8888PciReadRaw(ctx, in->Offset, in->Width, &v)
+                   : It8888PciRead(ctx, in->Offset, in->Width, &v);
+      out->Value = v;
       if (NT_SUCCESS(status))
         COMPLETE(sizeof(*out));
       /* Part E: a gate read that answered (armed) ends the pending write, as
@@ -275,7 +277,9 @@ case IOCTL_IT8888_BRIDGE_IOWIN: {
       GET_IN(IT8888_PORT_ACCESS, in);
       GET_OUT(IT8888_PORT_ACCESS, out);
       *out = *in;
-      status = It8888PortRead(ctx, in->Port, in->Width, &out->Value);
+      ULONG v = in->Value;
+      status = It8888PortRead(ctx, in->Port, in->Width, &v);
+      out->Value = v;
       if (NT_SUCCESS(status))
         COMPLETE(sizeof(*out));
       break;
@@ -572,8 +576,9 @@ case IOCTL_IT8888_DDMA_PROBE: {
     }
     case IOCTL_IT8888_DDMA_CLEAR:
     {
-      It8888DdmaClear(ctx);
-      ctx->Abandoned = FALSE;
+      status = It8888DdmaClear(ctx);
+      if (NT_SUCCESS(status))   /* else the channel may still run: its buffer stays */
+        ctx->Abandoned = FALSE;
       break;
     }
     case IOCTL_IT8888_DDMA_FINISH:
@@ -645,7 +650,8 @@ case IOCTL_IT8888_DDMA_PROBE: {
     case IOCTL_IT8888_PANIC_RESET:
     {
       status = It8888PanicReset(ctx);
-      ctx->Abandoned = FALSE;
+      if (NT_SUCCESS(status))
+        ctx->Abandoned = FALSE;
       break;
     }
     case IOCTL_IT8888_CLEAR_ERRORS:

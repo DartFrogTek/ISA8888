@@ -16,9 +16,11 @@ _DATA   segment dword public use32 'DATA'
 _DATA   ends
 _BSS    segment dword public use32 'BSS'
 _BSS    ends
-ZEND    segment para public use32 'BSS'
+STACK   segment para stack use32 'STACK'
+STACK   ends
+ZEND    segment para public use32 'STACK'
 ZEND    ends
-DGROUP  group CONST, CONST2, _DATA, _BSS, ZEND
+DGROUP  group CONST, CONST2, _DATA, _BSS, STACK, ZEND
         extrn core_main_:near, core_crash_:near
 
 _TEXT   segment
@@ -40,7 +42,7 @@ begin:  mov ax, 16
         mov fs, ax
         mov gs, ax
         mov ss, ax
-        mov esp, offset DGROUP:stack + STKSZ
+        mov esp, offset DGROUP:stk + STKSZ
         cld
         mov edi, offset DGROUP:image_data_end
         mov ecx, offset DGROUP:image_end
@@ -144,9 +146,11 @@ _DATA   ends
 _BSS    segment
 image_data_end label dword
 idt     db 256 dup (?)
-stack   db STKSZ dup (?)
 _BSS    ends
+STACK   segment
+stk     db STKSZ dup (?)
+STACK   ends
 ZEND    segment
 image_end label byte
 ZEND    ends
-        end
+        end begin

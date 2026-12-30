@@ -2,6 +2,7 @@
 /* Simulated SB card behind the bridge's backend interface (see the header).
    No driver, no port I/O: everything here is host memory and the clock. */
 #include "isa8888_backend_sim.h"
+#include "isa8888_crt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,7 +102,7 @@ static void wav_open(sim_wav *w, const char *path) {
   memset(w, 0, sizeof(*w));
   if (!path || !*path)
     return;
-  w->f = fopen(path, "wb");
+  w->f = isa8888_fopen(path, "wb");
   if (w->f)
     fwrite(hdr, 1, sizeof(hdr), w->f);
 }

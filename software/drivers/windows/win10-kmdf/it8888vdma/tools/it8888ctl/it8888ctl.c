@@ -36,6 +36,7 @@
 #include "../../../../../../core/cards/isa8888_pgus.c"
 /* 8xxx = the selected card's port block (several cards) */
 #include "card_ports.h"
+#include "../../../../../../core/backends/sim/isa8888_crt.h"
 
 static uint32_t u32(const char *s) { return (uint32_t)strtoul(s, NULL, 0); }
 /* Rule 6 (2026-12-12, boots 17:27-18:30): a config cycle, or any access that
@@ -212,7 +213,7 @@ static HANDLE open_dev(int *rc) {
 #else
   void *h = NULL;
   char err[512], num[16];
-  int r = isa8888_win32_open_card(getenv("IT8888_CARD"), &h, &the_card, err, sizeof(err));
+  int r = isa8888_win32_open_card(isa8888_getenv("IT8888_CARD"), &h, &the_card, err, sizeof(err));
   *rc = r > 0 ? 2 : 1;
   if (r != 0) {
     if (r > 0) fprintf(stderr, "%s\nor give it to it8888ctl: it8888ctl card=<which> <command>. Nothing was sent.\n", err);
@@ -528,7 +529,9 @@ static int cmd_dumpcfg(HANDLE h) {
   for (int off = 0; off < 256; off += 16) {
     printf("%02x: ", off);
     for (int j = 0; j < 16; j += 4) {
-      IT8888_CFG_ACCESS a = {(uint16_t)(off + j), 4, 0, 0};
+      IT8888_CFG_ACCESS a = {0};
+      a.Offset = (uint16_t)(off + j);
+      a.Width = 4;
       DWORD r;
       if (!ioctl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r))
         return 1;
@@ -543,7 +546,9 @@ static int cmd_cfgread(HANDLE h, int ac, char **av) {
     puts("cfgread <off> <width>");
     return 2;
   }
-  IT8888_CFG_ACCESS a = {(uint16_t)u32(av[2]), (uint8_t)u32(av[3]), 0, 0};
+  IT8888_CFG_ACCESS a = {0};
+  a.Offset = (uint16_t)u32(av[2]);
+  a.Width = (uint8_t)u32(av[3]);
   DWORD r;
   cfg_settle(h);
   if (!ioctl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r))
@@ -557,8 +562,10 @@ static int cmd_cfgwrite(HANDLE h, int ac, char **av) {
          "                                          config read after a card access through it times out)");
     return 2;
   }
-  IT8888_CFG_ACCESS a = {(uint16_t)u32(av[2]), (uint8_t)u32(av[3]), 0,
-                         u32(av[4])};
+  IT8888_CFG_ACCESS a = {0};
+  a.Offset = (uint16_t)u32(av[2]);
+  a.Width = (uint8_t)u32(av[3]);
+  a.Value = u32(av[4]);
   DWORD r;
   if (ac > 5) {
     if (strcmp(av[5], "fast")) { fprintf(stderr, "cfgwrite: what is '%s'?\n", av[5]); return 2; }
@@ -609,7 +616,9 @@ static int cmd_in(HANDLE h, int ac, char **av) {
     puts("in <port> <width>");
     return 2;
   }
-  IT8888_PORT_ACCESS a = {(uint16_t)u32(av[2]), (uint8_t)u32(av[3]), 0, 0};
+  IT8888_PORT_ACCESS a = {0};
+  a.Port = (uint16_t)u32(av[2]);
+  a.Width = (uint8_t)u32(av[3]);
   DWORD r;
   if (!ioctl(h, IOCTL_IT8888_PORT_READ, &a, sizeof(a), &a, sizeof(a), &r))
     return 1;
@@ -621,8 +630,10 @@ static int cmd_out(HANDLE h, int ac, char **av) {
     puts("out <port> <width> <value>");
     return 2;
   }
-  IT8888_PORT_ACCESS a = {(uint16_t)u32(av[2]), (uint8_t)u32(av[3]), 0,
-                          u32(av[4])};
+  IT8888_PORT_ACCESS a = {0};
+  a.Port = (uint16_t)u32(av[2]);
+  a.Width = (uint8_t)u32(av[3]);
+  a.Value = u32(av[4]);
   DWORD r;
   if (!ioctl(h, IOCTL_IT8888_PORT_WRITE, &a, sizeof(a), NULL, 0, &r))
     return 1;
@@ -642,7 +653,9 @@ static int cmd_dma_alloc(HANDLE h, int ac, char **av) {
     puts("  flags: 0x1 = below 16 MiB contiguous physical memory");
     return 2;
   }
-  IT8888_DMA_ALLOC_REQUEST in = {u32(av[2]), (ac > 3) ? u32(av[3]) : 0};
+  IT8888_DMA_ALLOC_REQUEST in = {0};
+  in.Size = u32(av[2]);
+  in.Reserved = (ac > 3) ? u32(av[3]) : 0;
   IT8888_DMA_INFO out;
   DWORD r;
   if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &in, sizeof(in), &out, sizeof(out), &r))
@@ -661,7 +674,9 @@ static int cmd_dma_alloc_low(HANDLE h, int ac, char **av) {
     puts("dma-alloc-low <bytes>");
     return 2;
   }
-  IT8888_DMA_ALLOC_REQUEST in = {u32(av[2]), IT8888_DMA_ALLOC_FLAG_BELOW_16M};
+  IT8888_DMA_ALLOC_REQUEST in = {0};
+  in.Size = u32(av[2]);
+  in.Reserved = IT8888_DMA_ALLOC_FLAG_BELOW_16M;
   IT8888_DMA_INFO out;
   DWORD r;
   if (!ioctl(h, IOCTL_IT8888_DMA_ALLOC, &in, sizeof(in), &out, sizeof(out), &r))
@@ -1115,27 +1130,6 @@ static const isa8888_backend *gb(HANDLE h)
     return &be;
 }
 
-static int port_out16_bytes(HANDLE h, uint16_t port, uint16_t value)
-{
-    if (port_out8(h, port, (uint8_t)(value & 0xFFu))) return 1;
-    if (port_out8(h, (uint16_t)(port + 1), (uint8_t)((value >> 8) & 0xFFu))) return 1;
-    return 0;
-}
-
-static int port_in16_bytes(HANDLE h, uint16_t port, uint16_t *value)
-{
-    uint8_t lo = 0, hi = 0;
-    if (port_in8(h, port, &lo)) return 1;
-    if (port_in8(h, (uint16_t)(port + 1), &hi)) return 1;
-    *value = (uint16_t)(lo | ((uint16_t)hi << 8));
-    return 0;
-}
-
-
-
-
-
-
 static int pgus_print_string(HANDLE h, uint16_t ctrl, uint8_t cmd, uint32_t count)
 {
     char s[260];
@@ -1436,7 +1430,7 @@ static int wav_read_info(const char *path, GUS_WAV_INFO *wi)
 
     memset(wi, 0, sizeof(*wi));
 
-    f = fopen(path, "rb");
+    f = isa8888_fopen(path, "rb");
     if (!f) {
         printf("open wav failed: %s\n", path);
         return 1;
@@ -1825,7 +1819,7 @@ static int gus_wav_convert_window_to_xor80_noclamp_fullverify(
         return 1;
     }
 
-    f = fopen(path, "rb");
+    f = isa8888_fopen(path, "rb");
     if (!f) {
         free(buf);
         printf("wav-noclamp: open failed: %s\n", path);
@@ -2332,7 +2326,9 @@ static int cmd_vout(HANDLE h, int ac, char **av) {
     puts("vout <port> <value>");
     return 2;
   }
-  IT8888_8237_PORT_OP op = {(uint16_t)u32(av[2]), (uint8_t)u32(av[3]), 0};
+  IT8888_8237_PORT_OP op = {0};
+  op.Port = (uint16_t)u32(av[2]);
+  op.Value = (uint8_t)u32(av[3]);
   DWORD r;
   return ioctl(h, IOCTL_IT8888_8237_OUT, &op, sizeof(op), NULL, 0, &r) ? 0 : 1;
 }
@@ -2341,7 +2337,8 @@ static int cmd_vin(HANDLE h, int ac, char **av) {
     puts("vin <port>");
     return 2;
   }
-  IT8888_8237_PORT_OP op = {(uint16_t)u32(av[2]), 0, 0};
+  IT8888_8237_PORT_OP op = {0};
+  op.Port = (uint16_t)u32(av[2]);
   DWORD r;
   if (!ioctl(h, IOCTL_IT8888_8237_IN, &op, sizeof(op), &op, sizeof(op), &r))
     return 1;
@@ -2396,9 +2393,12 @@ static int cmd_ddma_arm(HANDLE h, int ac, char **av) {
     puts("ddma-arm <ch> <dir:0/1/2> <buf-off> <count> [flags]");
     return 2;
   }
-  IT8888_DDMA_REQUEST q = {
-      (uint8_t)u32(av[2]), (uint8_t)u32(av[3]), 0,
-      u32(av[4]),          u32(av[5]),          ac > 6 ? u32(av[6]) : 0};
+  IT8888_DDMA_REQUEST q = {0};
+  q.Channel = (uint8_t)u32(av[2]);
+  q.Direction = (uint8_t)u32(av[3]);
+  q.BufferOffset = u32(av[4]);
+  q.Count = u32(av[5]);
+  q.Flags = ac > 6 ? u32(av[6]) : 0;
   IT8888_DDMA_STATUS s;
   DWORD r;
   if (!ioctl(h, IOCTL_IT8888_DDMA_ARM, &q, sizeof(q), &s, sizeof(s), &r))
@@ -2424,7 +2424,8 @@ static int cmd_irq_status(HANDLE h) {
   return 0;
 }
 static int cmd_wait_irq(HANDLE h, int ac, char **av) {
-  IT8888_WAIT_IRQ_REQUEST q = {ac > 2 ? u32(av[2]) : 5000, 0};
+  IT8888_WAIT_IRQ_REQUEST q = {0};
+  q.TimeoutMs = ac > 2 ? u32(av[2]) : 5000;
   DWORD r;
   if (!ioctl(h, IOCTL_IT8888_WAIT_IRQ, &q, sizeof(q), NULL, 0, &r))
     return 1;
@@ -2619,7 +2620,7 @@ static int cmd_gus_ddma_land_low_safe(HANDLE h, int ac, char **av)
     memset(got, 0, sizeof(got));
     if (isa8888_gf1_dram_read(gb(h), base, dram, got, count))
         return 1;
-        uint32_t bad = 0;
+    uint32_t bad = 0;
     uint32_t first_bad = 0xffffffffu;
     uint8_t first_actual = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -2675,7 +2676,7 @@ static int wav_low_load(const char *path, WAV_LOW_INFO *w)
 {
     memset(w, 0, sizeof(*w));
 
-    FILE *f = fopen(path, "rb");
+    FILE *f = isa8888_fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "failed to open wav: %s\n", path);
         return 1;
@@ -3441,7 +3442,7 @@ static int cmd_gus_ddma_wav_stream(HANDLE h, int ac, char **av)
     if (!pcm || !raw) { fprintf(stderr, "out of memory\n"); free(pcm); free(raw); return 1; }
 
     {
-        FILE *f = fopen(path, "rb");
+        FILE *f = isa8888_fopen(path, "rb");
         if (!f) { fprintf(stderr, "cannot open %s\n", path); free(pcm); free(raw); return 1; }
         fseek(f, (long)wi.data_offset, SEEK_SET);
         size_t want = (size_t)out_n * decim * bpf;
@@ -3603,6 +3604,15 @@ static int iot_case(HANDLE h, iot_batch *b, ULONG *vals, int use_batch, const ch
   printf("  %-44s %8.2f us/op  (calls: %u, per-call avg min %.2f max %.2f)\n", name, total / done, calls, cmin, cmax);
   return 0;
 }
+/* one write of a batch, from values known at run time */
+static IT8888_PORT_BATCH_OP iot_opw(uint16_t port, uint8_t width, uint32_t value) {
+  IT8888_PORT_BATCH_OP o = {0};
+  o.Port = port;
+  o.Width = width;
+  o.Flags = IT8888_BATCH_OP_WRITE;
+  o.Value = value;
+  return o;
+}
 static int cmd_io_timing(HANDLE h, int ac, char **av) {
   unsigned n = ac > 2 ? (unsigned)u32(av[2]) : 20000u, pass;
   iot_batch *b = (iot_batch *)calloc(1, sizeof(iot_batch));
@@ -3665,7 +3675,7 @@ static int cmd_io_timing(HANDLE h, int ac, char **av) {
   }
 out:
   {
-    IT8888_PORT_BATCH_OP o = OPW(0x8343, 1, saved_sel);
+    IT8888_PORT_BATCH_OP o = iot_opw(0x8343, 1, saved_sel);
     iot_single(h, &o, NULL);
   }
   printf("register select restored to %02X\n", saved_sel);
@@ -3884,7 +3894,7 @@ static int ddst_reinstalled(HANDLE h, char *msg, size_t msglen) {
   {
     FILETIME pw;
     unsigned bt = 0;
-    const char *tb = getenv("ISA8888_TEST_BOOTTYPE");   /* dry runs only */
+    const char *tb = isa8888_getenv("ISA8888_TEST_BOOTTYPE");   /* dry runs only */
     if (ddst_poweron(&pw, &bt) == 0 && CompareFileTime(&pw, &boot) > 0) boot = pw;
     if (tb) bt = (unsigned)atoi(tb);
     if (bt != 0) {
@@ -3997,7 +4007,7 @@ static int ddst_bisect(HANDLE h, int ac, char **av) {
   if (!setup && !doom && _stricmp(mode, "prep")) { fprintf(stderr, "ddma-step-test 11 setup|prep|doom [force=1] [log=path]\n"); return 2; }
   for (i = 3; i < ac; ++i) {
     if (!strncmp(av[i], "force=", 6)) force = (int)u32(av[i] + 6);
-    else if (!strncmp(av[i], "log=", 4)) strncpy(logpath, av[i] + 4, sizeof(logpath) - 1);
+    else if (!strncmp(av[i], "log=", 4)) snprintf(logpath, sizeof(logpath), "%s", av[i] + 4);
     else if (strchr(av[i], '=')) { fprintf(stderr, "unknown option %s\n", av[i]); return 2; }
   }
   if (!logpath[0]) {
@@ -4255,7 +4265,7 @@ static int ddst_s12(HANDLE h, int ac, char **av) {
   DWORD r;
   for (i = 3; i < ac; ++i) {
     if (!strncmp(av[i], "force=", 6)) force = (int)u32(av[i] + 6);
-    else if (!strncmp(av[i], "log=", 4)) strncpy(logpath, av[i] + 4, sizeof(logpath) - 1);
+    else if (!strncmp(av[i], "log=", 4)) snprintf(logpath, sizeof(logpath), "%s", av[i] + 4);
     else { fprintf(stderr, "ddma-step-test 12 [force=1] [log=path]   (fresh boot, before any setup)\n"); return 2; }
   }
   if (!logpath[0]) {
@@ -4402,7 +4412,7 @@ static int cmd_ddma_step_test(HANDLE h, int ac, char **av) {
     else if (!strncmp(a, "base=", 5)) base = (uint16_t)u32(v);
     else if (!strncmp(a, "force=", 6)) force = (unsigned)u32(v);
     else if (!strncmp(a, "split=", 6)) split = (unsigned)u32(v);
-    else if (!strncmp(a, "log=", 4)) { strncpy(logpath, v, sizeof(logpath) - 1); }
+    else if (!strncmp(a, "log=", 4)) { snprintf(logpath, sizeof(logpath), "%s", v); }
     else if (!strncmp(a, "wait=", 5)) wait_ms = (unsigned)u32(v);
     else if (!strncmp(a, "reads=", 6)) ddreads = (unsigned)u32(v);
     else { fprintf(stderr, "unknown option %s\n", a); return 2; }
@@ -5377,17 +5387,17 @@ static void sbst_emergency(HANDLE h, uint16_t b, unsigned ch, int live) {
 static void sbst_marker_path(char *p, size_t n) {
   char *sl;
   DWORD k = GetModuleFileNameA(NULL, p, (DWORD)n);
-  if (k == 0 || k >= n) { strncpy(p, "sb-card-dirty.txt", n - 1); p[n - 1] = 0; return; }
+  if (k == 0 || k >= n) { snprintf(p, n, "sb-card-dirty.txt"); return; }
   sl = strrchr(p, '\\');
-  if (sl) sl[1] = 0; else p[0] = 0;
-  strncat(p, "sb-card-dirty.txt", n - strlen(p) - 1);
+  if (sl) ++sl; else sl = p;
+  snprintf(sl, n - (size_t)(sl - p), "sb-card-dirty.txt");
 }
 static int sbst_marker_read(char *buf, size_t n) {
   char path[MAX_PATH];
   FILE *f;
   size_t k;
   sbst_marker_path(path, sizeof(path));
-  f = fopen(path, "rb");
+  f = isa8888_fopen(path, "rb");
   if (!f) return 0;
   k = fread(buf, 1, n - 1, f);
   buf[k] = 0;
@@ -5834,7 +5844,7 @@ static int cmd_pgus_check(HANDLE h, int ac, char **av) {
   int a, rc = 1;
   static const char *const mn[8] = {"invalid", "GUS", "AdLib", "MPU", "PSG", "SB", "USB", "NE2000"};
   for (a = 2; a < ac; ++a) {
-    if (!strncmp(av[a], "log=", 4)) strncpy(logpath, av[a] + 4, sizeof(logpath) - 1);
+    if (!strncmp(av[a], "log=", 4)) snprintf(logpath, sizeof(logpath), "%s", av[a] + 4);
     else if (!strncmp(av[a], "ctrl=", 5)) ctrl = (uint16_t)u32(av[a] + 5);
     else { fprintf(stderr, "pgus-check [ctrl=0x81D0|0x85D0] [log=path]\n"); return 2; }
   }
@@ -6114,7 +6124,7 @@ static int cmd_port_cfg_probe(HANDLE h, int ac, char **av) {
     if (!val) { fprintf(stderr, "unknown option %s\n", a); return 2; }
     val++;
     if (!strncmp(a, "write=", 6)) { uint32_t x = u32(val); if (x > 0xFF) { fprintf(stderr, "write value is one byte\n"); return 2; } wv = (uint8_t)x; wr = 1; }
-    else if (!strncmp(a, "log=", 4)) strncpy(logpath, val, sizeof(logpath) - 1);
+    else if (!strncmp(a, "log=", 4)) snprintf(logpath, sizeof(logpath), "%s", val);
     else if (!strncmp(a, "force=", 6)) force = (unsigned)u32(val);
     else if (!strncmp(a, "wait=", 5)) waitms = (unsigned)u32(val);
     else if (!strncmp(a, "repeat=", 7)) repeat = (unsigned)u32(val);
@@ -6644,7 +6654,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
     else if (!strncmp(a, "sb16=", 5)) sb16 = (unsigned)u32(val);
     else if (!strncmp(a, "mixrestore=", 11)) { mixrestore = (unsigned)u32(val); mixrestore_set = 1; }
     else if (!strncmp(a, "oplwin=", 7)) {
-      if (sscanf(val, "%lf-%lf", &winlo, &winhi) != 2 || winlo < 0.0 || winhi <= winlo || winhi > 100.0) { fprintf(stderr, "oplwin=lo-hi in ms after the last card IRQ, e.g. oplwin=3-8\n"); return 2; } }
+      if (isa8888_sscanf(val, "%lf-%lf", &winlo, &winhi) != 2 || winlo < 0.0 || winhi <= winlo || winhi > 100.0) { fprintf(stderr, "oplwin=lo-hi in ms after the last card IRQ, e.g. oplwin=3-8\n"); return 2; } }
     else if (!strncmp(a, "cardoff=", 8)) cardoff = (unsigned)u32(val);
     else if (!strncmp(a, "warm=", 5)) warm = (unsigned)u32(val);
     else if (!strncmp(a, "mixdump=", 8)) mixdump = (unsigned)u32(val);
@@ -6652,13 +6662,13 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       const char *q = val;
       while (*q) {
         unsigned rr, vv; int n = 0;
-        if (mixset_n >= 16 || sscanf(q, "%x:%x%n", &rr, &vv, &n) != 2 || rr > 0xFF || vv > 0xFF) { fprintf(stderr, "mixset=RR:VV[,RR:VV...] in hex, at most 16, e.g. mixset=22:FF,04:AA\n"); return 2; }
+        if (mixset_n >= 16 || isa8888_sscanf(q, "%x:%x%n", &rr, &vv, &n) != 2 || rr > 0xFF || vv > 0xFF) { fprintf(stderr, "mixset=RR:VV[,RR:VV...] in hex, at most 16, e.g. mixset=22:FF,04:AA\n"); return 2; }
         if (rr == 0x80 || rr == 0x81 || rr == 0x82) { fprintf(stderr, "mixset: %02X is the card's IRQ/DMA select or IRQ status: not written by this tool\n", rr); return 2; }
         mixset_r[mixset_n] = (uint8_t)rr; mixset_v[mixset_n] = (uint8_t)vv; mixset_n++;
         q += n; if (*q == ',') q++; else if (*q) { fprintf(stderr, "mixset=RR:VV[,RR:VV...]\n"); return 2; }
       }
     }
-    else if (!strncmp(a, "log=", 4)) strncpy(logpath, val, sizeof(logpath) - 1);
+    else if (!strncmp(a, "log=", 4)) snprintf(logpath, sizeof(logpath), "%s", val);
     else { fprintf(stderr, "unknown option %s\n", a); return 2; }
   }
   /* Refuse what is known to freeze or makes no sense. */
@@ -6940,7 +6950,7 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
       {0x3C, 0x06, "SB16 output switches"},
       {0x80, 0xF2, "IRQ select (IRQ 5)"}, {0x81, 0x02, "DMA select (DMA 1)"}, {0x82, 0x70, "IRQ status (no IRQ pending)"},
     };
-    unsigned i, k, odd = 0;
+    unsigned reg, k, odd = 0;
     uint8_t mv = 0;
     for (k = 0; k < mixset_n && !rc; ++k) {
       ddst_say("mixset: %04X = %02X, %04X = %02X, read %04X", (unsigned)(b + 4), mixset_r[k], (unsigned)(b + 5), mixset_v[k], (unsigned)(b + 5));
@@ -6949,10 +6959,10 @@ static int cmd_sb_step_test(HANDLE h, int ac, char **av) {
     }
     if (!rc && mixdump) {
       ddst_say("mixer dump (PicoGUS v4.1.1 values after a mixer reset in brackets; the bridge writes 26h=FF and 04h=AA at a DOSBox-X start, which gives 34/35=F8 and 32/33=A8):");
-      for (i = 0; i < sizeof(mx) / sizeof(mx[0]) && !rc; ++i) {
-        if (sbst_out(h, (uint16_t)(b + 4), mx[i].r) || sbst_in(h, (uint16_t)(b + 5), &mv)) { rc = 1; break; }
-        ddst_say("  mixer %02Xh = %02X  [%02X]%s  %s", mx[i].r, mv, mx[i].def, mv == mx[i].def ? "   " : " * ", mx[i].what);
-        if (mv != mx[i].def) odd++;
+      for (reg = 0; reg < sizeof(mx) / sizeof(mx[0]) && !rc; ++reg) {
+        if (sbst_out(h, (uint16_t)(b + 4), mx[reg].r) || sbst_in(h, (uint16_t)(b + 5), &mv)) { rc = 1; break; }
+        ddst_say("  mixer %02Xh = %02X  [%02X]%s  %s", mx[reg].r, mv, mx[reg].def, mv == mx[reg].def ? "   " : " * ", mx[reg].what);
+        if (mv != mx[reg].def) odd++;
       }
       if (!rc) {
         ddst_say("mixer dump: %u of %u registers differ from the reset values (marked *)", odd, (unsigned)(sizeof(mx) / sizeof(mx[0])));
@@ -8650,7 +8660,7 @@ static int alias_auto(HANDLE h, int verbose) {
   uint32_t cur = 0x8000;
   long pick;
   int have = alias_get(h, &cur);
-  const char *env = getenv("IT8888_ALIAS");
+  const char *env = isa8888_getenv("IT8888_ALIAS");
   if (env && *env) {
     uint32_t want = u32(env);
     if (!ISA8888_ALIAS_VALID(want)) { fprintf(stderr, "IT8888_ALIAS=%s is not a 4 KB block in 1000-F000\n", env); return -1; }
@@ -8824,7 +8834,7 @@ static int cmd_bridge_reset(HANDLE h, int ac, char **av) {
   bp_log_open("bridge-reset", logpath, sizeof(logpath));
   if (!pc_dump(h, nd[n - 1].bus, nd[n - 1].dev, nd[n - 1].fn, p)) { PC_SAY("cannot read the bridge"); bp_log_close(logpath); return 1; }
   bc = (uint16_t)(p[0x3E] | (p[0x3F] << 8));
-  bc &= (uint16_t)~0x0400u;   /* bit 10 is write-1-to-clear */
+  bc &= 0xFBFFu;   /* bit 10 is write-1-to-clear */
   PC_SAY("%u:%u.%u %04X:%04X %s: bridge control %04X; secondary bus reset on", nd[n - 1].bus, nd[n - 1].dev, nd[n - 1].fn,
          nd[n - 1].vendor, nd[n - 1].device, isa8888_path_name(&nd[n - 1]), bc);
   if (!bp_cfgw(h, &nd[n - 1], 0x3E, 2, (uint32_t)(bc | 0x0040u))) { bp_log_close(logpath); return 1; }
@@ -9290,17 +9300,21 @@ static void su_print_pnp(const isa8888_pnp *p) {
     if (p->part[k].state == ISA8888_PNP_REFUSED)
       puts("PNP: a card did not keep what was written: please keep these lines, they are what is needed to look into it");
 }
+static void su_add(char *list, size_t room, const char *what) {
+  const size_t n = strlen(list);
+  snprintf(list + n, room - n, " %s", what);
+}
 static void su_print_cards(const isa8888_found *f) {
   static const char *const vk[] = {"", "VGA", "CGA, Tandy or EGA type", "MDA or Hercules type"};
   char list[80] = "";
   int i;
-  if (f->fdc) { printf("floppy controller: answers at 3F0h (status %02X)\n", f->fdc_msr); strcat(list, " fdc"); }
+  if (f->fdc) { printf("floppy controller: answers at 3F0h (status %02X)\n", f->fdc_msr); su_add(list, sizeof(list), "fdc"); }
   if (f->pgus) {
     unsigned now = isa8888_pgus_mode_now(f->pgus_fw, f->pgus_mode);
     printf("PicoGUS: %s, protocol %u, %s mode\n", f->pgus_fw, f->pgus_protocol, isa8888_pgus_mode_name(now));
     if (now != f->pgus_mode) printf("PicoGUS: %s mode is saved in it, from the next power-off on\n", isa8888_pgus_mode_name(f->pgus_mode));
   }
-  if (f->gus) { printf("Gravis Ultrasound: answers at 240h (status %02X)\n", f->gus_status); strcat(list, " gus"); }
+  if (f->gus) { printf("Gravis Ultrasound: answers at 240h (status %02X)\n", f->gus_status); su_add(list, sizeof(list), "gus"); }
   if (f->sb) {
     printf("Sound Blaster: answers at 220h, DSP %u.%02u", f->sb_major, f->sb_minor);
     if (f->sb_irq) printf(", IRQ %u", f->sb_irq);
@@ -9311,15 +9325,15 @@ static void su_print_cards(const isa8888_found *f) {
     if (f->gus && f->sb_dma == 3 && f->sb_irq != 5)
       puts("NOTE: a Gravis Ultrasound and a Sound Blaster: the GUS has IRQ 5 and DMA 1, the Sound Blaster has the ones above");
     else if (f->gus) puts("NOTE: a Gravis Ultrasound and a Sound Blaster answer, and both may have IRQ 5 or DMA 1: take one out before you play sound");
-    strcat(list, " sb");
+    su_add(list, sizeof(list), "sb");
   }
-  if (f->ne2k) { printf("NE2000: answers at 300h (command register %02X)\n", f->ne2k_cr); strcat(list, " ne2k"); }
-  if (f->picomem) { puts("PicoMEM: answers at 2A0h"); strcat(list, " picomem"); }
-  if (f->pgfx) { printf("PicoGFX: answers at 2A0h (version %u)\n", f->pgfx_ver); strcat(list, " picogfx"); }
+  if (f->ne2k) { printf("NE2000: answers at 300h (command register %02X)\n", f->ne2k_cr); su_add(list, sizeof(list), "ne2k"); }
+  if (f->picomem) { puts("PicoMEM: answers at 2A0h"); su_add(list, sizeof(list), "picomem"); }
+  if (f->pgfx) { printf("PicoGFX: answers at 2A0h (version %u)\n", f->pgfx_ver); su_add(list, sizeof(list), "picogfx"); }
   if (f->video) {
     printf("video card: %s%s%s\n", vk[f->video & 3], f->video_woken ? ", switched on now" : "",
            f->video_bios ? ", BIOS at C0000" : ", no BIOS at C0000");
-    strcat(list, " video");
+    su_add(list, sizeof(list), "video");
   }
   for (i = 0; i < f->n_areas; ++i) {
     if (f->area[i].kind == ISA8888_MEM_EMPTY) continue;
@@ -10716,7 +10730,7 @@ static void md_put32(uint8_t *p, uint32_t v) {
 /* n 16-bit samples */
 static int md_wav(const char *name, const int8_t *pcm, uint32_t n) {
   uint8_t w[44] = {'R','I','F','F',0,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,2,0,16,0,'d','a','t','a'};
-  FILE *f = fopen(name, "wb");
+  FILE *f = isa8888_fopen(name, "wb");
   const uint32_t len = n * 2;
   int ok;
   if (!f) return 0;
@@ -10738,7 +10752,7 @@ static int cmd_modem_sound(HANDLE h, int ac, char **av) {
   long got = 0;
   int k, ok, beep = 0, played = 0, pcm_ok = 0, bad = ac > 4, prio;
   int8_t *pcm, *out;
-  uint64_t t;
+  uint64_t t = 0;
   for (k = 2; k < ac && !bad; ++k) {
     uint32_t v = u32(av[k]);
     if (v >= 1 && v <= 30) sec = v;
@@ -10909,7 +10923,7 @@ static int cmd_mem_read(HANDLE h, int ac, char **av) {
   }
   ctl_core_close(&be);
   if (!rc && out) {
-    FILE *f = fopen(out, "wb");
+    FILE *f = isa8888_fopen(out, "wb");
     size_t w = f ? fwrite(b, 1, n, f) : 0;
     if (f && fclose(f) != 0) w = 0;
     if (w != n) { fprintf(stderr, "could not write %s\n", out); rc = 1; }
@@ -11029,9 +11043,10 @@ static int fr_stim(HANDLE h, int s) {
                            out, (DWORD)(100 * sizeof(ULONG)), &r, NULL); }
   case 6: {
     for (i = 0; i < 32; ++i) {
-      const IT8888_PORT_BATCH_OP o[] = { OPW(0x8342, 1, i), OPW(0x8343, 1, 0x00), OPW(0x8345, 1, 0x03),
+      IT8888_PORT_BATCH_OP o[] = { OPW(0x8342, 1, 0), OPW(0x8343, 1, 0x00), OPW(0x8345, 1, 0x03),
                                          OPW(0x8343, 1, 0x0D), OPW(0x8345, 1, 0x03) };
       unsigned k;
+      o[0].Value = i;
       for (k = 0; k < 5; ++k) if (!iot_single(h, &o[k], NULL)) return 0;
     }
     { IT8888_PORT_BATCH_OP a = OPW(0x8343, 1, 0x4C), b2 = OPW(0x8345, 1, 0x00);
@@ -11147,7 +11162,7 @@ static int f2_rd8246(HANDLE h, ULONG *v) {
   return 1;
 }
 static int f2_wr(HANDLE h, uint16_t port, uint8_t w, uint32_t v) {
-  IT8888_PORT_BATCH_OP o = OPW(port, w, v);
+  IT8888_PORT_BATCH_OP o = iot_opw(port, w, v);
   if (!iot_single(h, &o, NULL)) { PC_SAY("write %04X failed (error %lu); stopping", port, GetLastError()); return 0; }
   return 1;
 }
@@ -11716,7 +11731,7 @@ static int cmd_aspm(HANDLE h, int ac, char **av) {
   int i, wr;
   for (i = 3; i < ac; ++i) {
     if (_strnicmp(av[i], "rp=", 3) == 0) {
-      if (sscanf(av[i] + 3, "%u:%u.%u", &rb, &rd, &rf) != 3 || rb > 255 || rd > 31 || rf > 7) {
+      if (isa8888_sscanf(av[i] + 3, "%u:%u.%u", &rb, &rd, &rf) != 3 || rb > 255 || rd > 31 || rf > 7) {
         fprintf(stderr, "rp= wants B:D.F, e.g. rp=0:28.3\n"); return 2; }
       rp_given = 1;
     } else {
@@ -11819,7 +11834,7 @@ static int cmd_ddma_precheck(HANDLE h, int ac, char **av) {
   unsigned rb = 0, rd = 28, rf = 3;
   char label[40] = "", logpath[MAX_PATH];
   int i;
-  pc_win wr, wb;
+  pc_win wr, wb = {0};   /* wb: read only after a bridge was found */
   uint16_t crp = 0, cbr = 0, cit = 0;
   const char *bn = "IT8893";
   SYSTEMTIME st;
@@ -11835,40 +11850,40 @@ static int cmd_ddma_precheck(HANDLE h, int ac, char **av) {
     first4 = (ac > 4 && isdigit((unsigned char)av[4][0])) ? (unsigned)strtoul(av[4], NULL, 0) : 3;
     if (first4 < 1) first4 = 1;
     if (first4 > 20) first4 = 20;
-    strcpy(label, "first-read4");
+    snprintf(label, sizeof(label), "%s", "first-read4");
     i = (ac > 4 && isdigit((unsigned char)av[4][0])) ? 5 : 4;
   }
   else if (ac > 2 && !strcmp(av[2], "first-read3")) {
     first3 = (ac > 3 && isdigit((unsigned char)av[3][0])) ? (unsigned)strtoul(av[3], NULL, 0) : 3;
     if (first3 < 1) first3 = 1;
     if (first3 > 20) first3 = 20;
-    strcpy(label, "first-read3");
+    snprintf(label, sizeof(label), "%s", "first-read3");
     i = (ac > 3 && isdigit((unsigned char)av[3][0])) ? 4 : 3;
   }
   else if (ac > 2 && !strcmp(av[2], "first-read2")) {
     first2 = (ac > 3 && isdigit((unsigned char)av[3][0])) ? (unsigned)strtoul(av[3], NULL, 0) : 3;
     if (first2 < 1) first2 = 1;
     if (first2 > 20) first2 = 20;
-    strcpy(label, "first-read2");
+    snprintf(label, sizeof(label), "%s", "first-read2");
     i = (ac > 3 && isdigit((unsigned char)av[3][0])) ? 4 : 3;
   }
   else if (ac > 2 && !strcmp(av[2], "first-read")) {
     first = (ac > 3 && isdigit((unsigned char)av[3][0])) ? (unsigned)strtoul(av[3], NULL, 0) : 5;
     if (first < 1) first = 1;
     if (first > 50) first = 50;
-    strcpy(label, "first-read");
+    snprintf(label, sizeof(label), "%s", "first-read");
     i = (ac > 3 && isdigit((unsigned char)av[3][0])) ? 4 : 3;
   }
   else if (ac > 2 && !strcmp(av[2], "watch")) {
     watch = (ac > 3) ? (unsigned)strtoul(av[3], NULL, 0) : 60;
     if (watch < 1) watch = 1;
     if (watch > 3600) watch = 3600;
-    strcpy(label, "watch");
+    snprintf(label, sizeof(label), "%s", "watch");
     i = (ac > 3) ? 4 : 3;
   }
   for (; i < ac; ++i) {
     if (_strnicmp(av[i], "rp=", 3) == 0) {
-      if (sscanf(av[i] + 3, "%u:%u.%u", &rb, &rd, &rf) != 3 || rb > 255 || rd > 31 || rf > 7) {
+      if (isa8888_sscanf(av[i] + 3, "%u:%u.%u", &rb, &rd, &rf) != 3 || rb > 255 || rd > 31 || rf > 7) {
         fprintf(stderr, "rp= wants B:D.F, e.g. rp=0:28.3\n"); return 2; }
       rp_given = 1;
     } else if (!strcmp(av[i], "help") || !strcmp(av[i], "-h")) {
@@ -12205,9 +12220,9 @@ static const char *fdc_code_name(int rc) {
 #define FDC_POWER_OFF "a slow or refused access: power off at the wall for 30 s before anything else"
 
 static int fdc_common_arg(const char *a, char *geo, size_t geolen, unsigned *base, char *logpath, int *force) {
-  if (!strncmp(a, "geom=", 5)) { strncpy(geo, a + 5, geolen - 1); return 1; }
+  if (!strncmp(a, "geom=", 5)) { snprintf(geo, geolen, "%s", a + 5); return 1; }
   if (!strncmp(a, "base=", 5)) { *base = u32(a + 5); return 1; }
-  if (!strncmp(a, "log=", 4)) { strncpy(logpath, a + 4, MAX_PATH - 1); return 1; }
+  if (!strncmp(a, "log=", 4)) { snprintf(logpath, MAX_PATH, "%s", a + 4); return 1; }
   if (!strncmp(a, "force=", 6)) { *force = (int)u32(a + 6); return 1; }
   return 0;
 }
@@ -12221,8 +12236,8 @@ static int cmd_fdc_read(HANDLE h, int ac, char **av) {
   fdc_run r;
   for (a = 2; a < ac; ++a) {
     if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
-    if (!strncmp(av[a], "chs=", 4)) { if (sscanf(av[a] + 4, "%u:%u:%u", &c, &hd, &s) != 3) { fprintf(stderr, "chs=C:H:S\n"); return 2; } have_chs = 1; }
-    else if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
+    if (!strncmp(av[a], "chs=", 4)) { if (isa8888_sscanf(av[a] + 4, "%u:%u:%u", &c, &hd, &s) != 3) { fprintf(stderr, "chs=C:H:S\n"); return 2; } have_chs = 1; }
+    else if (!strncmp(av[a], "out=", 4)) snprintf(outpath, sizeof(outpath), "%s", av[a] + 4);
     else if (!strncmp(av[a], "retries=", 8)) retries = u32(av[a] + 8);
     else if (isdigit((unsigned char)av[a][0])) lba = u32(av[a]);
     else {
@@ -12264,7 +12279,7 @@ static int cmd_fdc_read(HANDLE h, int ac, char **av) {
       ddst_say("%s", line);
     }
     if (outpath[0]) {
-      FILE *f = fopen(outpath, "wb");
+      FILE *f = isa8888_fopen(outpath, "wb");
       if (f) { fwrite(sec, 1, 512, f); fclose(f); }
       ddst_say("%s %s", f ? "wrote" : "could not write", outpath);
     }
@@ -12297,7 +12312,7 @@ static int cmd_fdc_image(HANDLE h, int ac, char **av) {
   memset(&r, 0, sizeof(r));
   for (a = 2; a < ac; ++a) {
     if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
-    if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
+    if (!strncmp(av[a], "out=", 4)) snprintf(outpath, sizeof(outpath), "%s", av[a] + 4);
     else if (!strncmp(av[a], "start=", 6)) start = u32(av[a] + 6);
     else if (!strncmp(av[a], "count=", 6)) count = u32(av[a] + 6);
     else if (!strncmp(av[a], "retries=", 8)) retries = u32(av[a] + 8);
@@ -12394,7 +12409,7 @@ static int cmd_fdc_image(HANDLE h, int ac, char **av) {
   }
   SetConsoleCtrlHandler(fdc_ctrl, FALSE);
   {
-    FILE *f = fopen(outpath, "wb");
+    FILE *f = isa8888_fopen(outpath, "wb");
     size_t want = (size_t)(stopped ? (lba - start) : count) * 512;
     if (f) { fwrite(img, 1, want, f); fclose(f); }
     ddst_say("image: %s %s (%u bytes)", f ? "wrote" : "could not write", outpath, (unsigned)want);
@@ -12427,7 +12442,7 @@ static int cmd_fdc_gus_image(HANDLE h, int ac, char **av) {
   isa8888_fdcgus_opts o;
   isa8888_fdcgus_result res;
   const isa8888_fdc_geometry *g;
-  unsigned base = 0x87F0, gus = 0x8240, i, tr = 0, ok = 0, bad = 0, sh = 0, up = 0, ub = 0, gr = 0, gb_ = 0, slow = 0;
+  unsigned base = 0x87F0, gus = 0x8240, i, ok = 0, bad = 0, sh = 0, up = 0, ub = 0, gr = 0, gb_ = 0, slow = 0;
   int force = 0, a, rc = 1, k;
   uint8_t *img = NULL;
   char logpath[MAX_PATH] = "", outpath[MAX_PATH] = "", geo[16] = "360k", err[400];
@@ -12438,11 +12453,11 @@ static int cmd_fdc_gus_image(HANDLE h, int ac, char **av) {
   o.pace[1] = 50; o.pace[2] = 10; o.pace[3] = 3;
   for (a = 2; a < ac; ++a) {
     if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
-    if (!strncmp(av[a], "out=", 4)) strncpy(outpath, av[a] + 4, sizeof(outpath) - 1);
+    if (!strncmp(av[a], "out=", 4)) snprintf(outpath, sizeof(outpath), "%s", av[a] + 4);
     else if (!strncmp(av[a], "gus=", 4)) gus = u32(av[a] + 4);
     else if (!strncmp(av[a], "bytes=", 6)) o.upload_bytes = u32(av[a] + 6);
     else if (!strncmp(av[a], "retries=", 8)) o.retries = u32(av[a] + 8);
-    else if (!strncmp(av[a], "pace=", 5) && sscanf(av[a] + 5, "%u,%u,%u,%u", &o.pace[0], &o.pace[1], &o.pace[2], &o.pace[3]) == 4) { }
+    else if (!strncmp(av[a], "pace=", 5) && isa8888_sscanf(av[a] + 5, "%u,%u,%u,%u", &o.pace[0], &o.pace[1], &o.pace[2], &o.pace[3]) == 4) { }
     else {
       fprintf(stderr, "fdc-gus-image [out=disk.img] [geom=360k|360k-250|320k|320k-250|1200k] [pace=0,50,10,3] [bytes=512] [retries=5] [base=0x87F0] [gus=0x8240] [log=path]\n"
                       "  a floppy controller and a PicoGUS (GUS mode) on ONE ISA8888: reads the whole disk (DMA channel 2) and, after each\n"
@@ -12500,11 +12515,11 @@ static int cmd_fdc_gus_image(HANDLE h, int ac, char **av) {
     if (!p->tracks && !p->groups && !p->sectors_ok && !p->sectors_bad) continue;
     ddst_say("part %u (PicoGUS every %u ms): %u tracks, %u sectors good, %u bad, %u tracks not whole at first; %u uploads, %u bad; %u port checks during floppy DMA, %u bad, slowest access %u us",
              i + 1, o.pace[i], p->tracks, p->sectors_ok, p->sectors_bad, p->short_tracks, p->uploads, p->upload_bad, p->groups, p->group_bad, p->slowest_us);
-    tr += p->tracks; ok += p->sectors_ok; bad += p->sectors_bad; sh += p->short_tracks; up += p->uploads; ub += p->upload_bad; gr += p->groups; gb_ += p->group_bad;
+    ok += p->sectors_ok; bad += p->sectors_bad; sh += p->short_tracks; up += p->uploads; ub += p->upload_bad; gr += p->groups; gb_ += p->group_bad;
     if (p->slowest_us > slow) slow = p->slowest_us;
   }
   if (k != 2) {
-    FILE *f = fopen(outpath, "wb");
+    FILE *f = isa8888_fopen(outpath, "wb");
     size_t want = (size_t)res.sectors * 512, put = f ? fwrite(img, 1, want, f) : 0;
     if (f) fclose(f);
     ddst_say("image: %s %s (%u bytes)", put == want ? "wrote" : "could not write", outpath, (unsigned)want);
@@ -12619,7 +12634,7 @@ static int cmd_fdc_write_image(HANDLE h, int ac, char **av) {
   memset(&r, 0, sizeof(r));
   for (a = 2; a < ac; ++a) {
     if (fdc_common_arg(av[a], geo, sizeof(geo), &base, logpath, &force)) continue;
-    if (!strncmp(av[a], "in=", 3)) strncpy(inpath, av[a] + 3, sizeof(inpath) - 1);
+    if (!strncmp(av[a], "in=", 3)) snprintf(inpath, sizeof(inpath), "%s", av[a] + 3);
     else if (!strcmp(av[a], "wipe=yes")) wipe = 1;
     else if (!strncmp(av[a], "format=", 7)) dofmt = u32(av[a] + 7) ? 1u : 0u;
     else if (!strncmp(av[a], "verify=", 7)) verify = u32(av[a] + 7) ? 1u : 0u;
@@ -12636,13 +12651,13 @@ static int cmd_fdc_write_image(HANDLE h, int ac, char **av) {
     }
   }
   if (!wipe || !inpath[0]) { fprintf(stderr, "fdc-write-image: refusing: it overwrites the disk. Give in=<image> and wipe=yes.\n"); return 2; }
-  fi = fopen(inpath, "rb");
+  fi = isa8888_fopen(inpath, "rb");
   if (!fi) { fprintf(stderr, "cannot open %s\n", inpath); return 2; }
   _fseeki64(fi, 0, SEEK_END); isz = _ftelli64(fi); _fseeki64(fi, 0, SEEK_SET);
   if (!strcmp(geo, "auto")) {
-    if (isz == 368640) strcpy(geo, "360k");
-    else if (isz == 327680) strcpy(geo, "320k");
-    else if (isz == 1228800) strcpy(geo, "1200k");
+    if (isz == 368640) snprintf(geo, sizeof(geo), "%s", "360k");
+    else if (isz == 327680) snprintf(geo, sizeof(geo), "%s", "320k");
+    else if (isz == 1228800) snprintf(geo, sizeof(geo), "%s", "1200k");
     else { fclose(fi); fprintf(stderr, "geom=auto: %lld bytes is not a 360K, 320K or 1.2M image; give geom=\n", isz); return 2; }
   }
   {
@@ -12902,7 +12917,7 @@ static double irq_wait_blocks(HANDLE h, uint16_t status) {
   double most = -1;
   uint8_t v;
   int i;
-  if (isa8888_win32_open_card(getenv("IT8888_CARD"), &h2, &id, err, sizeof(err)) != 0) { printf("  %s\n", err); return -1; }
+  if (isa8888_win32_open_card(isa8888_getenv("IT8888_CARD"), &h2, &id, err, sizeof(err)) != 0) { printf("  %s\n", err); return -1; }
   irq_waiter_stop = 0;
   t = CreateThread(NULL, 0, irq_waiter, h2, 0, NULL);
   QueryPerformanceFrequency(&fq);

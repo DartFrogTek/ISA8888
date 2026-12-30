@@ -40,7 +40,7 @@ pushd "%ROOT%\driver" || exit /b 1
 
 set INC=/I"%IT8888_WDK_WDF_INC%" /I"%IT8888_WDK_KM_INC%" /I"%IT8888_WDK_SHARED_INC%" /I"%IT8888_WDK_UCRT_INC%"
 set DEF=/D_AMD64_ /DAMD64 /D_WIN64 /DWIN64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DDBG=1 /DDEBUG=1 /DKMDF_VERSION_MAJOR=%IT8888_WDK_KMDF_MAJOR% /DKMDF_VERSION_MINOR=%IT8888_WDK_KMDF_MINOR%
-set CFLAGS=/nologo /c /Zi /W3 /WX- /kernel /GS /Gz /GR- /EHs-c- /Oi /Oy- /Fo"%OBJDIR%\\" /Fd"%OBJDIR%\it8888vdma.pdb" %INC% %DEF%
+set CFLAGS=/nologo /c /Zi /W4 /external:anglebrackets /external:W3 /WX- /kernel /GS /Gz /GR- /EHs-c- /Oi /Oy- /Fo"%OBJDIR%\\" /Fd"%OBJDIR%\it8888vdma.pdb" %INC% %DEF%
 
 break > "%LOG%"
 rem A compiler PDB left by an interrupted build makes cl fail with C1033: start a fresh one.
@@ -50,6 +50,7 @@ for %%F in (driver.c device.c queue.c it8888_pci.c it8888_io.c it8888_dma.c vdma
   echo ==== cl %%F ====>>"%LOG%"
   cl %CFLAGS% %%F >>"%LOG%" 2>&1
   if errorlevel 1 (
+    findstr /R /C:": error " /C:": fatal error " "%LOG%"
     echo ERROR: compile failed: %%F. See "%LOG%"
     popd
     exit /b 1
@@ -65,6 +66,7 @@ set LFLAGS=/nologo /OUT:"%SYS%" /PDB:"%PDB%" /SUBSYSTEM:NATIVE /DRIVER /NODEFAUL
 
 link %LFLAGS% "%OBJDIR%\driver.obj" "%OBJDIR%\device.obj" "%OBJDIR%\queue.obj" "%OBJDIR%\it8888_pci.obj" "%OBJDIR%\it8888_io.obj" "%OBJDIR%\it8888_dma.obj" "%OBJDIR%\vdma8237.obj" "%OBJDIR%\ddma.obj" "%OBJDIR%\aspm.obj" "%OBJDIR%\mem.obj" "%OBJDIR%\irq.obj" "%OBJDIR%\cards.obj" "%OBJDIR%\trace.obj" %LIBS% >>"%LOG%" 2>&1
 if errorlevel 1 (
+  findstr /R /C:": error " /C:": fatal error " "%LOG%"
   echo ERROR: link failed. See "%LOG%"
   popd
   exit /b 1
@@ -76,6 +78,9 @@ if not exist "%SYS%" (
   echo ERROR: expected output missing: "%SYS%"
   exit /b 1
 )
+
+rem The log has the compiler's output: its warnings are shown here too.
+findstr /R /C:": warning " "%LOG%" && echo WARNINGS: see the lines above, or "%LOG%"
 
 echo Built: %SYS%
 exit /b 0

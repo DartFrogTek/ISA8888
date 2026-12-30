@@ -31,7 +31,7 @@ static void raise_(void *c, unsigned i) { (void)c; ++ups; up_irq = i; CHECK(!lin
 static void lower_(void *c, unsigned i) { (void)c; (void)i; ++downs; CHECK(line); line = 0; }
 static int midi_irq = -1;
 static char log_text[2000];
-static void lg(void *c, int l, const char *m) { (void)c; (void)l; strncat(log_text, m, sizeof(log_text) - strlen(log_text) - 2); strcat(log_text, "\n"); }
+static void lg(void *c, int l, const char *m) { (void)c; (void)l; { const size_t n = strlen(log_text); snprintf(log_text + n, sizeof(log_text) - n, "%s\n", m); } }
 
 static isa8888_bridge *fresh(int kind, const char *ports, unsigned has)
 {
@@ -101,7 +101,7 @@ static void test_batch(void)
     for (i = 0; i <= ISA8888_POST_MAX; ++i) { o[i].port = 0x2A8; o[i].width = 4; o[i].value = i; }
     o[1].port = 0x2AE; o[1].width = 2;
     wide_n = batch_n = 0; batch_rc = 0;
-    CHECK(isa8888_port_write_batch(br, o, 3) == !pass && batch_n == !pass && wide_n == (pass ? 0u : 3u));
+    CHECK(isa8888_port_write_batch(br, o, 3) == !pass && batch_n == (pass ? 0u : 1u) && wide_n == (pass ? 0u : 3u));
     if (!pass) {
       CHECK(wide_log[0].port == 0x86A8 && wide_log[0].width == 4 && wide_log[1].port == 0x85AE && wide_log[1].width == 2);
       CHECK(wide_log[2].val == 2 && o[0].port == 0x2A8);
@@ -141,7 +141,7 @@ static void test_wide(void)
     br = isa8888_create(&cfg, &be, &h);
     CHECK(br != NULL);
     wide_n = 0;
-    CHECK(isa8888_port_write32(br, 0x2A8, 0x44332211ul) == !pass && wide_n == !pass);
+    CHECK(isa8888_port_write32(br, 0x2A8, 0x44332211ul) == !pass && wide_n == (pass ? 0u : 1u));
     if (!pass) CHECK(wide_log[0].port == 0x86A8 && wide_log[0].val == 0x44332211ul && wide_log[0].width == 4);
     wide_n = 0;
     CHECK(!isa8888_port_write32(br, 0x2AA, 1));       /* not a multiple of 4, and across two ranges */

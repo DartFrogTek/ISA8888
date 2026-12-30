@@ -28,7 +28,7 @@ static int b_wr(void *x, uint16_t p, uint8_t v) {
 }
 static int b_rd16(void *x, uint16_t p, uint16_t *v) { (void)x; if (spent()) return 1; b.last_write = 0; *v = on_card(p) ? sc_read16(&b.c, p - 0x9340) : 0xFFFF; return 0; }
 static int b_wr16(void *x, uint16_t p, uint16_t v) { (void)x; if (spent()) return 1; b.last_write = 1; if (on_card(p)) sc_write16(&b.c, p - 0x9340, v); return 0; }
-static uint64_t b_now(void *x) { (void)x; if (b.free_at && b.us >= b.free_at) b.c.held = b.free_at = b.c.no_buf = 0; return ++b.us; }
+static uint64_t b_now(void *x) { (void)x; if (b.free_at && b.us >= b.free_at) { b.c.held = 0; b.free_at = 0; b.c.no_buf = 0; } return ++b.us; }
 static void b_sleep(void *x, uint32_t ms) { (void)x; b.us += ms * 1000u; }
 static isa8888_backend be;
 

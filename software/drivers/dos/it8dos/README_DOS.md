@@ -1,7 +1,7 @@
 # IT8888 DOS bring-up utility
 
 This is a DOS-side port of the current Windows/KMDF IT8888 VDMA/DDMA bring-up code.
-`it8dos` is a plain DOS test utility; `fd8888` is a small resident driver that makes the real floppy drive A:, and `gus8888` one that gives DOS games the PicoGUS, as a GUS or [in its other modes](#the-picogus-in-its-other-modes-pgmode). `ne8888` is a packet driver for a network card, and `hd8888` makes the disk on a SCSI card a drive letter. `pg8888` shows the screen on a PicoGFX.
+`it8dos` is a plain DOS test utility; `fd8888` is a small resident driver that makes the real floppy drive A:, and `gus8888` one that gives DOS games the PicoGUS, as a GUS or [in its other modes](#the-picogus-in-its-other-modes-pgmode). `ne8888` is a packet driver for a network card, `hd8888` makes the disk on a SCSI card a drive letter, and `id8888` the one on a sound card's IDE port; the PC can also [start from that one](#start-the-pc-from-a-compactflash-card-ideboot). `pg8888` shows the screen on a PicoGFX.
 
 ## Test every card on real DOS (setup, cards, test)
 
@@ -35,11 +35,12 @@ it8dos test sha=839D351F1C97
 - Every line goes to `IT8DOS.LOG` (`log=<file>`) and to the disk at once. If the PC freezes, the last line is the step that did it.
 - One access of 20 ms or more stops all card access. Then power off at the wall for 30 seconds.
 - Ctrl-C ends it between two steps.
-- Exit code: 0 pass, 1 bad options, 2 not run, 5 a test failed, 6 card access stopped or no setup possible: power off.
+- Exit code: 0 pass, 1 bad options, 2 not run, 4 not run because JEMMEX or EMM386 is loaded, 5 a test failed, 6 card access stopped or no setup possible: power off.
 - Options: `disk=1200k` (or `360k-250`, `320k`, `320k-250`), `out=<file>` for an image of the disk, `skip=fdc,gus,ne2k`.
 - `it8dos setup` does only the card setup, `it8dos cards` the setup and the list. The list ends with the DMA channels of the cards that answer; `it8dos test` allows only those. A second run in the same boot writes nothing to the setup. After `gussetup` or `init` it refuses: restart the PC first.
 - `it8dos cards` and `it8dos test` also switch on ISA Plug and Play cards (since 2026-12-26, simulation only) and list what each got. `setup vga` opens port 102h for a VGA card in place of the Plug and Play port.
 - Two ISA8888s in one PC (since 2026-12-27, simulation only): `-c 2` in front of any command means the second one, for example `it8dos -c 2 setup`. They are counted in the order of their PCI places; `it8dos path` and `it8dos -c 2 path` show which is which, and write nothing. The second one's ports are 9000h-9FFFh, unless `-a` gives another block. Both can be on one bridge or on two. `IT8ALIAS` is for the first one.
+- `setup disks` (since 2026-12-30, used on the M93p the same day) opens the SCSI card's wake-up port and also the PicoGUS's and the IDE ports, for `hd8888` and `id8888` in one boot. Ports 280h-2FFh stay closed for it.
 - `setup scsi` is for an ISA8888 with a [SCSI card](#a-disk-on-a-scsi-card-as-a-drive-letter-hd8888): it opens that card's wake-up port in place of the PicoGUS's control port.
 - The setup also opens the PicoGUS's control port (since 2026-12-26, passed on the M93p the same day), so the list shows its firmware and mode. The mode is changed in Windows ([how to](../../../../docs/isa8888/testbed.md#picogus-gus-or-sound-blaster)).
 - `it8dos cards ortec=d000` (or `c000`, also with `test`) is for an [Ortec card](../../../../docs/isa8888/testbed.md#an-ortec-card), which cannot be found by itself (since 2026-12-29, simulation only): its ports 292h-2A2h are kept from Plug and Play cards, and it stops if another card is in its way.
@@ -96,6 +97,53 @@ regress scsi
 - Without a GUS, Doom and Duke Nukem 3D play on the Sound Blaster, Duke in 16-bit stereo, and Rise of the Triad is left out.
 - It runs once after each start of the PC.
 - `CONFIG.SYS` must have `STACKS=18,512`. Without it, or with smaller stacks such as `9,256`, FreeDOS crashed in Duke Nukem 3D (invalid opcode, or a freeze). `copy_to_stick.bat` writes one if the stick has none.
+
+### Everything that fits the cards (regress all)
+
+**Simulation only (2026-12-30).** `regress all` looks which cards are in the PC, makes a plan of every test that fits them, and runs one part after the other. Most parts need the PC to themselves, so it restarts the PC in between and goes on by itself. Switch the PC off at the wall for 30 seconds, put a DOS disk with some files in A:, start from the stick and type:
+
+```bat
+regress all
+```
+
+| Part | When | What it runs |
+|---|---|---|
+| every card alone, all at once, the games | always | `regress` |
+| PC started from the IDE disk, GUS sound | a disk on an IDE port, and a GUS | `regress ide`: the disk with everything else, then Doom, Duke Nukem 3D and Rise of the Triad from the disk |
+| PC started from the IDE disk, Sound Blaster sound | the same, with a Sound Blaster card | the sound and the disk can be the same card (CT2940) |
+| Doom from memory | a GUS, and Doom on the stick | `doomgus ram` |
+| PicoGUS as AdLib, Tandy, MIDI port, Sound Blaster with CD-ROM drive | a PicoGUS | [`pgmode`](#the-picogus-in-its-other-modes-pgmode) with each. With a Sound Blaster card in the PC only the MIDI port, because the two would have the same ports |
+| Sound Blaster with the GUS next to it, both in one game | both cards | `pgmode sbcard` or `sb16`, then `pgmode both` |
+| SCSI disk with everything else | a SCSI card with a disk | `regress scsi` |
+| PC started from the SCSI disk | the same | `regide scsi`, as with the IDE disk |
+| SCSI and IDE disk at the same time | both disks | `hdtest d: e:` copies between them, then both are used while the Sound Blaster plays, a floppy is read and the network is used |
+
+- The report is `REGALL.TXT`: first a line for each part with PASS, FAIL or SKIP, then everything they wrote. Bring `IT8DOS.LOG` too.
+- `regress all nonet` is for a PC without a network cable, `regress all quick` leaves the PicoGUS's other modes and Doom from memory out, `regress all noscsi` keeps the SCSI card's port closed.
+- The stick must be the first thing the PC starts from. If the PC starts something else after a part, start it from the stick by hand: it goes on.
+- Before each part it counts down. Esc stops there. `regall go` goes on, also on another day, and `regall stop` ends the run.
+- A part that froze the PC counts as failed. Switch the PC off at the wall for 30 seconds and start it from the stick: the run goes on with the next part.
+- The first time it copies DOS, the drivers and the games of the stick to the IDE and the SCSI disk, which takes a few minutes. Games that are there already stay as they are. A SCSI disk also gets the code to start from (`hd8888 /sys`); its files stay.
+- While it runs, the stick's `AUTOEXEC.BAT` has a line more at its end. It is taken out when the run is over.
+- The PicoGUS changes its mode for some parts and gets its old one back at the end. While the SCSI disk is used it is not a GUS, because both have port 340h.
+- It uses `it8dos setup disks`, which opens the ports of the SCSI card, the IDE port and the PicoGUS in one boot. Ports 280h-2FFh are closed then, so a PicoGFX and a PicoMEM are not found.
+- What only you can hear or see is not in the report: whether it sounds right.
+
+### Started from the IDE disk (regress ide)
+
+**Status, 2026-12-30:** passed on the M93p, every step. For a CompactFlash card or hard disk on a Sound Blaster's IDE port that [`ideboot`](#start-the-pc-from-a-compactflash-card-ideboot) can start. Switch the PC off at the wall for 30 seconds, put a DOS disk with some files in A:, start from the stick and type:
+
+```bat
+regress ide
+```
+
+or `regress ide nonet` without a network cable. It needs no key:
+
+1. On the stick, `it8dos test` checks each card.
+2. `ideboot test` copies DOS and the drivers of this stick to the disk and starts the PC from it.
+3. DOS on the disk goes on with the test: `hdtest c:`, `gustest`, `gusflop C:` and `gusflop4 C:` (GUS uploads while the floppy and the disk are read), the same with pings, the RAM disk, then Doom for 50 seconds if `C:\DOOM` is on the disk.
+
+The report is `REGIDE.TXT` on the disk, and a copy goes to the stick. The last one is kept as `REGIDE.OLD` on the stick. The PicoGUS must be in GUS mode. The test runs once: the next start of the disk is a normal one. Since then, simulation only: it also copies the games of the stick to the disk if they are not there, and plays Duke Nukem 3D and Rise of the Triad from it. `regress ide sb` takes the Sound Blaster for the sound.
 
 ## The real floppy as A: (fd8888)
 
@@ -203,6 +251,12 @@ gus8888 /s
 
 `build.ps1` builds it too, or `..\gus8888\build_watcom.bat`. With `sim` it makes `gus8888s.exe` for DOSBox-X, whose own GUS at 260h is then the card.
 
+### Doom from memory (doomgus ram)
+
+**Status, 2026-12-30:** played well on the M93p. `doomgus ram` copies `C:\DOOM` (the program, the WADs and the GUS instruments) to a RAM disk of 24 MB and plays it from there. A disk on the ISA bus reads about 0.5 MB a second, so copying takes about half a minute, and after that no level, song or sound waits for it. When Doom ends, its settings and saved games go back to `C:\DOOM`. If the PC stops before that, they are lost. The copy stays until the restart, so the next `doomgus ram` starts at once. Plain `doomgus` plays from the disk as before.
+
+The RAM disk is `rd8888`: `rd8888 [E:] [kb=24576]` after `gusload` (it needs JEMMEX or HIMEM), 8192 to 64512 KB, `/s`, `/set` and `/u` as with `hd8888`. It uses 14 KB below 640 KB and touches no card.
+
 ### gus8888 and fd8888 together
 
 **Status, 2026-12-27:** passed on the M93p with `gusflop` and `gusflop4`: 232 KB read from the floppy while 620 and 566 uploads went to the card, no wrong byte, and the same with the network too. Load both, in either order, for example `gusload` and then `fd8888`. Both must come from the same build: an older one of either is refused.
@@ -276,7 +330,8 @@ cd \game
 game
 ```
 
-- `it8dos mode` saves the mode in the card, resets the slot and the ISA bus so that the PicoGUS starts again, and does the card setup once more. That takes about ten seconds and restarts every card on that ISA8888, so it refuses while `gus8888`, `fd8888` or `ne8888` is loaded.
+- `it8dos mode` saves the mode in the card, resets the slot and the ISA bus so that the PicoGUS starts again, and does the card setup once more. That takes about ten seconds and restarts every card on that ISA8888.
+- It does not run while `fd8888`, `ne8888`, `cd8888`, `hd8888`, `id8888` or `gus8888` is loaded, or when DOS was started from a disk on the same ISA8888.
 - It resets only a slot that has the ISA8888 alone behind it, on a PCI Express port. Elsewhere, for example in a plain PCI slot, it says so: power off at the wall for 30 seconds, and the card starts in the new mode.
 - Real-mode games, which most Tandy, CMS and Roland games are, need `JEMMEX` and `QPIEMU` (`gusload` loads them).
 - Old Roland games that use the MIDI port's "intelligent" mode get its interrupt on IRQ 2 (9). No interrupt board is needed: the port's status says when the card asks. A game that has not taken the interrupt over does not get it.
@@ -368,13 +423,56 @@ dir d:
 - DOS uses the first FAT16 (or FAT12) partition. For a blank disk, `ISASCSI C /FORMAT` in [DOSBox-X](../../../../docs/isa8888/dosbox-x.md#a-disk-on-a-scsi-card) makes one. FAT32 does not work.
 - Every sector that DOS writes is read back and compared before DOS goes on. Nothing waits in memory, so the PC can be switched off when the prompt is back.
 - The card's buffer is tried when `hd8888` loads. If it does not give the same bytes as reading by hand, everything goes by hand, about ten times slower. The fast way needs a 16-bit slot.
-- Programs that use a hard disk through the BIOS (FDISK, disk tools) do not see it, and DOS does not start from it.
+- Programs that use a hard disk through the BIOS (FDISK, disk tools) do not see it, unless [the PC started from it](#start-the-pc-from-a-compactflash-card-ideboot).
+- With `it8dos setup disks` in place of `setup scsi`, an IDE disk (`id8888`) works next to it (since 2026-12-30, `hdtest` passed on both on the M93p). Load `id8888` first.
 - It needs DOS 5 or later and a free letter: `LASTDRIVE=Z` in `CONFIG.SYS`.
 - One card access of 20 ms or more turns the disk off until the PC was off at the wall for 30 seconds.
 
-`hdtest d:` tests any drive with files of its own and prints PASS or FAIL.
+`hdtest d:` tests any drive with files of its own and prints PASS or FAIL. `hdtest d: e:` uses two at the same time and copies between them.
 
 What was checked, in a simulated PC (QEMU with FreeDOS): files of many sizes written, read and compared, also with one write in 50 refused by the disk, and the file system looked at from outside afterwards. Then with `gus8888`, `fd8888` and `ne8888` loaded too, in both orders: a program that plays on the GUS while it reads the floppy and reads and writes the SCSI disk, and pings the router, had every byte right. On one ISA8888 (2026-12-29) the same, and with a Sound Blaster 16 on DMA 1 and 5: its sound did not stop for the SCSI disk. The SCSI card there is a model of ours (`core/tests/scsi_card.h`), so the real card can still surprise. `hd8888.c` with `-dHD_QEMU=1` builds that version.
+
+## A CompactFlash card on a sound card's IDE port (id8888)
+
+**Status, 2026-12-29:** on the M93p `ideboot` used it to copy DOS to a CompactFlash card. `id8888` stays in memory and gives DOS a CompactFlash card (in a CF-to-IDE adapter) or a hard disk on the IDE header of a sound card such as the CT2940 as the next free drive letter. The sound card needs all 16 data lines.
+
+```bat
+it8dos setup
+id8888
+dir d:
+```
+
+It is `hd8888` with another disk below it, so the table and the notes above hold, except:
+
+- The normal `it8dos setup` or `setup disks`, not `setup scsi`, which closes the IDE ports for that boot.
+- `id8888` goes before `gusload`, `fd8888` and the others: it switches the IDE part of a Plug and Play card on, and the search for it resets the Sound Blaster. After that all of them take turns.
+- `id8888 /slave` is for the second drive on the cable. There is no `/id` and no `/hand`.
+- `ISAIDE C /FORMAT` in [DOSBox-X](../../../../docs/isa8888/dosbox-x.md#a-disk-on-an-ide-port) makes the partition.
+
+## Start the PC from a CompactFlash card (ideboot)
+
+**Status, 2026-12-29:** on the M93p the PC started from an 8 GB CompactFlash card on a CT2940, and `hdtest c:` passed: 510 KB/s written and compared, 730 KB/s read. Doom with GUS music played well from it (2026-12-30: 9246 uploads, 531 KB/s read, no error). `regress ide` passed with `fd8888` and `ne8888` next to the disk too (2026-12-30: 20 MB read at 558 KB/s, no failed call, slowest access 34 us). If the disk stops, a line that starts with `id8888:` says why. The BIOS cannot see a disk behind the ISA8888: after power-on the bridges are closed and the Sound Blaster's IDE port is off. So the DOS stick starts first and hands over to the disk. DOS then runs from the disk as C:, and the stick is another letter.
+
+1. In Windows, give the card a DOS partition once: `dev_ide.ps1 -Format` ([how](../../../../docs/isa8888/dosbox-x.md#a-disk-on-an-ide-port)).
+2. `gus8888\copy_to_stick.bat E:` puts `ideboot` and a folder `CFBOOT` on the FreeDOS stick.
+3. Start the PC from the stick after a power-off and type `ideboot`. The first time it copies DOS and the drivers to the disk, then the PC starts from it. `ideboot new` copies them again.
+
+To have it without typing, put the line `ideboot` at the end of the stick's `AUTOEXEC.BAT`. The disk has an `AUTOEXEC.BAT` of its own.
+
+- `id8888 /boot` does the last step alone. It ends DOS without a reset, puts back the BIOS's own interrupts and data area, and starts the disk's first sector with INT 13h answering for it as drive 80h. The PC's own disks move up by one.
+- It takes about 34 KB from the end of the memory below 640 KB. `id8888 /s` shows what the disk did.
+- No memory manager and no driver that takes a hardware interrupt may be loaded on the stick (`JEMMEX`, `gus8888`, `fd8888`, a keyboard driver). It says so and does nothing then. All of them can be loaded after the start from the disk.
+- `gus8888`, `fd8888` and `ne8888` find the disk when they load and take turns with it. Use all of them from the same build: older ones do not know about it.
+- `it8dos setup` has run already in that boot. A restart with Ctrl+Alt+Del goes to the stick again.
+- A failed access to the card (20 ms or more) stops the disk that DOS runs from. Then only the power switch helps.
+
+[`regress ide`](#started-from-the-ide-disk-regress-ide) tests all of this in one go.
+
+**From a SCSI disk** (since 2026-12-30, simulation only): `scsiboot` does the same with the disk on a SCSI card, and `hd8888 /boot` is its last step. First of all after a power-off, and not with a PicoGUS in GUS mode. If the disk was formatted before 2026-12-29 it has no code to start from yet: `hd8888 /sys` puts it there, which `scsiboot` does each time. Files and the partition stay as they are.
+
+**The IT8888's own EEPROM does not replace the stick.** It holds up to 51 of the chip's register values, which the chip loads at power-on. It cannot hold a program, the IT8888 has no register for a boot ROM, and neither the bridges above it nor the Sound Blaster's IDE part get set up by it. With the port windows already in the EEPROM, the setup's test for "ran in this boot" would also have to change first.
+
+What was checked, in a simulated PC (QEMU, with FreeDOS): `ideboot` with a stick in the usual configuration, the first time and with DOS on the disk already; files written, read and compared after the start, and the file system looked at from outside; every INT 13h function on all drives; the BIOS's data area moved by DOS before; JEMMEX, `gus8888` and `fd8888` loaded after the start, 235 uploads while a floppy was read, no wrong byte. The IDE disk there is our own model (`core/tests/ide_card.h`).
 
 ## The PicoGUS's CD-ROM drive (cd8888)
 

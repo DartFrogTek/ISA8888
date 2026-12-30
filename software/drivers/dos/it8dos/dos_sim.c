@@ -25,7 +25,8 @@
  * windows must be slow decode or no card answers), and stall (as asm, and the
  * 300th sector read takes 50 ms at the controller: everything must stop), two
  * (a second ISA8888, no card on it, behind a bridge of its own: it8dos -c 2),
- * bus (the second one on the same bridge as the first).
+ * bus (the second one on the same bridge as the first), scsi (a SCSI card that is
+ * awake at 340h next to the GF1, which nobody can read there until the card is off).
  */
 #include "dos_it8888.h"
 #include "../../../core/include/isa8888/it8888_cfg.h"
@@ -45,6 +46,7 @@ static int cards_reset(void);
 #define SIM_STALL 6
 #define SIM_TWO 7         /* a second ISA8888 with no card on it, behind a root port and a bridge of its own */
 #define SIM_BUS 8         /* ... on the same bridge as the first */
+#define SIM_SCSI 9        /* an awake SCSI card on the GF1's ports 34xh */
 
 u32 it8_clock_us(void); /* dos_svc.c */
 
@@ -81,8 +83,9 @@ int it8_sim_start(const char *arg) {
     else if (!strcmp(m, "stall")) mode = SIM_STALL;
     else if (!strcmp(m, "two")) mode = SIM_TWO;
     else if (!strcmp(m, "bus")) mode = SIM_BUS;
+    else if (!strcmp(m, "scsi")) mode = SIM_SCSI;
     else if (strcmp(m, "ok")) {
-      printf("unknown -sim mode '%s' (ok, notc, nocard, gone, slow, asm, stall, two, bus)\n", m);
+      printf("unknown -sim mode '%s' (ok, notc, nocard, gone, slow, asm, stall, two, bus, scsi)\n", m);
       return 0;
     }
   }
@@ -566,6 +569,18 @@ static int cards_reset(void) {
   return 1;
 }
 
+/* The SCSI card: 11 address bits, a key at 779h and 379h, then 80h | base or 0 = off. */
+static int sc_on = 1, sc_at;
+static void sc_key(u16 host, u8 v) {
+  static const u8 key[4] = { 0xB9, 0xC5, 0xAE, 0xA6 };
+  const u16 p = (u16)(host & 0x7FFu);
+  if (card_port(host) == 0xFFFFu) return;
+  if (p == 0x779u && v == 0x59) sc_at = 1;
+  else if (p != 0x379u || !sc_at) sc_at = 0;
+  else if (sc_at < 5) sc_at = v == key[sc_at - 1] ? sc_at + 1 : 0;
+  else { sc_on = v >> 7; sc_at = 0; }
+}
+
 u8 sim_in8(u16 p) {
   if (p >= 0xCFCu && p <= 0xCFFu)
     return (u8)(cfg_read() >> ((p & 3u) * 8u));
@@ -575,6 +590,8 @@ u8 sim_in8(u16 p) {
   if (p >= 0x1D0u && p <= 0x1D2u)
     return pg_in(p);
   if (pg_runs != 1 && (p == 0x246 || (p >= 0x340u && p <= 0x347u)))
+    return 0xFF;
+  if (mode == SIM_SCSI && sc_on && p >= 0x340u && p <= 0x347u)
     return 0xFF;
   if (p == 0x246 || (p >= 0x340u && p <= 0x347u))
     return gf1_read(p);
@@ -611,6 +628,7 @@ void sim_out8(u16 p, u8 v) {
     ddma_write(&dc[ddma_ch(p)], (u8)(p & 15u), v);
     return;
   }
+  if (mode == SIM_SCSI) sc_key(p, v);
   p = card_port(p);
   if (p >= 0x1D0u && p <= 0x1D2u) pg_out(p, v);
   else if (p == 0x343u) gsel = v;

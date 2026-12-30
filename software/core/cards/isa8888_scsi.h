@@ -94,6 +94,9 @@ int isa8888_scsi_open(isa8888_scsi *s, const isa8888_backend *be, uint16_t port)
    `wake` and `p379` are the host ports of 779h and 379h, `port` that of the base.
    0 = sent, 1 = no such base, -1 = an access failed.  isa8888_scsi_open tells if it worked. */
 int isa8888_scsi_wake(const isa8888_backend *be, uint16_t wake, uint16_t p379, uint16_t isa_port, uint16_t port);
+/* The key, then "off": the card leaves its base port to another one, such as a GUS (340h),
+   until it is woken again.  `look` is a host port that a read does not disturb.  0 or -1. */
+int isa8888_scsi_off(const isa8888_backend *be, uint16_t wake, uint16_t p379, uint16_t look);
 /* Drive each line but RST alone and look at all of them.  Needs no drive; one that is
    connected takes no notice.  A line that ends at a bad joint is not seen here: the chip
    reads its own pin.  0 = in order, 1 = not, -1. */

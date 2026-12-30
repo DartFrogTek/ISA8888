@@ -262,6 +262,27 @@ function Restore-SavedChannels([hashtable]$Saved) {
     }
 }
 
+# Windows writes registry changes to the disk some time later.  If the power goes
+# before that, the install is gone at the next boot and the card is back on
+# machine.inf (2026-12-15 twice, 2026-12-30): write them now.
+function Save-Install {
+    try {
+        Add-Type -Namespace It8888 -Name Reg -MemberDefinition '[DllImport("advapi32.dll")] public static extern int RegFlushKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle h);'
+        foreach ($hive in 'SYSTEM', 'SOFTWARE', 'DRIVERS') {
+            $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($hive)
+            if (-not $key) { continue }     # DRIVERS is not always loaded
+            $e = [It8888.Reg]::RegFlushKey($key.Handle)
+            $key.Close()
+            if ($e) { throw "RegFlushKey HKLM\$hive failed: $e" }
+        }
+        Write-VolumeCache -DriveLetter $env:SystemDrive.Substring(0, 1)
+        Write-Host "`n[saved] The install is written to the disk."
+    } catch {
+        Write-Warning "The install could not be written to the disk at once: $($_.Exception.Message)"
+        Write-Warning "Wait two minutes, shut down from the Start menu, and switch the power off only when the PC is off."
+    }
+}
+
 if (-not (Test-IsAdmin)) {
     Relaunch-Elevated
 }
@@ -429,7 +450,10 @@ try {
     Write-Warning "Get-PnpDevice failed: $($_.Exception.Message)"
 }
 
+Save-Install
+
 Write-Host "`n[next] Shut down fully (not a restart) and power on before the first card access:"
+Write-Host "  Switch the power supply off only when the PC has gone off by itself."
 Write-Host "  it8888ctl's floppy commands and step tests refuse to run after a reinstall in the same power-on."
 Write-Host "`n[smoke] If service/device started, try:"
 Write-Host "  `"$Dist\it8888ctl.exe`" info"

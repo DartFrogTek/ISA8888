@@ -17,16 +17,6 @@ _TEXT   segment
         assume  cs:_TEXT, ds:DGROUP
 dsel    dw DGROUP                       ; a selector later
 
-; for the C library's own (delay), which would load the real-mode segment
-        public  __GETDS
-__GETDS proc near
-        push ax
-        mov  ax, cs:[dsel]
-        mov  ds, ax
-        pop  ax
-        ret
-__GETDS endp
-
         public  pm16_enter_
 pm16_enter_:                            ; 0 = in protected mode now
         push bx

@@ -11,6 +11,8 @@
 
 static int bad;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++bad; } } while (0)
+/* checked by the compiler: 292h, 11h ports */
+typedef char ortec_ports_ok[ISA8888_ORTEC_PORT == 0x292 && ISA8888_ORTEC_PORTS == 0x11 && ISA8888_ORTEC_PORT_LAST == 0x2A2 ? 1 : -1];
 
 typedef struct bus {
   pnp_bus p;
@@ -93,7 +95,6 @@ int main(void)
   int i, k, n, in;
 
   /* the numbers: 292h, 11h ports, D0000h, 10000h; and the bridge's register as its owner has it */
-  CHECK(ISA8888_ORTEC_PORT == 0x292 && ISA8888_ORTEC_PORTS == 0x11 && ISA8888_ORTEC_PORT_LAST == 0x2A2);
   CHECK(isa8888_cfg_mem_decode(0xD0000ul, ISA8888_ORTEC_MEM_LOG2, 2) == 0xC2000D00ul);
   CHECK(isa8888_cfg_mem_window(0xC2000D00ul, &first, &last) && first == 0xD0000ul && last == 0xDFFFFul);
   CHECK(isa8888_cfg_mem_window(isa8888_cfg_mem_decode(0xC0000ul, ISA8888_ORTEC_MEM_LOG2, 2), &first, &last) && first == 0xC0000ul && last == 0xCFFFFul);

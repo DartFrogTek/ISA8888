@@ -131,7 +131,6 @@ typedef struct sb_ses {
   int card_irq;      /* mixer 82h answers: card IRQs are used */
   unsigned ff;       /* FFh from it, one after the other */
   int stale;         /* a timed raise came first: a late card IRQ may still be pending */
-  uint64_t t_feed;   /* host us of the last feed */
   uint64_t fed_to;   /* auto-init: guest data is kept in the ring up to here */
   uint64_t sil_to;   /* ... and silence after it up to here */
   uint64_t tap_from, tap_to; /* cfg.sb_tap: transfer bytes recorded in br->tap */
@@ -630,7 +629,7 @@ static void raw_write(isa8888_bridge *br, uint16_t guest_port, uint8_t val) {
   if (br->cfg.card == ISA8888_CARD_SB && !br->in_protect && !br->dead &&
       ((guest_port >= 0x388u && guest_port <= 0x38Bu && br->cfg.sb_opl_read_after_write) ||
        ((xfer || br->ses.on) && br->cfg.sb_read_after_write_dma))) {
-    int g = br->guest_io;
+    uint8_t g = br->guest_io;
     br->in_protect = 1;
     br->guest_io = 0;
     br->stats.sb_protect_reads++;
@@ -2838,7 +2837,6 @@ static void sb_service(isa8888_bridge *br) {
    block).  Now: every tick and at the guest's IRQ acknowledge, and only
    SES_LEAD_US (at least one guest buffer) ahead for auto-init.  Single
    cycle data does not change: half a ring ahead, written once. */
-#define SES_FEED_US 0u
 /* The guest's view of an auto-init transfer (its 8237 position, its block
    IRQs, where its data goes in the ring) runs this far behind the card,
    at most half a block.  Doom/DMX rewrites its buffer from about 1 ms ahead
@@ -3690,10 +3688,8 @@ static void ses_service(isa8888_bridge *br) {
       irq_raise(br);
     }
   }
-  if (!br->dead && now - z->t_feed >= SES_FEED_US) {
-    z->t_feed = now;
+  if (!br->dead)
     ses_feed(br, ses_card_bytes(br, now));
-  }
 }
 
 static void ses_start(isa8888_bridge *br, int autoinit, uint32_t n, uint32_t rate) {
@@ -4566,17 +4562,17 @@ static uint8_t sb_read(isa8888_bridge *br, uint16_t port) {
     }
     br->stats.sb_opl_reads++;
     {
-      uint8_t v = raw_read(br, port);
+      uint8_t answer = raw_read(br, port);
       /* the first status read goes to the card: its low bits (06h OPL2,
          00h OPL3; the owner's picogus-sb-dbopl3 answered 00h on 2026-12-13)
          are what the bridge answers from then on while no timer runs */
       if (port == 0x388u && !br->stats.sb_opl_status_first && !br->dead)
-        br->stats.sb_opl_status_first = (uint32_t)v + 1u;
+        br->stats.sb_opl_status_first = (uint32_t)answer + 1u;
       if (port == 0x388u && !br->opl_idle_known && !br->dead) {
-        br->opl_idle_st = (uint8_t)(v & 0x1Fu);
+        br->opl_idle_st = (uint8_t)(answer & 0x1Fu);
         br->opl_idle_known = 1;
       }
-      return v;
+      return answer;
     }
   }
   if (off == 5 && br->sb_mix_idx >= 0 && br->sb_card_mix_idx != br->sb_mix_idx)
@@ -4616,7 +4612,6 @@ static uint8_t sb_read(isa8888_bridge *br, uint16_t port) {
     /* the guest's ISR refills now or just after: copy what it has so far */
     if (br->ses.on && br->ses.xfer && !br->dead) {
       uint64_t now = br->be.now_us(br->be.ctx);
-      br->ses.t_feed = now;
       ses_feed(br, ses_card_bytes(br, now));
     }
   }
@@ -4938,7 +4933,7 @@ static void sb_opl_silence(isa8888_bridge *br) {
       if (!br->cfg.sb_opl_read_after_write) raw_read(br, br->cfg.base); /* else raw_write reads */
       raw_write(br, (uint16_t)(ap + 1u), (uint8_t)(br->opl_sh[bank][r] & ~0x20u));
       if (!br->cfg.sb_opl_read_after_write) raw_read(br, br->cfg.base); /* else raw_write reads */
-      br->opl_sh[bank][r] &= (uint8_t)~0x20u;
+      br->opl_sh[bank][r] &= 0xDFu;
       n++;
     }
   /* rhythm mode: BDh bits 4-0 are the five drum keys */
@@ -5263,11 +5258,11 @@ static void midi_note(isa8888_bridge *br, uint16_t port, uint8_t val) {
   else if (val <= 0x2F && (val & 0x0C) == 0x08)
     br->midi_run |= 1;
   else if (val <= 0x2F && (val & 0x0C) == 0x04)
-    br->midi_run &= (uint8_t)~1u;
+    br->midi_run &= 0xFEu;
   else if (val == 0x95)
     br->midi_run |= 2;
   else if (val == 0x94)
-    br->midi_run &= (uint8_t)~2u;
+    br->midi_run &= 0xFDu;
 }
 
 static void midi_after(isa8888_bridge *br, uint16_t port, int write, uint8_t val) {

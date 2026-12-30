@@ -46,7 +46,7 @@ static NTSTATUS It8888DmaAllocateLow16M(PDEVICE_CONTEXT ctx, ULONG size)
   PVOID va;
 
   low.QuadPart = 0;
-  high.QuadPart = 0x00ffffffULL;
+  high.QuadPart = 0x00ffffffLL;
   boundary.QuadPart = 0;
 
   va = MmAllocateContiguousMemorySpecifyCache(size, low, high, boundary, MmCached);
@@ -54,7 +54,7 @@ static NTSTATUS It8888DmaAllocateLow16M(PDEVICE_CONTEXT ctx, ULONG size)
     return STATUS_INSUFFICIENT_RESOURCES;
 
   pa = MmGetPhysicalAddress(va);
-  if (pa.QuadPart > 0x00ffffffULL)
+  if (pa.QuadPart > 0x00ffffffLL)
   {
     MmFreeContiguousMemory(va);
     return STATUS_INSUFFICIENT_RESOURCES;

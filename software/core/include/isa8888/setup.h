@@ -16,7 +16,8 @@
  *   A78h-A7Fh          8A78h-8A7Fh                  Plug and Play cards (A79h), or in its place
  *   100h-107h          8500h-8507h (10-bit alias)   VGA 102h, when the caller asks for it (`vga`)
  *   1C0h-1FFh          85C0h-85FFh (10-bit alias)   PicoGUS control 1D0h, IDE 1E8h and 1F0h, or in its place
- *   778h-77Bh          8778h-877Bh                  wake-up of a DTCT-436 SCSI card (779h), when asked for (`scsi`)
+ *   778h-77Bh          8778h-877Bh                  wake-up of a DTCT-436 SCSI card (779h), when asked for (`scsi`);
+ *                                                  with `disks` it takes the place of 280h-2FFh, so SCSI and IDE are both open
  *
  * A window has at most 128 ports (data sheet, cfg 58h-6Ch bits 26:24), so this
  * takes all six.  Until 2026-12-26 only 5Ch-6Ch were used, and the PicoGUS's
@@ -52,9 +53,12 @@ typedef struct isa8888_setup_window {
    1 = 102h, which some VGA cards want before they switch on, in place of A79h,
        which ISA Plug and Play cards are set up through (isa8888_pnp.h);
    2 = 779h, which a DTCT-436 SCSI card is woken through (isa8888_scsi.h), in place
-       of the PicoGUS's control port and IDE. */
+       of the PicoGUS's control port and IDE;
+   4 = 779h in place of 280h-2FFh and 46E8h (PicoMEM, PicoGFX, a VGA's switch):
+       the PicoGUS's control port, IDE and SCSI in one boot. */
 #define ISA8888_SETUP_ALT_VGA  1
 #define ISA8888_SETUP_ALT_SCSI 2
+#define ISA8888_SETUP_ALT_DISKS 4
 int isa8888_setup_windows(uint16_t alias, int alt, isa8888_setup_window *out);
 /* Host port of A79h; it has 12 address bits, so isa8888_setup_port cannot give it. */
 uint16_t isa8888_setup_pnp_port(uint16_t alias);
@@ -65,8 +69,9 @@ uint16_t isa8888_setup_scsi_port(uint16_t alias);
 #define ISA8888_OPEN_PGUS 1   /* 1D0h, the PicoGUS's control port */
 #define ISA8888_OPEN_PNP  2   /* A79h */
 #define ISA8888_OPEN_VGA  4   /* 102h */
-#define ISA8888_OPEN_SCSI 8   /* 779h, and not the PicoGUS's port */
+#define ISA8888_OPEN_SCSI 8   /* 779h; without NO_280 not the PicoGUS's port and IDE */
 #define ISA8888_OPEN_IDE  16  /* 1E0h-1FFh: IDE at 1E8h or 1F0h (isa8888_ide.h) */
+#define ISA8888_OPEN_NO_280 32 /* 280h-2FFh are closed (`disks`): nothing there may be asked */
 
 /* Host port of an ISA port (0-3FFh) with these windows, alias 0 = 8000h. */
 uint16_t isa8888_setup_port(uint16_t alias, uint16_t isa_port);
@@ -105,6 +110,7 @@ typedef struct isa8888_setup_ops {
   void (*say)(void *ctx, int step, int result);
   int vga;               /* 1 = open 102h and not A79h */
   int scsi;              /* 1 = open 779h and not the PicoGUS's control port */
+  int disks;             /* 1 = open 779h and not 280h-2FFh; goes before scsi */
 } isa8888_setup_ops;
 
 #define ISA8888_SETUP_OK       0

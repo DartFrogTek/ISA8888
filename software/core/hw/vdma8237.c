@@ -130,7 +130,7 @@ static int out_16bit(isa8888_vdma *s, uint16_t port, uint8_t value)
   case 0xDC: /* clear all masks (the cascade bit stays as it was) */
     for (i = 5; i < 8; ++i)
       s->ch[i].masked = 0;
-    s->mask1 &= (uint8_t)~0x0Eu;
+    s->mask1 &= 0xF1u;
     break;
   case 0xDE: /* write all masks */
     for (i = 5; i < 8; ++i)

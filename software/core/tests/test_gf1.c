@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: MIT */
-#define _CRT_SECURE_NO_WARNINGS
 /* Host tests for cards/isa8888_gf1.c: the port sequences on a recording
    backend, and the DDMA upload's paths (TC, no TC, slow read, arm and kick
    failures, a watchdog that finished first). */
@@ -16,7 +15,7 @@ static uint64_t clk;
 static int arm_rc, fail_write_at, nwrites, tc_at, slow_at, polls, fin_gone;
 static void say(const char *s) { size_t n = strlen(s); if (lp + n < sizeof lg) { memcpy(lg + lp, s, n + 1); lp += n; } }
 static int m_w(void *c, uint16_t p, uint8_t v) {
-  char b[24]; (void)c; sprintf(b, "W%04X=%02X ", p, v); say(b);
+  char b[24]; (void)c; snprintf(b, sizeof(b), "W%04X=%02X ", p, v); say(b);
   return ++nwrites == fail_write_at ? 3 : 0;
 }
 static int m_r(void *c, uint16_t p, uint8_t *v) {
@@ -27,16 +26,16 @@ static int m_r(void *c, uint16_t p, uint8_t *v) {
     *v = polls == tc_at ? 0x41 : 0x01;
     if (polls == slow_at) clk += 30000;
   }
-  sprintf(b, "R%04X ", p); say(b);
+  snprintf(b, sizeof(b), "R%04X ", p); say(b);
   return 0;
 }
 static int m_arm(void *c, unsigned ch, uint32_t n, uint64_t dl) {
-  char b[48]; (void)c; sprintf(b, "ARM%u/%lu/%lu ", ch, (unsigned long)n, (unsigned long)dl); say(b);
+  char b[48]; (void)c; snprintf(b, sizeof(b), "ARM%u/%lu/%lu ", ch, (unsigned long)n, (unsigned long)dl); say(b);
   return arm_rc;
 }
 static int m_fin(void *c, int *gone) { (void)c; *gone = fin_gone; say("FIN "); return 0; }
 static uint64_t m_now(void *c) { (void)c; return clk += 10; }
-static void m_sleep(void *c, uint32_t ms) { char b[16]; (void)c; sprintf(b, "S%lu ", (unsigned long)ms); say(b); clk += ms * 1000u; }
+static void m_sleep(void *c, uint32_t ms) { char b[16]; (void)c; snprintf(b, sizeof(b), "S%lu ", (unsigned long)ms); say(b); clk += ms * 1000u; }
 
 static isa8888_backend be;
 static void reset(void) {
@@ -123,9 +122,52 @@ static void test_upload(void) {
   CHECK(r.finished_elsewhere && !r.gone && strstr(lg, "FIN") == NULL && !strcmp(lg + lp - 9, "W8345=00 "));
 }
 
+/* a card with its memory, one without it, and another card on its ports 34xh */
+static uint8_t ck_sel, ck_reg[256], ck_mem[1024];
+static int ck_kind, ck_left;
+static unsigned ck_lo;
+static int ck_w(void *c, uint16_t p, uint8_t v) {
+  (void)c;
+  if (ck_left >= 0 && ck_left-- == 0) return 1;
+  CHECK(!(p == 0x8345 && ck_sel == ISA8888_GF1_REG_DMA_CTRL && v));   /* no DMA from here */
+  if (p == 0x8343) ck_sel = v;
+  if (p == 0x8344 && ck_sel == 0x43) ck_lo = (ck_lo & 0xFF00u) | v;
+  if (p == 0x8345 && ck_sel == 0x43) ck_lo = (ck_lo & 0xFFu) | (unsigned)v << 8;
+  if (p == 0x8345) ck_reg[ck_sel] = v;
+  if (p == 0x8347) ck_mem[ck_lo % sizeof ck_mem] = v;
+  return 0;
+}
+static int ck_r(void *c, uint16_t p, uint8_t *v) {
+  (void)c;
+  if (ck_left >= 0 && ck_left-- == 0) return 1;
+  *v = ck_kind == 2 ? 0xFF : p == 0x8345 ? ck_reg[ck_sel] : p == 0x8347 && !ck_kind ? ck_mem[ck_lo % sizeof ck_mem] : 0xFF;
+  return 0;
+}
+static void test_check(void) {
+  uint8_t s[4];
+  int n;
+  memset(&be, 0, sizeof be);
+  be.port_write = ck_w; be.port_read = ck_r;
+  for (ck_kind = 0; ck_kind < 3; ++ck_kind) {
+    memset(ck_reg, 0, sizeof ck_reg); ck_reg[ISA8888_GF1_REG_DMA_CTRL] = 0x40; ck_left = -1;
+    CHECK(isa8888_gf1_check(&be, 0x8240, s) == ck_kind);
+    CHECK(s[0] == (ck_kind == 2 ? 0xFF : 1) && s[1] == (ck_kind == 2 ? 0xFF : 0));
+    CHECK(ck_kind ? s[2] == 0xFF && s[3] == 0xFF : s[2] == 0x55 && s[3] == 0xAA);
+  }
+  ck_kind = 0;
+  for (n = 0; ; ++n) {                 /* a slow access anywhere ends it */
+    int k;
+    ck_left = n; k = isa8888_gf1_check(&be, 0x8240, s);
+    if (k == 0) break;
+    CHECK(k == -1);
+  }
+  CHECK(n == 36);
+}
+
 int main(void)
 {
   test_regs();
+  test_check();
   test_upload();
   printf(fails ? "gf1: %d FAILED\n" : "gf1: all passed\n", fails);
   return fails ? 1 : 0;

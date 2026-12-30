@@ -31,7 +31,7 @@ static const char fw[] = "picogus-multi v4";
 static int open_port(const bus *b, uint16_t hp)
 {
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
-  int i, n = isa8888_setup_windows(b->alias, open_what & ISA8888_OPEN_VGA ? ISA8888_SETUP_ALT_VGA : 0, w);
+  int i, n = isa8888_setup_windows(b->alias, (open_what & ISA8888_OPEN_VGA ? ISA8888_SETUP_ALT_VGA : 0) | (open_what & ISA8888_OPEN_NO_280 ? ISA8888_SETUP_ALT_DISKS : 0), w);
   for (i = 0; i < n; ++i)
     if (hp >= w[i].base && hp < w[i].base + (1u << w[i].size_log2)) return 1;
   return 0;
@@ -214,6 +214,10 @@ int main(void)
   /* next to a VGA that is off: both are found in one boot */
   CHECK(run(&b, C_PGUS | C_GUS | C_VGA_OFF, 1, 0x8000, &f, -1) == 0 && f.pgus && f.gus && f.video_woken);
   /* a boot set up without the control port: it is not asked */
+  /* `setup disks`: nothing at 280h-2FFh is asked, the rest is found */
+  open_what = ISA8888_OPEN_PGUS | ISA8888_OPEN_NO_280;
+  CHECK(run(&b, C_FDC | C_PGUS | C_GUS | C_NE2K | C_PGFX | C_PMEM, 1, 0x8000, &f, -1) == 0);
+  CHECK(f.fdc && f.gus && f.pgus && f.ne2k && !f.pgfx && !f.picomem && !f.video);
   open_what = ISA8888_OPEN_VGA;
   CHECK(run(&b, C_PGUS | C_GUS, 1, 0x8000, &f, -1) == 0 && f.gus && !f.pgus && !b.pg_asked);
   open_what = ISA8888_OPEN_PGUS | ISA8888_OPEN_VGA;

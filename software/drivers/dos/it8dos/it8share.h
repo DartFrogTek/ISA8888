@@ -31,6 +31,10 @@
  * Code that runs in an interrupt must not wait for a turn of the program it
  * interrupted: that one cannot go on.  It comes back later, or does without.
  *
+ * IT8SH_LAYOUT before the include: only what the block looks like.
+ * IT8SH_NO_TURNS: only looks at the block, no access goes by it.
+ * IT8SH_TOUCH: times its accesses itself, and notes each with it8sh_touch().
+ *
  * The one who includes this has it8sh_t (a pointer type to the block that
  * reaches low memory) and it8sh_tsc(), the low half of the CPU's time stamp
  * counter.
@@ -61,7 +65,8 @@
 typedef struct it8_share {
   char id[8];
   u16 version;
-  u16 guard;          /* the floppy controller's status port, 0 = no fd8888: a read there harms nothing */
+  u16 guard;          /* a port whose read harms nothing: the floppy controller's status, else IT8SH_LOOK.
+                         0 = none of the real-mode drivers is loaded */
   u8 stopped;         /* an access was slow: nobody touches the card any more */
   u8 turn;            /* whose DMA is armed */
   u8 last;            /* the last access, IT8SH_LAST_* */
@@ -86,19 +91,34 @@ typedef struct it8_share {
   u32 net_calls;
   u16 net_port;
   u8 net_bits;        /* of net_port: a packet is there */
-  u8 pad2;
+  u8 disks;           /* IT8SH_HD, IT8SH_ID, IT8SH_BOOT: the disk drivers that are there */
   u32 pace_sb;        /* IT8SH_PACE_SB_US */
 } it8_share;
 
 typedef char it8_share_fits[sizeof(it8_share) <= IT8SH_PARAS * 16u ? 1 : -1];
 
+#ifdef IT8SH_LAYOUT
+#define IT8SH_NO_TURNS
+#else
 static it8sh_t sh;
+#endif
 
+#define IT8SH_HD   1u                 /* hd8888 */
+#define IT8SH_ID   2u                 /* id8888 */
+#define IT8SH_BOOT 4u                 /* the disk that the PC started from */
+/* The guard port when its owner leaves memory: another driver's that is still there. */
+#define IT8SH_LOOK(alias) \
+  (sh->net_port ? sh->net_port : sh->cd ? (u16)((alias) + 0x251u) : \
+   (sh->disks & IT8SH_HD) ? (u16)((alias) + 0x220u) : sh->disks ? (u16)((alias) + 0x7EEu) : (u16)0)
+
+#ifndef IT8SH_NO_TURNS
+#ifdef IT8SH_TOUCH
 static void it8sh_touch(u8 last)
 {
   sh->last_tsc = it8sh_tsc();
   sh->last = last;
 }
+#endif
 
 /* Before an access of someone else than the one whose DMA runs. */
 static void it8sh_pace(void)
@@ -129,5 +149,6 @@ static void it8sh_init(u32 us_mult)
   sh->pace_sb = (u32)(((uint64_t)IT8SH_PACE_SB_US << 32) / us_mult);
   sh->keep = (u32)(((uint64_t)IT8SH_KEEP_US << 32) / us_mult);
 }
+#endif
 
 #endif

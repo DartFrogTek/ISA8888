@@ -158,7 +158,7 @@ if /I "%CONFIG%"=="Debug" (
 )
 
 set "KERNEL_INCS=/I"%ROOT%\driver" /I"%ROOT%\include" /I"%WDKINC_KM%" /I"%WDKINC_SHARED%" /I"%WDKINC_KMCRT%" /I"%KMDFINC%""
-set "KERNEL_CFLAGS=/nologo /c /TC /W3 /WX- /Zl /GS /GR- /Gz /Oi /kernel /FC %OPT_FLAGS% %COMMON_DEFS% %CFG_DEFS% %KERNEL_INCS%"
+set "KERNEL_CFLAGS=/nologo /c /TC /W4 /external:anglebrackets /external:W3 /WX- /Zl /GS /GR- /Gz /Oi /kernel /FC %OPT_FLAGS% %COMMON_DEFS% %CFG_DEFS% %KERNEL_INCS%"
 
 set "DRIVER_SRCS=driver.c device.c queue.c interrupt.c trace.c it8888_pci.c it8888_io.c it8888_ddma.c fdc_hw.c fdc_cmd.c fdc_dma.c fdc_media.c fdc_rw.c"
 set "OBJLIST="
@@ -185,7 +185,7 @@ if /I "%CONFIG%"=="Debug" (
 ) else (
     set "TOOL_OPT=/O2 /Zi /MD"
 )
-cl /nologo /TC /W3 /WX- %TOOL_OPT% %TOOL_DEFS% /I"%ROOT%\include" /Fo"%TOOL_OBJ%\main.obj" /Fd"%TOOL_OUT%\dftfdcctl.pdb" /Fe"%TOOL_OUT%\dftfdcctl.exe" "%ROOT%\tools\dftfdcctl\main.c"
+cl /nologo /TC /W4 /external:anglebrackets /external:W3 /WX- %TOOL_OPT% %TOOL_DEFS% /I"%ROOT%\include" /Fo"%TOOL_OBJ%\main.obj" /Fd"%TOOL_OUT%\dftfdcctl.pdb" /Fe"%TOOL_OUT%\dftfdcctl.exe" "%ROOT%\tools\dftfdcctl\main.c"
 if errorlevel 1 exit /b 1
 
 copy /Y "%DRV_OUT%\dftfdc.sys" "%DIST%\" >nul

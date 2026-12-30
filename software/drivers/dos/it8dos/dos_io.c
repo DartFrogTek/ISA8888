@@ -31,7 +31,7 @@ u32 it8_in32(u16 port) {
 
 #if defined(__WATCOMC__)
   {
-  u32 v;
+  u32 v = 0;
   /* PCI config mechanism #1 needs 32-bit I/O through CF8/CFC.
      The build script uses -3, and .386 makes the inline assembler accept EAX
      even if an older/hand-run command accidentally defaults to 8086 mode. */

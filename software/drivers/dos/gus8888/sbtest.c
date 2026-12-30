@@ -11,6 +11,7 @@
  *                  plays: they must be the same, and the tone must go on afterwards
  *   sbtest E:      then writes, reads and compares a file on that drive (hd8888) while a
  *                  tone plays: the tone must not stop for it.  The file goes away again
+ *   sbtest E: F:   the same on both drives (hd8888 and id8888), a piece on each in turns
  *   sbtest gus     then with a GUS next to it (gus8888 /both): its timer, and an upload
  *                  eight times a second from its interrupt, while each tone plays
  *   sbtest net     (real mode) pings the router meanwhile, through a packet driver
@@ -470,14 +471,18 @@ static int flop(void)
 }
 
 /* A disk without DMA (hd8888): it and the sound go on side by side. */
-static int disk(char letter)
+static int disk(char letter, char other)
 {
   static u8 b[4096];
-  char name[] = "X:\\SBTEST.TMP";
+  char name[] = "X:\\SBTEST.TMP", name2[] = "X:\\SBTEST.TMP", what[24];
   u32 t, done, want, n;
   unsigned i, k, turn = 0;
-  int how, rc = 0, h, bad;
+  int how, rc = 0, h, bad, hs[2], two = other != 0, w;
   name[0] = letter;
+  name2[0] = other;
+  sprintf(what, two ? "disks %c: and %c:" : "disk %c:", letter, other);
+  if (two)
+    unlink(name2);
   unlink(name);                       /* one that a crash left behind cannot be opened */
   for (how = 1; how <= 5; how += how == 2 ? 3 : 1) {
     const char *why = "";
@@ -489,27 +494,37 @@ static int disk(char letter)
     t = *TICKS;
     do {
       ++turn;
-      if ((h = open(name, O_RDWR | O_BINARY | O_CREAT | O_TRUNC, S_IREAD | S_IWRITE)) < 0) {
-        why = ", NO file can be made there";
+      for (w = 0; w <= two; ++w)
+        if ((hs[w] = open(w ? name2 : name, O_RDWR | O_BINARY | O_CREAT | O_TRUNC, S_IREAD | S_IWRITE)) < 0) {
+          why = ", NO file can be made there";
+          if (w)
+            close(hs[0]);
+          break;
+        }
+      if (*why)
         break;
-      }
       for (k = 0; k < 16u; ++k) {
         for (i = 0; i < sizeof b; ++i)
           b[i] = (u8)(i * 7u + (i >> 8) * 31u + k * 13u + turn);
-        if (write(h, b, sizeof b) != (int)sizeof b)
-          why = ", NOT written";
+        for (w = 0; w <= two; ++w)
+          if (write(hs[w], b, sizeof b) != (int)sizeof b)
+            why = ", NOT written";
       }
-      (void)lseek(h, 0, SEEK_SET);
-      for (k = 0; k < 16u && !*why; ++k) {
+      for (w = 0; w <= two; ++w)
+        (void)lseek(hs[w], 0, SEEK_SET);
+      for (k = 0; k < (two ? 32u : 16u) && !*why; ++k) {
+        unsigned part = two ? k / 2u : k;
+        h = hs[two ? k & 1u : 0];
         memset(b, 0, sizeof b);
         if (read(h, b, sizeof b) != (int)sizeof b)
           why = ", NOT read";
         for (i = 0; i < sizeof b && !*why; ++i)
-          if (b[i] != (u8)(i * 7u + (i >> 8) * 31u + k * 13u + turn))
+          if (b[i] != (u8)(i * 7u + (i >> 8) * 31u + part * 13u + turn))
             why = ", read WRONG";
       }
-      close(h);
-      n += 64u;
+      for (w = 0; w <= two; ++w)
+        close(hs[w]);
+      n += two ? 128u : 64u;
     } while (!*why && *TICKS - t < 73ul);
     done = *TICKS - t;
     want = irqs;
@@ -517,12 +532,14 @@ static int disk(char letter)
     t = want;
     want = done * 549254ul / 10000ul * rate(how) / 1000ul / HALF;
     bad = *why || t + 3u + want / 12u < want || t > want + 2u + want / 100u;
-    printf("%s  %s Sound Blaster and disk %c:, %s: %lu KB written and compared in %lu s%s, %lu interrupts meanwhile, %lu expected\n",
-           bad ? "FAIL" : "PASS", MODE, letter, how == 1 ? "14h" : how == 2 ? "1Ch" : "16 bits on DMA 5", n, done * 10u / 182u, why, t, want);
+    printf("%s  %s Sound Blaster and %s, %s: %lu KB written and compared in %lu s%s, %lu interrupts meanwhile, %lu expected\n",
+           bad ? "FAIL" : "PASS", MODE, what, how == 1 ? "14h" : how == 2 ? "1Ch" : "16 bits on DMA 5", n, done * 10u / 182u, why, t, want);
     said();
     rc |= bad ? 5 : 0;
   }
   unlink(name);
+  if (two)
+    unlink(name2);
   return rc;
 }
 
@@ -610,7 +627,7 @@ int main(int argc, char **argv)
   const char *u = getenv("ULTRASND");
   u32 t;
   int rc = 0, floppy = 0, i;
-  char letter = 0;
+  char letter = 0, other = 0;
   setbuf(stdout, NULL);
 #ifndef PM16
   (void)no_questions();
@@ -627,13 +644,13 @@ int main(int argc, char **argv)
     floppy |= !strcmp(argv[i], "flop");
     gus |= !strcmp(argv[i], "gus");
     if (argv[i][0] && argv[i][1] == ':' && !argv[i][2])
-      letter = (char)(argv[i][0] & 0xDF);
+      *(letter ? &other : &letter) = (char)(argv[i][0] & 0xDF);
 #ifdef HAS_NET
     net |= !strcmp(argv[i], "net");
 #endif
   }
 #ifdef PM16
-  gus = floppy = letter = 0;          /* one handler only, and no files */
+  gus = floppy = letter = other = 0;          /* one handler only, and no files */
   if (pm16_enter()) {
     puts("FAIL  no DPMI host for 16-bit programs: hdpmi16i -r");
     return 5;
@@ -695,7 +712,7 @@ int main(int argc, char **argv)
   if (floppy)
     rc |= flop();
   if (letter)
-    rc |= disk(letter);
+    rc |= disk(letter, other);
   if (gus)
     rc |= gus_end(*TICKS - t);
 #ifdef HAS_NET

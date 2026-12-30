@@ -131,7 +131,7 @@ static void m_sleep(void *c, uint32_t ms)
   clk += (uint32_t)(ms * 1000ul);
   put(K_SLEEP, 0, 0, ms);
 }
-static uint8_t dmabuf[256];
+static uint8_t dmabuf[1024];
 static int m_dmaw(void *c, uint32_t off, const uint8_t *d, uint32_t n)
 {
   (void)c;

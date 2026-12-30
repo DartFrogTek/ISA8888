@@ -6,6 +6,7 @@
  * 8-bit slot.  NE_QEMU=n with n > 8: the access after n of them takes 50 ms, as a card that hangs.
  */
 #define IT8TSR_NO_PCI
+#define IT8TSR_NO_CFG
 u16 it8_alias = 0x8000u;
 #define hw_in8 qe_in8
 #define hw_out8(p, v) ((void)outp((p), (v)))

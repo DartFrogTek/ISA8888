@@ -67,6 +67,8 @@ ${CC:-cc} $cflags \
 ${CC:-cc} $cflags \
   "$here/test_ide.c" "$core/cards/isa8888_ide.c" -o "$out/test_ide"
 ${CC:-cc} $cflags \
+  "$here/test_ide_disk.c" "$core/cards/isa8888_ide_disk.c" "$core/cards/isa8888_ide.c" -o "$out/test_ide_disk"
+${CC:-cc} $cflags \
   "$here/test_multi.c" "$core/cards/isa8888_multi.c" -o "$out/test_multi"
 ${CC:-cc} $cflags \
   "$here/test_pgus.c" "$core/cards/isa8888_pgus.c" "$core/cards/isa8888_mke.c" "$core/cards/isa8888_gf1.c" -o "$out/test_pgus"
@@ -116,6 +118,7 @@ ${CC:-cc} $cflags -D_DEFAULT_SOURCE -I"$core/cards" \
 "$out/test_scsi"
 "$out/test_scsi_disk"
 "$out/test_ide"
+"$out/test_ide_disk"
 "$out/test_multi"
 "$out/test_pgus"
 "$out/test_ports"

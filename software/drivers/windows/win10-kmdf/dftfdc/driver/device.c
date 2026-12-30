@@ -143,7 +143,8 @@ DftFdcCreateDevice(
        can tighten it if desired.
     */
     {
-        DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)");
+        UNICODE_STRING sddl;
+        RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)");
         status = WdfDeviceInitAssignSDDLString(DeviceInit, &sddl);
         if (!NT_SUCCESS(status)) {
             DftFdcTrace("WdfDeviceInitAssignSDDLString failed %!STATUS!\n", status);

@@ -696,18 +696,18 @@ static void log_fdc_result_line(HANDLE log, const char* prefix, ULONG lba, const
 
     if (log == INVALID_HANDLE_VALUE) return;
 
-    _snprintf(line, sizeof(line) - 1, "%s lba=%lu status=0x%08lx result_len=%lu result=",
+    snprintf(line, sizeof(line), "%s lba=%lu status=0x%08lx result_len=%lu result=",
               prefix, lba, r->Status, r->ResultLength);
     line[sizeof(line) - 1] = 0;
     WriteFile(log, line, (DWORD)strlen(line), &wrote, NULL);
 
     for (i = 0; i < r->ResultLength && i < DFTFDC_MAX_FDC_RESULT_BYTES; i++) {
-        _snprintf(line, sizeof(line) - 1, "%02x%s", r->Result[i], (i + 1 == r->ResultLength) ? "" : " ");
+        snprintf(line, sizeof(line), "%02x%s", r->Result[i], (i + 1 == r->ResultLength) ? "" : " ");
         line[sizeof(line) - 1] = 0;
         WriteFile(log, line, (DWORD)strlen(line), &wrote, NULL);
     }
 
-    _snprintf(line, sizeof(line) - 1, "\r\n");
+    snprintf(line, sizeof(line), "\r\n");
     WriteFile(log, line, (DWORD)strlen(line), &wrote, NULL);
 }
 
@@ -718,7 +718,7 @@ static int ddma_safe_reset_recal(HANDLE h, HANDLE log, ULONG lba, const char* wh
     char line[256];
 
     if (log != INVALID_HANDLE_VALUE) {
-        _snprintf(line, sizeof(line) - 1, "DDMA_SAFE_RECOVERY lba=%lu why=%s\r\n", lba, why);
+        snprintf(line, sizeof(line), "DDMA_SAFE_RECOVERY lba=%lu why=%s\r\n", lba, why);
         line[sizeof(line) - 1] = 0;
         WriteFile(log, line, (DWORD)strlen(line), &wrote, NULL);
     }
@@ -823,7 +823,7 @@ static int cmd_read_sector(HANDLE h, int argc, char** argv)
 
     if (out.Status != 0) {
         if (out.DataBytesRead != 0) {
-            _snprintf(partialPath, sizeof(partialPath) - 1, "%s.partial", argv[2]);
+            snprintf(partialPath, sizeof(partialPath), "%s.partial", argv[2]);
             partialPath[sizeof(partialPath) - 1] = 0;
             if (write_blob(partialPath, out.Data, (DWORD)out.DataBytesRead)) {
                 printf("wrote partial %s (%lu bytes)\n", partialPath, out.DataBytesRead);
@@ -938,11 +938,11 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
         return 1;
     }
 
-    _snprintf(badmapPath, sizeof(badmapPath) - 1, "%s.badmap.txt", argv[2]);
+    snprintf(badmapPath, sizeof(badmapPath), "%s.badmap.txt", argv[2]);
     badmapPath[sizeof(badmapPath) - 1] = 0;
     badmap = CreateFileA(badmapPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (badmap != INVALID_HANDLE_VALUE) {
-        _snprintf(line, sizeof(line) - 1,
+        snprintf(line, sizeof(line),
                   "# dftfdcctl dump-image badmap/recovery log\r\n# image=%s geometry=%s retries=%lu transfer=%s safe_ddma=%d\r\n",
                   argv[2], argv[1], maxRetries, transferName, safeDdma);
         line[sizeof(line) - 1] = 0;
@@ -988,7 +988,7 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
                 if ((out.DebugFlags & DFTFDC_READDBG_CHRN_MISMATCH) != 0) {
                     chrnMismatch++;
                     if (badmap != INVALID_HANDLE_VALUE && chrnMismatch <= 64) {
-                        _snprintf(line, sizeof(line) - 1,
+                        snprintf(line, sizeof(line),
                                   "WARN_CHRN_MISMATCH lba=%lu C/H/S=%lu/%lu/%lu attempt=%lu status=0x%08lx flags=0x%08lx result_len=%lu\r\n",
                                   lba, out.Cylinder, out.Head, out.Sector, attempt, out.Status, out.DebugFlags, out.ResultLength);
                         line[sizeof(line) - 1] = 0;
@@ -1000,7 +1000,7 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
                     printf("RECOVER lba=%lu C/H/S=%lu/%lu/%lu attempt=%lu status=0x%08lx flags=0x%08lx\n",
                            lba, out.Cylinder, out.Head, out.Sector, attempt, out.Status, out.DebugFlags);
                     if (badmap != INVALID_HANDLE_VALUE) {
-                        _snprintf(line, sizeof(line) - 1,
+                        snprintf(line, sizeof(line),
                                   "RECOVER lba=%lu C/H/S=%lu/%lu/%lu attempt=%lu status=0x%08lx flags=0x%08lx data_bytes=%lu result_len=%lu\r\n",
                                   lba, out.Cylinder, out.Head, out.Sector, attempt, out.Status, out.DebugFlags, out.DataBytesRead, out.ResultLength);
                         line[sizeof(line) - 1] = 0;
@@ -1030,18 +1030,18 @@ static int cmd_dump_image_common(HANDLE h, int argc, char** argv, ULONG transfer
                    lba, lastBad.Cylinder, lastBad.Head, lastBad.Sector, lastBad.Status, lastBad.DataBytesRead, lastBad.DebugFlags, lastBad.ResultLength);
 
             if (badmap != INVALID_HANDLE_VALUE) {
-                _snprintf(line, sizeof(line) - 1,
+                snprintf(line, sizeof(line),
                           "BAD lba=%lu C/H/S=%lu/%lu/%lu status=0x%08lx data_bytes=%lu last_msr=0x%02lx flags=0x%08lx result_len=%lu result=",
                           lba, lastBad.Cylinder, lastBad.Head, lastBad.Sector, lastBad.Status,
                           lastBad.DataBytesRead, lastBad.LastMsr & 0xffu, lastBad.DebugFlags, lastBad.ResultLength);
                 line[sizeof(line) - 1] = 0;
                 WriteFile(badmap, line, (DWORD)strlen(line), &lineWrote, NULL);
                 for (i = 0; i < lastBad.ResultLength && i < DFTFDC_MAX_FDC_RESULT_BYTES; i++) {
-                    _snprintf(line, sizeof(line) - 1, "%02x%s", lastBad.Result[i], (i + 1 == lastBad.ResultLength) ? "" : " ");
+                    snprintf(line, sizeof(line), "%02x%s", lastBad.Result[i], (i + 1 == lastBad.ResultLength) ? "" : " ");
                     line[sizeof(line) - 1] = 0;
                     WriteFile(badmap, line, (DWORD)strlen(line), &lineWrote, NULL);
                 }
-                _snprintf(line, sizeof(line) - 1, "\r\n");
+                snprintf(line, sizeof(line), "\r\n");
                 WriteFile(badmap, line, (DWORD)strlen(line), &lineWrote, NULL);
             }
 
@@ -1098,8 +1098,6 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
     ULONG maxAttempts;
     ULONG lba;
     ULONG attempt;
-    ULONG i;
-    ULONG ok;
     ULONG verified;
     ULONG single;
     ULONG recovered;
@@ -1181,11 +1179,11 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
         return 1;
     }
 
-    _snprintf(badmapPath, sizeof(badmapPath) - 1, "%s.verifylog.txt", argv[2]);
+    snprintf(badmapPath, sizeof(badmapPath), "%s.verifylog.txt", argv[2]);
     badmapPath[sizeof(badmapPath) - 1] = 0;
     badmap = CreateFileA(badmapPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (badmap != INVALID_HANDLE_VALUE) {
-        _snprintf(line, sizeof(line) - 1,
+        snprintf(line, sizeof(line),
                   "# dftfdcctl dump-image-verify log\r\n# image=%s geometry=%s attempts=%lu\r\n",
                   argv[2], argv[1], maxAttempts);
         line[sizeof(line) - 1] = 0;
@@ -1195,7 +1193,6 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
     }
 
     memset(filler, 0xF6, sizeof(filler));
-    ok = 0;
     verified = 0;
     single = 0;
     recovered = 0;
@@ -1236,7 +1233,7 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
                     sawMismatch = 1;
                     mismatch++;
                     if (badmap != INVALID_HANDLE_VALUE) {
-                        _snprintf(line, sizeof(line) - 1,
+                        snprintf(line, sizeof(line),
                                   "MISMATCH lba=%lu C/H/S=%lu/%lu/%lu attempt=%lu first_flags=0x%08lx new_flags=0x%08lx status=0x%08lx\r\n",
                                   lba, out.Cylinder, out.Head, out.Sector, attempt, best.DebugFlags, out.DebugFlags, out.Status);
                         line[sizeof(line) - 1] = 0;
@@ -1259,22 +1256,20 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
 
         if (haveBest) {
             if (haveVerified) {
-                ok++;
                 verified++;
                 if (sawMismatch && badmap != INVALID_HANDLE_VALUE) {
-                    _snprintf(line, sizeof(line) - 1,
+                    snprintf(line, sizeof(line),
                               "VERIFIED_AFTER_MISMATCH lba=%lu C/H/S=%lu/%lu/%lu flags=0x%08lx\r\n",
                               lba, best.Cylinder, best.Head, best.Sector, best.DebugFlags);
                     line[sizeof(line) - 1] = 0;
                     WriteFile(badmap, line, (DWORD)strlen(line), &lineWrote, NULL);
                 }
             } else {
-                ok++;
                 single++;
                 printf("SINGLE lba=%lu C/H/S=%lu/%lu/%lu attempts=%lu flags=0x%08lx; writing only full 512-byte copy\n",
                        lba, best.Cylinder, best.Head, best.Sector, maxAttempts, best.DebugFlags);
                 if (badmap != INVALID_HANDLE_VALUE) {
-                    _snprintf(line, sizeof(line) - 1,
+                    snprintf(line, sizeof(line),
                               "SINGLE lba=%lu C/H/S=%lu/%lu/%lu attempts=%lu status=0x%08lx flags=0x%08lx data_bytes=%lu result_len=%lu\r\n",
                               lba, best.Cylinder, best.Head, best.Sector, maxAttempts, best.Status, best.DebugFlags, best.DataBytesRead, best.ResultLength);
                     line[sizeof(line) - 1] = 0;
@@ -1293,7 +1288,7 @@ static int cmd_dump_image_verify(HANDLE h, int argc, char** argv)
             printf("BAD lba=%lu C/H/S=%lu/%lu/%lu status=0x%08lx data_bytes=%lu flags=0x%08lx; writing 0xF6 filler\n",
                    lba, lastBad.Cylinder, lastBad.Head, lastBad.Sector, lastBad.Status, lastBad.DataBytesRead, lastBad.DebugFlags);
             if (badmap != INVALID_HANDLE_VALUE) {
-                _snprintf(line, sizeof(line) - 1,
+                snprintf(line, sizeof(line),
                           "BAD lba=%lu C/H/S=%lu/%lu/%lu status=0x%08lx data_bytes=%lu last_msr=0x%02lx flags=0x%08lx result_len=%lu\r\n",
                           lba, lastBad.Cylinder, lastBad.Head, lastBad.Sector, lastBad.Status,
                           lastBad.DataBytesRead, lastBad.LastMsr & 0xffu, lastBad.DebugFlags, lastBad.ResultLength);

@@ -196,7 +196,7 @@ static NTSTATUS IrqDevFilterAdd(WDFDEVICE Device, WDFIORESREQLIST Req)
   /* whose interrupt controller to ask: the one of PCI bus 0, or of the ISA bus */
   WdfIoResourceRequirementsListSetInterfaceType(Req, bus == IT8888_IRQ_BUS_ISA ? Isa : PCIBus);
   if (n == 0) {
-    WDFIORESLIST with, without;
+    WDFIORESLIST with = NULL, without = NULL;
     st = WdfIoResourceListCreate(Req, &attrs, &with);
     if (NT_SUCCESS(st)) st = WdfIoResourceListCreate(Req, &attrs, &without);
     if (NT_SUCCESS(st)) st = WdfIoResourceListAppendDescriptor(with, &irq);
@@ -452,15 +452,15 @@ VOID It8888IrqFind(PDEVICE_CONTEXT ctx, PIT8888_IRQ_FIND io)
     return;
   (VOID)IoEnumerateDeviceObjectList(pci, NULL, 0, &room);
   room += 16;
-  all = (PDEVICE_OBJECT *)ExAllocatePoolWithTag(NonPagedPoolNx, room * sizeof(*all), IT8888_POOL_TAG);
-  out = (ACPI_EVAL_OUTPUT_BUFFER_V1 *)ExAllocatePoolWithTag(NonPagedPoolNx, PRT_BUFFER, IT8888_POOL_TAG);
+  all = (PDEVICE_OBJECT *)ExAllocatePoolZero(NonPagedPoolNx, room * sizeof(*all), IT8888_POOL_TAG);
+  out = (ACPI_EVAL_OUTPUT_BUFFER_V1 *)ExAllocatePoolZero(NonPagedPoolNx, PRT_BUFFER, IT8888_POOL_TAG);
   if (!all || !out || !NT_SUCCESS(IoEnumerateDeviceObjectList(pci, all, room * sizeof(*all), &n))) {
     n = 0;
     goto done;
   }
   io->Result = IT8888_IRQ_FIND_NO_TABLE;
   for (step = 0; step < IT8888_IRQ_FIND_STEPS; ++step) {
-    IRQ_BRIDGE b;
+    IRQ_BRIDGE b = {0};
     BOOLEAN found = FALSE;
     for (i = 0; i < n && !found; ++i)
       found = BridgeRead(all[i], ctx->CfgLock.Bus, &b) && b.Secondary == bus;

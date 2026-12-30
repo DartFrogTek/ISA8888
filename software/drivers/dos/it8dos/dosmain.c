@@ -9,6 +9,8 @@ static void usage(void) {
   puts("  it8dos test [sha=..] [out=..]        ; card setup, then test every card that answers (README_DOS.md)");
   puts("  it8dos cards                         ; card setup, then the list of cards that answer");
   puts("  it8dos setup                         ; the card setup alone: once per boot, for every card type");
+  puts("  it8dos setup disks                   ; the same with a SCSI card's port open too, for hd8888 and id8888 in one boot");
+  puts("  it8dos reboot                        ; restarts the PC");
   puts("  it8dos mode adlib                    ; PicoGUS to another mode: gus, sb, adlib, midi, psg, usb");
   puts("  it8dos dma                           ; after jemmex: keeps memory below 16 MB for gus8888");
   puts("  it8dos info");
@@ -160,6 +162,8 @@ static int run(int argc, char **argv) {
     return it8_cmd_cards(argc, argv);
   if (!strcmp(argv[1], "mode"))
     return it8_cmd_mode(argc, argv);
+  if (!strcmp(argv[1], "reboot"))
+    return it8_cmd_reboot();
   if (!strcmp(argv[1], "path"))
     return it8_cmd_path();
   if (!strcmp(argv[1], "gussetup"))

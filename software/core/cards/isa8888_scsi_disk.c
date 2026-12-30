@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* A hard disk on a SCSI card, by sectors: see isa8888_scsi_disk.h. */
 #include "isa8888_scsi_disk.h"
+#include "isa8888_part.h"
 #include <string.h>
 
 #define SD_BOTH (ISA8888_SCSI_FAST_READ | ISA8888_SCSI_FAST_WRITE)
@@ -273,26 +274,7 @@ int isa8888_scsi_disk_write(isa8888_scsi_disk *d, uint32_t lba, unsigned n, cons
   return 0;
 }
 
-static uint32_t sd_get32(const uint8_t *p) { return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0]; }
-
 int isa8888_scsi_disk_partition(const uint8_t *mbr, uint32_t *first, uint32_t *size, uint8_t *type)
 {
-  int i;
-  *first = *size = 0;
-  *type = 0;
-  if (mbr[510] != 0x55 || mbr[511] != 0xAA) return 0;
-  /* a boot sector: a jump, 512-byte sectors, 1 or 2 file tables, a hard disk's media byte */
-  if ((mbr[0] == 0xEB || mbr[0] == 0xE9) && !mbr[11] && mbr[12] == 2 && (mbr[16] == 1 || mbr[16] == 2) && mbr[21] == 0xF8) return 2;
-  for (i = 0; i < 4; ++i) {
-    const uint8_t *p = mbr + 446 + 16 * i;
-    uint8_t t = p[4];
-    if (!t) continue;
-    if (!*type) *type = t;                  /* what is there, for a message */
-    if (t != 1 && t != 4 && t != 6 && t != 0x0E) continue;
-    *type = t;
-    *first = sd_get32(p + 8);
-    *size = sd_get32(p + 12);
-    if (*first && *size) return 1;
-  }
-  return 0;
+  return isa8888_part_find(mbr, first, size, type);
 }

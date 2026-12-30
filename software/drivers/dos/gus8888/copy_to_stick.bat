@@ -19,28 +19,54 @@ if not exist %TO%\COMMAND.COM (
   exit /b 1
 )
 set MISSING=
-for %%f in (gus8888.exe gustest.exe gusflop.exe gusflop4.exe pgtest.exe pgtest4.exe sbtest.exe sbtest4.exe gus16.exe gustest2.exe sbtest2.exe dos4gw.exe gusload.bat HDPMI32i.EXE JEMMEX.EXE JLOAD.EXE QPIEMU.DLL) do if not exist dist\%%f (
+for %%f in (gus8888.exe gustest.exe gusflop.exe gusflop4.exe pgtest.exe pgtest4.exe sbtest.exe sbtest4.exe regplan.exe gus16.exe gustest2.exe sbtest2.exe dos4gw.exe gusload.bat HDPMI32i.EXE JEMMEX.EXE JLOAD.EXE QPIEMU.DLL) do if not exist dist\%%f (
   echo Missing: dist\%%f
   set MISSING=1
 )
-for %%f in (it8dos.exe fd8888.exe ne8888.exe nettest.exe hd8888.exe hdtest.exe cd8888.exe cdtest.exe) do if not exist ..\it8dos\dist\%%f (
+for %%f in (it8dos.exe fd8888.exe ne8888.exe nettest.exe hd8888.exe id8888.exe rd8888.exe hdtest.exe cd8888.exe cdtest.exe) do if not exist ..\it8dos\dist\%%f (
   echo Missing: ..\it8dos\dist\%%f
   set MISSING=1
 )
-if defined MISSING exit /b 1
+if defined MISSING (
+  echo Build first: ..\it8dos\build.ps1 builds all of them.
+  exit /b 1
+)
+rem a program from before the last change of its source would be tested in place of the new one
+powershell -NoProfile -Command "$c='..\..\..\core'; $new=@(Get-ChildItem *.c,*.h,*.asm,..\it8dos\*.c,..\it8dos\*.h; Get-ChildItem $c\cards,$c\hw,$c\fdc,$c\include -Recurse -Include *.c,*.h) | Sort-Object LastWriteTime | Select-Object -Last 1; $old=@(foreach ($f in 'gus8888','gustest','gusflop','gusflop4','pgtest','pgtest4','sbtest','sbtest4','regplan','gus16','gustest2','sbtest2') { Get-Item dist\$f.exe }; foreach ($f in 'it8dos','fd8888','ne8888','nettest','hd8888','id8888','rd8888','hdtest','cd8888','cdtest') { Get-Item ..\it8dos\dist\$f.exe }) | Sort-Object LastWriteTime | Select-Object -First 1; if ($old.LastWriteTime -lt $new.LastWriteTime) { Write-Host ('Old program: ' + $old.Name + ' is from before the last change of ' + $new.Name + '.'); exit 1 }"
+if errorlevel 1 (
+  echo Nothing was copied. Build first: ..\it8dos\build.ps1 builds all of them.
+  exit /b 1
+)
 
-for %%f in (gus8888.exe gustest.exe gusflop.exe gusflop4.exe pgtest.exe pgtest4.exe sbtest.exe sbtest4.exe gus16.exe gustest2.exe sbtest2.exe dos4gw.exe gusload.bat HDPMI32i.EXE JEMMEX.EXE JLOAD.EXE QPIEMU.DLL) do (
+for %%f in (gus8888.exe gustest.exe gusflop.exe gusflop4.exe pgtest.exe pgtest4.exe sbtest.exe sbtest4.exe regplan.exe gus16.exe gustest2.exe sbtest2.exe dos4gw.exe gusload.bat HDPMI32i.EXE JEMMEX.EXE JLOAD.EXE QPIEMU.DLL) do (
   copy /y dist\%%f %TO%\ >nul
   if errorlevel 1 goto fail
 )
-for %%f in (it8dos.exe fd8888.exe ne8888.exe nettest.exe hd8888.exe hdtest.exe cd8888.exe cdtest.exe) do (
+for %%f in (it8dos.exe fd8888.exe ne8888.exe nettest.exe hd8888.exe id8888.exe rd8888.exe hdtest.exe cd8888.exe cdtest.exe) do (
   copy /y ..\it8dos\dist\%%f %TO%\ >nul
   if errorlevel 1 goto fail
 )
-for %%f in (doomgus.bat regress.bat pgmode.bat) do (
+for %%f in (doomgus.bat regress.bat regide.bat regall.bat pgmode.bat) do (
   copy /y %%f %TO%\ >nul
   if errorlevel 1 goto fail
 )
+
+rem ideboot: what the CompactFlash card on a sound card's IDE port needs to start the PC, from this stick's own DOS
+for %%f in (ideboot.bat scsiboot.bat games2hd.bat) do (
+  copy /y ..\ideboot\%%f %TO%\ >nul
+  if errorlevel 1 goto fail
+)
+if not exist %TO%\CFBOOT md %TO%\CFBOOT
+for %%f in (KERNEL.SYS COMMAND.COM) do if exist %TO%\CFBOOT\%%f attrib -r -s -h %TO%\CFBOOT\%%f
+xcopy /h /y /q %TO%\COMMAND.COM %TO%\CFBOOT\ >nul
+if errorlevel 1 goto fail
+if exist %TO%\KERNEL.SYS xcopy /h /r /y /q %TO%\KERNEL.SYS %TO%\CFBOOT\ >nul
+if not exist %TO%\KERNEL.SYS echo %TO% has no KERNEL.SYS: ideboot needs FreeDOS on the stick.
+for %%f in (KERNEL.SYS COMMAND.COM) do if exist %TO%\CFBOOT\%%f attrib -r -s -h %TO%\CFBOOT\%%f
+copy /y ..\ideboot\cfboot.cfg %TO%\CFBOOT\CONFIG.SYS >nul
+if errorlevel 1 goto fail
+copy /y ..\ideboot\cfboot.bat %TO%\CFBOOT\AUTOEXEC.BAT >nul
+if errorlevel 1 goto fail
 
 rem for games with a 16-bit DOS extender: from HX, like HDPMI32i.EXE
 if exist dist\HDPMI16i.EXE copy /y dist\HDPMI16i.EXE %TO%\ >nul
@@ -123,8 +149,12 @@ if errorlevel 1 echo Please put the line STACKS=18,512 into %TO%\%CFG%: Duke Nuk
 
 :done
 echo Done. Start the PC from %TO% and type: regress
+echo Everything that fits the cards in the PC, with restarts in between, first after a power-off: regress all
 echo With a SCSI card, first after a power-off: regress scsi
 echo For Doom alone: doomgus
+echo To test everything with the PC started from the IDE disk, first after a power-off: regress ide
+echo For Doom played from memory: doomgus ram
+echo To start the PC from a CompactFlash card on the Sound Blaster's IDE port: ideboot, from a SCSI disk: scsiboot
 echo For the PicoGUS as AdLib, Tandy and CMS, MIDI or Sound Blaster, or another Sound Blaster, alone or with a GUS: pgmode
 exit /b 0
 

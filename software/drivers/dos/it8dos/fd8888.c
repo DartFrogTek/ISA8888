@@ -109,6 +109,7 @@ u32 it8_clock_us(void) { return now32(); }
 #elif defined(FD_QEMU)
 #define IT8TSR_HW "fd8888_qemu.c"
 #endif
+#define IT8SH_TOUCH
 #include "it8tsr.h"
 
 /* ---- the platform: every access timed with interrupts off, so an interrupt
@@ -615,7 +616,7 @@ static void __far work_leave(void) {
   drive.motor_off_ms = 0;
   isa8888_floppy_poll(f);
   isa8888_svc_close(&svc);
-  sh->guard = sh->net_port;
+  sh->guard = IT8SH_LOOK(it8_alias);
   _dos_setvect(0x13, old13);
   _dos_setvect(0x08, old08);
   *BDA_EQUIP = old_equip;
@@ -766,6 +767,7 @@ static int unload(void) {
   return 0;
 }
 
+#ifndef FD_SIM
 /* In virtual 8086 mode (JEMMEX) the card's DMA still goes to physical
    addresses: the buffer must be where its address says.  VCPI knows.
    Windows' DOS box has no VCPI. */
@@ -790,6 +792,7 @@ static int dma_is_there(void) {
       return 0;
   return 1;
 }
+#endif
 
 /* A block that does not cross a 64 KB line; what it holds stays with this
    program when it goes resident. */
@@ -959,7 +962,7 @@ int main(void) {
   turns_on();
   f = isa8888_floppy_create(&be, &fo, NULL, 0);
   if (!f || be.port_read(be.ctx, sh->guard, &m) || m == 0xFF) {
-    sh->guard = sh->net_port;
+    sh->guard = IT8SH_LOOK(it8_alias);
     say(stopped ? "The card took too long to answer. Power off at the wall for 30 seconds.\r\n"
                 : "No floppy controller answers.\r\n");
     return 1;

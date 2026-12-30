@@ -118,23 +118,33 @@ static void nc_release(isa8888_scsi *s)
   (void)nc_rd(s, NC_R_CLR);
 }
 
-int isa8888_scsi_wake(const isa8888_backend *be, uint16_t wake, uint16_t p379, uint16_t isa_port, uint16_t port)
+/* the key, then `cfg`: 80h | base number, or 0 = off.  `look` is read behind it. */
+static int nc_config(const isa8888_backend *be, uint16_t wake, uint16_t p379, uint8_t cfg, uint16_t look)
 {
   /* the numbers of Linux's g_NCR5380.c for the 53C400A and the DTC436 */
   static const uint8_t key[4] = { 0xB9, 0xC5, 0xAE, 0xA6 };
-  static const uint16_t base[8] = { 0x220, 0x240, 0x280, 0x2A0, 0x2C0, 0x300, 0x320, 0x340 };
-  int i, k, turn;
+  int k;
   uint8_t v;
+  if (be->port_write(be->ctx, wake, 0x59) != 0) return -1;
+  for (k = 0; k < 4; ++k)                       /* no read in between: the key may start over */
+    if (be->port_write(be->ctx, p379, key[k]) != 0) return -1;
+  if (be->port_write(be->ctx, p379, cfg) != 0) return -1;
+  return be->port_read(be->ctx, look, &v) != 0 ? -1 : 0;
+}
+
+int isa8888_scsi_off(const isa8888_backend *be, uint16_t wake, uint16_t p379, uint16_t look)
+{
+  return nc_config(be, wake, p379, 0, look);
+}
+
+int isa8888_scsi_wake(const isa8888_backend *be, uint16_t wake, uint16_t p379, uint16_t isa_port, uint16_t port)
+{
+  static const uint16_t base[8] = { 0x220, 0x240, 0x280, 0x2A0, 0x2C0, 0x300, 0x320, 0x340 };
+  int i;
   for (i = 0; i < 8 && base[i] != isa_port; ++i) { }
   if (i == 8 || (i > 1 && i < 5)) return 1;
-  for (turn = 0; turn < 2; ++turn) {            /* off, then on */
-    if (be->port_write(be->ctx, wake, 0x59) != 0) return -1;
-    for (k = 0; k < 4; ++k)                     /* no read in between: the key may start over */
-      if (be->port_write(be->ctx, p379, key[k]) != 0) return -1;
-    if (be->port_write(be->ctx, p379, (uint8_t)(turn ? 0x80 | i : 0)) != 0) return -1;
-    if (be->port_read(be->ctx, port, &v) != 0) return -1;
-  }
-  return 0;
+  if (nc_config(be, wake, p379, 0, port) != 0) return -1;
+  return nc_config(be, wake, p379, (uint8_t)(0x80 | i), port);
 }
 
 int isa8888_scsi_open(isa8888_scsi *s, const isa8888_backend *be, uint16_t port)

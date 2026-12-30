@@ -62,6 +62,19 @@ int isa8888_gf1_peek(const isa8888_backend *be, uint16_t base, uint32_t addr, ui
   if ((e = isa8888_gf1_dram_addr(be, base, addr)) != 0) return e;
   return R(base + ISA8888_GF1_DRAMIO, v);
 }
+int isa8888_gf1_check(const isa8888_backend *be, uint16_t base, uint8_t seen[4]) {
+  seen[0] = seen[1] = seen[2] = seen[3] = 0;
+  if (isa8888_gf1_write8(be, base, ISA8888_GF1_REG_RESET, 0x01) != 0) return -1;
+  if (isa8888_gf1_read8(be, base, ISA8888_GF1_REG_RESET, &seen[0]) != 0) return -1;
+  if (isa8888_gf1_write8(be, base, ISA8888_GF1_REG_DMA_CTRL, 0) != 0) return -1;
+  if (isa8888_gf1_read8(be, base, ISA8888_GF1_REG_DMA_CTRL, &seen[1]) != 0) return -1;
+  if (isa8888_gf1_poke(be, base, 0x100, 0x55) != 0) return -1;
+  if (isa8888_gf1_peek(be, base, 0x100, &seen[2]) != 0) return -1;
+  if (isa8888_gf1_poke(be, base, 0x100, 0xAA) != 0) return -1;
+  if (isa8888_gf1_peek(be, base, 0x100, &seen[3]) != 0) return -1;
+  if (seen[2] == 0x55 && seen[3] == 0xAA) return 0;
+  return seen[0] == 0xFF && seen[1] == 0xFF ? 2 : 1;
+}
 int isa8888_gf1_dram_fill(const isa8888_backend *be, uint16_t base, uint32_t addr, uint32_t n, uint8_t v) {
   uint32_t i;
   int e;

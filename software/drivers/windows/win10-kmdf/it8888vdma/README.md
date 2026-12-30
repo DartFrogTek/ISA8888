@@ -123,7 +123,7 @@ cd software\drivers\windows\win10-kmdf\it8888vdma
 powershell -ExecutionPolicy Bypass -File .\install_rebuild_it8888vdma_signed.ps1 -Configuration Debug -Platform x64
 ```
 
-Add `-SkipBuild` to sign and install what is already built.  Then **reboot before any DDMA**: DDMA right after a reinstall blue-screened once.  Restart from the Start menu, not the power button: Windows finishes moving the card to the new driver in the background, and a hard power-off right after an install lost that twice (2026-12-15), leaving the card on `machine.inf` after the boot.  Check with:
+Add `-SkipBuild` to sign and install what is already built.  Then **reboot before any DDMA**: DDMA right after a reinstall blue-screened once.  Restart from the Start menu, not the power button: Windows finishes moving the card to the new driver in the background, and a hard power-off right after an install lost that twice (2026-12-15), leaving the card on `machine.inf` after the boot. It happened again on 2026-12-30 with a shutdown within a minute of the install. Since then the script writes the install to the disk before it ends (the next install, the same day, was still there after a power-off).  Check with:
 
 ```powershell
 .\dist\Debug_x64\it8888ctl.exe version

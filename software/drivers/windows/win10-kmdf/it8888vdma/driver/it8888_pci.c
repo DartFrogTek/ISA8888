@@ -79,11 +79,8 @@ static ULONG CfgHalRead32(UCHAR bus, UCHAR dev, UCHAR fn, UCHAR off)
   RtlZeroMemory(&slot, sizeof(slot));
   slot.u.bits.DeviceNumber = dev;
   slot.u.bits.FunctionNumber = fn;
-#pragma warning(push)
-#pragma warning(disable:4996)
   if (HalGetBusDataByOffset(PCIConfiguration, bus, slot.u.AsULONG, &v, off, 4) != 4)
     v = 0xFFFFFFFFu;
-#pragma warning(pop)
   return v;
 }
 
@@ -191,13 +188,11 @@ VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx)
   RtlZeroMemory(&slot, sizeof(slot));
   slot.u.bits.DeviceNumber = ctx->CfgLock.PDev;
   slot.u.bits.FunctionNumber = ctx->CfgLock.PFn;
-#pragma warning(push)
-#pragma warning(disable:4996)
   if (HalGetBusDataByOffset(PCIConfiguration, ctx->CfgLock.PBus, slot.u.AsULONG, &bc, 0x3E, 2) != 2)
     bc = 0xFFFF;
   if (bc != 0xFFFF)
   {
-    bc &= (USHORT)~0x0400u;            /* bit 10 is write-1-to-clear */
+    bc &= 0xFBFFu;            /* bit 10 is write-1-to-clear */
     v = (USHORT)(bc | 0x0040u);        /* secondary bus reset on */
     It8888BridgeWrite(ctx->CfgLock.PBus, ctx->CfgLock.PDev, ctx->CfgLock.PFn, 0x3E, 2, v);
     d.QuadPart = -100 * 10000ll;       /* 100 ms */
@@ -205,7 +200,6 @@ VOID It8888CfgLockBusReset(PDEVICE_CONTEXT ctx)
     v = (USHORT)(bc & ~0x0040u);       /* and off */
     It8888BridgeWrite(ctx->CfgLock.PBus, ctx->CfgLock.PDev, ctx->CfgLock.PFn, 0x3E, 2, v);
   }
-#pragma warning(pop)
   if (bc == 0xFFFF)
   {
     It8888Trace(ctx, IT8888_TRACE_ERROR, 0xCF610003u, bc, 0);
@@ -578,9 +572,16 @@ out:
   return st;
 }
 
-NTSTATUS It8888GetInfo(PDEVICE_CONTEXT ctx, PIT8888_INFO info)
+/* A config register, or 0 if it cannot be read now. */
+static ULONG CfgOrZero(PDEVICE_CONTEXT ctx, UCHAR offset)
 {
   ULONG v = 0;
+  return NT_SUCCESS(It8888PciRead(ctx, offset, 4, &v)) ? v : 0;
+}
+
+NTSTATUS It8888GetInfo(PDEVICE_CONTEXT ctx, PIT8888_INFO info)
+{
+  ULONG v;
   RtlZeroMemory(info, sizeof(*info));
   info->VendorId = ctx->VendorId;
   info->DeviceId = ctx->DeviceId;
@@ -589,15 +590,15 @@ NTSTATUS It8888GetInfo(PDEVICE_CONTEXT ctx, PIT8888_INFO info)
   info->Device = ctx->DeviceNumber;
   info->Function = ctx->FunctionNumber;
   info->Started = ctx->Started ? 1 : 0;
-  It8888PciRead(ctx, 0x04, 4, &v);
+  v = CfgOrZero(ctx, 0x04);
   info->PciCommandStatus = v;
   info->LastPciStatus = v >> 16;
-  It8888PciRead(ctx, IT8888_CFG_CH01, 4, &info->Cfg40);
-  It8888PciRead(ctx, IT8888_CFG_CH23, 4, &info->Cfg44);
-  It8888PciRead(ctx, IT8888_CFG_CH45, 4, &info->Cfg48);
-  It8888PciRead(ctx, IT8888_CFG_CH67, 4, &info->Cfg4C);
-  It8888PciRead(ctx, IT8888_CFG_50, 4, &info->Cfg50);
-  It8888PciRead(ctx, IT8888_CFG_54, 4, &info->Cfg54);
+  info->Cfg40 = CfgOrZero(ctx, IT8888_CFG_CH01);
+  info->Cfg44 = CfgOrZero(ctx, IT8888_CFG_CH23);
+  info->Cfg48 = CfgOrZero(ctx, IT8888_CFG_CH45);
+  info->Cfg4C = CfgOrZero(ctx, IT8888_CFG_CH67);
+  info->Cfg50 = CfgOrZero(ctx, IT8888_CFG_50);
+  info->Cfg54 = CfgOrZero(ctx, IT8888_CFG_54);
   for (int i = 0; i < 8; i++)
     info->DdmaBase[i] = ctx->DdmaBase[i];
   info->DmaLogicalAddress = ctx->Dma.Logical.QuadPart;
@@ -657,15 +658,12 @@ static NTSTATUS CfgDumpLocked(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_DUMP dump)
         }
     }
 
-#pragma warning(push)
-#pragma warning(disable:4996)
     ULONG got = HalGetBusDataByOffset(PCIConfiguration,
                                       dump->Bus,
                                       slot.u.AsULONG,
                                       dump->Data,
                                       0,
                                       sizeof(dump->Data));
-#pragma warning(pop)
 
     dump->BytesRead = got;
 
@@ -685,16 +683,6 @@ NTSTATUS It8888PciDumpCfgBdf(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_DUMP dump)
     It8888CardsUnlock();
     return st;
 }
-
-static NTSTATUS It8888PciMakeSlot(UCHAR device, UCHAR function, PPCI_SLOT_NUMBER slot)
-{
-    if (device > 31 || function > 7) return STATUS_INVALID_PARAMETER;
-    RtlZeroMemory(slot, sizeof(*slot));
-    slot->u.bits.DeviceNumber = device;
-    slot->u.bits.FunctionNumber = function;
-    return STATUS_SUCCESS;
-}
-
 
 static ULONG It8888PciCfgAddress(UCHAR bus, UCHAR device, UCHAR function, UCHAR offset)
 {
@@ -775,8 +763,13 @@ static NTSTATUS CfgRwLocked(PDEVICE_CONTEXT ctx, PIT8888_PCI_CFG_RW rw)
                 card->CfgLock.Refused++;
                 return STATUS_INVALID_DEVICE_STATE;
             }
-            lst = rw->Write ? CfgLockWrite(card, rw->Offset, rw->Width, rw->Value)
-                            : CfgLockRead(card, rw->Offset, rw->Width, &rw->Value);
+            if (rw->Write) {
+                lst = CfgLockWrite(card, rw->Offset, rw->Width, rw->Value);
+            } else {
+                ULONG v = rw->Value;
+                lst = CfgLockRead(card, rw->Offset, rw->Width, &v);
+                rw->Value = v;
+            }
             if (NT_SUCCESS(lst)) {
                 rw->Bytes = rw->Width;
                 rw->Status = 0x10CCu;   /* answered from the copy, no bus cycle */

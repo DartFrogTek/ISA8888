@@ -345,8 +345,8 @@ static u16 caller_if;
 
 static void __far work(void) {
   u16 r = RQ_DONE;
-  if (caller_if & 0x200u)
-    _enable();                /* on_stack() comes here with interrupts off */
+  _enable();                  /* as a BIOS does: under a DOS extender DOS often calls with interrupts off,
+                                 and a sound program's would wait for the whole read */
   st.calls++;
   if (stopped)
     r = RQ_ERR(E_NOT_READY);
@@ -497,7 +497,7 @@ static int unload(void) {
   if (share_open()) {
     sh->cd = 0;
     if ((sh->guard & 0xFFFu) == CD_BASE + 1u)
-      sh->guard = sh->net_port;
+      sh->guard = IT8SH_LOOK(it8_alias);
   }
   free_program(f->psp);
   say("cd8888 is out of memory.\r\n");

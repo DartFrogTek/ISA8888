@@ -20,6 +20,7 @@ int isa8888_setup_windows(uint16_t alias, int alt, isa8888_setup_window *out)
     out[i] = w[i];
     if (!(alt & ISA8888_SETUP_ALT_VGA) && w[i].reg == ISA8888_CFG_POS_IO5) out[i].base = 0xA78;
     if ((alt & ISA8888_SETUP_ALT_SCSI) && w[i].reg == ISA8888_CFG_POS_IO0) { out[i].base = 0x778; out[i].size_log2 = 2; }
+    if ((alt & ISA8888_SETUP_ALT_DISKS) && w[i].reg == ISA8888_CFG_POS_IO4) { out[i].base = 0x778; out[i].size_log2 = 2; }
     out[i].base = (uint16_t)(out[i].base + su_alias(alias));
   }
   return ISA8888_SETUP_WINDOWS;
@@ -81,6 +82,8 @@ int isa8888_setup_state(const isa8888_setup_ops *ops, uint16_t alias, int *open)
       *open |= ISA8888_OPEN_VGA;
     } else if (w[i].reg == ISA8888_CFG_POS_IO0 && isa8888_cfg_pos_covers(v, su_alias(alias) + 0x778ul, 4)) {
       *open |= ISA8888_OPEN_SCSI;
+    } else if (w[i].reg == ISA8888_CFG_POS_IO4 && isa8888_cfg_pos_covers(v, su_alias(alias) + 0x778ul, 4)) {
+      *open |= ISA8888_OPEN_SCSI | ISA8888_OPEN_NO_280;
     } else if (w[i].reg != ISA8888_CFG_POS_IO0) {   /* the setup before 2026-12-26 left that one alone */
       all = 0;
     }
@@ -88,11 +91,16 @@ int isa8888_setup_state(const isa8888_setup_ops *ops, uint16_t alias, int *open)
   return all ? ISA8888_SETUP_READY : ISA8888_SETUP_PARTIAL;
 }
 
+static int su_alt(const isa8888_setup_ops *ops)
+{
+  return (ops->vga ? ISA8888_SETUP_ALT_VGA : 0) | (ops->disks ? ISA8888_SETUP_ALT_DISKS : ops->scsi ? ISA8888_SETUP_ALT_SCSI : 0);
+}
+
 static int su_windows(const isa8888_setup_ops *ops, uint16_t alias, isa8888_setup_report *r)
 {
   isa8888_setup_window w[ISA8888_SETUP_WINDOWS];
   uint32_t v;
-  int i, n = isa8888_setup_windows(alias, (ops->vga ? ISA8888_SETUP_ALT_VGA : 0) | (ops->scsi ? ISA8888_SETUP_ALT_SCSI : 0), w);
+  int i, n = isa8888_setup_windows(alias, su_alt(ops), w);
   for (i = 0; i < n; ++i) {
     /* fast, as every window so far: behind an ASM1083 the caller's config
        write makes it slow (isa8888_path_slow_decode) */
@@ -148,7 +156,8 @@ int isa8888_setup_run(const isa8888_setup_ops *ops, uint16_t alias, isa8888_setu
     if (ops->say) ops->say(ops->ctx, step, e != 0);
     if ((ops->stopped && ops->stopped(ops->ctx)) || (e != 0 && !may_fail))
       return ISA8888_SETUP_FAILED;
-    if (step == ISA8888_STEP_WINDOWS) r->open = (ops->scsi ? ISA8888_OPEN_SCSI : ISA8888_OPEN_PGUS | ISA8888_OPEN_IDE) | (ops->vga ? ISA8888_OPEN_VGA : ISA8888_OPEN_PNP);
+    if (step == ISA8888_STEP_WINDOWS) r->open = (ops->disks ? ISA8888_OPEN_SCSI | ISA8888_OPEN_NO_280 | ISA8888_OPEN_PGUS | ISA8888_OPEN_IDE :
+                                                         ops->scsi ? ISA8888_OPEN_SCSI : ISA8888_OPEN_PGUS | ISA8888_OPEN_IDE) | (ops->vga ? ISA8888_OPEN_VGA : ISA8888_OPEN_PNP);
     if (step == ISA8888_STEP_MEMORY) r->memory = e == 0;
     if (step == ISA8888_STEP_ASPM) r->aspm = e == 0;
     if (step == ISA8888_STEP_DMA) r->dma = e == 0;

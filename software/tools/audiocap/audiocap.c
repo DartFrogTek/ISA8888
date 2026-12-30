@@ -18,12 +18,12 @@
    frequency (Goertzel over the second, Hann window, dBFS of a sine).
 
    Build (VS 2022 x64 prompt):
-     cl /nologo /W3 /O2 audiocap.c winmm.lib
+     cl /nologo /W4 /O2 audiocap.c winmm.lib
 */
-#define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <mmsystem.h>
 #include <stdio.h>
+#include <share.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -188,7 +188,7 @@ static void report(const int16_t *pcm, unsigned frames) {
 /* ---------- WAV ---------- */
 
 static int wav_write(const char *path, const int16_t *pcm, unsigned frames) {
-  FILE *f = fopen(path, "wb");
+  FILE *f = _fsopen(path, "wb", _SH_DENYNO);
   uint32_t data = frames * CH * 2u, v;
   uint16_t w;
   if (!f) { fprintf(stderr, "cannot create %s\n", path); return 1; }
@@ -202,7 +202,7 @@ static int wav_write(const char *path, const int16_t *pcm, unsigned frames) {
 }
 
 static int16_t *wav_read(const char *path, unsigned *frames) {
-  FILE *f = fopen(path, "rb");
+  FILE *f = _fsopen(path, "rb", _SH_DENYNO);
   char id[4];
   uint32_t sz, rate = 0;
   uint16_t fmt = 0, ch = 0, bits = 0;
@@ -349,7 +349,10 @@ static int cmd_selftest(void) {
     T(r[4].ctone[0][0] > -13 && r[4].ctone[1][0] < -60, "s4: 440 Hz in L at -12, absent in R");
   }
   GetTempPathA(sizeof(tmp), tmp);
-  strncat(tmp, "audiocap_selftest.wav", sizeof(tmp) - strlen(tmp) - 1);
+  {
+    const size_t n = strlen(tmp);
+    snprintf(tmp + n, sizeof(tmp) - n, "audiocap_selftest.wav");
+  }
   if (wav_write(tmp, pcm, frames) == 0 && (back = wav_read(tmp, &bf)) != NULL) {
     T(bf == frames && memcmp(back, pcm, (size_t)frames * CH * 2u) == 0, "WAV write + read back identical");
     free(back);

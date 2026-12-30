@@ -201,6 +201,9 @@ NTSTATUS It8888DdmaArm(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REQUEST req, PIT8888_DD
         return STATUS_ACCESS_DENIED;
 
     if (req->Flags & IT8888_DDMA_FLAG_DRY_RUN) {
+        /* the record of a live channel is what keeps its buffer */
+        if (ctx->Ddma.Armed && !(ctx->Ddma.Flags & IT8888_DDMA_FLAG_DRY_RUN))
+            return STATUS_DEVICE_BUSY;
         RtlZeroMemory(&ctx->Ddma, sizeof(ctx->Ddma));
         ctx->Ddma.Armed = 1;
         ctx->Ddma.Channel = req->Channel;
@@ -219,7 +222,7 @@ NTSTATUS It8888DdmaArm(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REQUEST req, PIT8888_DD
         return STATUS_SUCCESS;
     }
 
-    if (addr.QuadPart > 0xffffffffULL)
+    if (addr.QuadPart > 0xffffffffLL)
         return STATUS_INVALID_PARAMETER;
 
     if (isa8888_ddma_check_address((ULONG)addr.QuadPart,
@@ -457,26 +460,44 @@ NTSTATUS It8888DdmaPoll(PDEVICE_CONTEXT ctx, PIT8888_DDMA_STATUS status)
     return st;
 }
 
-VOID It8888DdmaClear(PDEVICE_CONTEXT ctx)
+/* The channel counts as stopped only when the master clear went out.  A slow
+   IT8888 in mode LATCH refuses it: the channel may still be reading or writing
+   its buffer then, so the record of it stays and DMA_FREE keeps refusing. */
+NTSTATUS It8888DdmaClear(PDEVICE_CONTEXT ctx)
 {
   if (ctx->Ddma.Base) {
-    DdmaSettle(ctx);
-    WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASTERCLR, 0x00);
+    NTSTATUS st = STATUS_IO_TIMEOUT;
+    if (DdmaSettle(ctx))
+      st = WriteDdma8(ctx, ctx->Ddma.Base, IT8888_DDMA_REG_MASTERCLR, 0x00);
+    if (!NT_SUCCESS(st)) {
+      ctx->Ddma.ErrorCount++;
+      It8888Trace(ctx, IT8888_TRACE_ERROR, 0xDD000004u | ctx->Ddma.Channel, (ULONGLONG)st, 0);
+      return st;
+    }
   }
   RtlZeroMemory(&ctx->Ddma, sizeof(ctx->Ddma));
   It8888Trace(ctx, IT8888_TRACE_DDMA, 0xFFFF0001, 0, 0);
+  return STATUS_SUCCESS;
 }
 
+/* Every channel is tried.  A failure is reported, and what is still armed stays
+   on record (It8888DdmaClear). */
 NTSTATUS It8888PanicReset(PDEVICE_CONTEXT ctx)
 {
-  DdmaSettle(ctx);
+  NTSTATUS st = DdmaSettle(ctx) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+  NTSTATUS one;
   for (int i = 0; i < 8; i++)
-    if (ctx->DdmaBase[i])
-      WriteDdma8(ctx, ctx->DdmaBase[i], IT8888_DDMA_REG_MASTERCLR, 0x00);
-  It8888DdmaClear(ctx);
+    if (ctx->DdmaBase[i]) {
+      one = WriteDdma8(ctx, ctx->DdmaBase[i], IT8888_DDMA_REG_MASTERCLR, 0x00);
+      if (!NT_SUCCESS(one) && NT_SUCCESS(st))
+        st = one;
+    }
+  one = It8888DdmaClear(ctx);
+  if (!NT_SUCCESS(one) && NT_SUCCESS(st))
+    st = one;
   Vdma8237Reset(ctx);
   It8888ClearErrors(ctx);
-  return STATUS_SUCCESS;
+  return st;
 }
 
 NTSTATUS It8888DdmaRead8Raw(PDEVICE_CONTEXT ctx, PIT8888_DDMA_REG8 op)

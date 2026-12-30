@@ -97,7 +97,14 @@ static void setup(int sb16)
 }
 static void done(void) { isa8888_destroy(br); isa8888_sim_close(&be); }
 
-static void fill(uint32_t at, uint32_t n) { while (n--) mem[at++] = (uint8_t)(0x80 + 100 * ((phase++ / 7) % 2) + phase % 23); }
+static void fill(uint32_t at, uint32_t n)
+{
+  while (n--) {
+    unsigned square = (phase / 7) % 2;
+    ++phase;
+    mem[at++] = (uint8_t)(0x80 + 100 * square + phase % 23);
+  }
+}
 static void chan(uint32_t at, uint32_t n, int autoi)
 {
   dma.page_base = at & 0xF0000u; dma.base_addr = dma.cur_addr = (uint16_t)at;

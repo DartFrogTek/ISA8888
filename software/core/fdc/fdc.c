@@ -254,7 +254,7 @@ int isa8888_fdc_result_end_of_cylinder_ok(const uint8_t *res, uint32_t len,
 {
     if (len < 7u) return 0;
     /* ST0 is 40h on head 0 and 44h with the head bit set. */
-    if ((res[0] & (uint8_t)~ISA8888_FDC_ST0_HEAD) != 0x40u || res[1] != ISA8888_FDC_ST1_END_OF_CYLINDER || res[2] != 0)
+    if ((res[0] & ~(uint32_t)ISA8888_FDC_ST0_HEAD) != 0x40u || res[1] != ISA8888_FDC_ST1_END_OF_CYLINDER || res[2] != 0)
         return 0;
     return isa8888_fdc_result_chrn_matches(res, len, cylinder, head, sector);
 }

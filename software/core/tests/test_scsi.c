@@ -226,6 +226,12 @@ int main(void) {
   CHECK(isa8888_scsi_wake(&be, 0x8779, 0x8379, 0x2A0, 0x86A0) == 1 && b.c.asleep);
   CHECK(isa8888_scsi_wake(&be, 0x8779, 0x8379, 0x340, 0x8340) == 0 && !b.c.asleep && b.c.base == 0x340 && !b.last_write);
   CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 0);
+  /* off again: it leaves its ports to another card, and comes back when it is woken */
+  CHECK(isa8888_scsi_off(&be, 0x8779, 0x8379, 0x8246) == 0 && b.c.asleep && !b.last_write);
+  CHECK(isa8888_scsi_open(&s, &be, 0x8340) == 1);
+  CHECK(isa8888_scsi_off(&be, 0x8779, 0x8379, 0x8246) == 0 && b.c.asleep);
+  CHECK(isa8888_scsi_wake(&be, 0x8779, 0x8379, 0x340, 0x8340) == 0 && !b.c.asleep && isa8888_scsi_open(&s, &be, 0x8340) == 0);
+  for (k = 0; k < 7; ++k) { be = on(&b); b.left = k; CHECK(isa8888_scsi_off(&be, 0x8779, 0x8379, 0x8246) == -1 && b.n == k); }
   for (k = 0; k < 14; ++k) { be = on(&b); b.c.asleep = 1; b.left = k; CHECK(isa8888_scsi_wake(&be, 0x8779, 0x8379, 0x340, 0x8340) == -1 && b.n == k); }
   /* every line held low, and every two neighbours joined */
   for (k = 0; k < ISA8888_SCSI_LINES; ++k) {

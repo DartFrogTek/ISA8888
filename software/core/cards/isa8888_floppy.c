@@ -470,7 +470,7 @@ static int read_track(isa8888_floppy *f, unsigned cyl, unsigned head)
 /* One sector with retries (it8888ctl fdc-image's single-sector loop). */
 static int read_one(isa8888_floppy *f, unsigned cyl, unsigned head, unsigned sec)
 {
-  uint8_t res[7];
+  uint8_t res[7] = {0};
   unsigned t, pcyl = f->g->double_step ? cyl * 2u : cyl;
   int k = 1, nres = 0, rc;
   for (t = 0; t < f->retries; ++t) {

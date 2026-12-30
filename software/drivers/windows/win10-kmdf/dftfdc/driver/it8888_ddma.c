@@ -80,7 +80,7 @@ It8888ProgramDmaChannel2(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if ((BufferPhysical.QuadPart + Length - 1) > 0xFFFFFFFFull) {
+    if ((BufferPhysical.QuadPart + Length - 1) > 0xFFFFFFFFll) {
         /* IT8888 DDMA slave register block only exposes A[31:0]. */
         return STATUS_INVALID_PARAMETER;
     }

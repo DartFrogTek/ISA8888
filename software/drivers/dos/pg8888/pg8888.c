@@ -34,6 +34,7 @@
 #ifdef PG_QEMU
 #define IT8TSR_NO_PCI
 #endif
+#define IT8TSR_NO_TURNS
 #include "../it8dos/it8tsr.h"
 #include "pg_mail.h"
 

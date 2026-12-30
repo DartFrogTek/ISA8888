@@ -138,6 +138,7 @@ cd \
 gus8888 /c=Doom on %1 >> pgmode.txt
 :done
 set CFG=
+echo RESULT: done >> pgmode.txt
 gus8888 /s >> pgmode.txt
 cls
 type pgmode.txt

@@ -84,6 +84,12 @@ int isa8888_gf1_read_hi(const isa8888_backend *be, uint16_t base, uint8_t *v);
 int isa8888_gf1_dram_addr(const isa8888_backend *be, uint16_t base, uint32_t addr);
 int isa8888_gf1_poke(const isa8888_backend *be, uint16_t base, uint32_t addr, uint8_t v);
 int isa8888_gf1_peek(const isa8888_backend *be, uint16_t base, uint32_t addr, uint8_t *v);
+/* Before any DMA: do the ports 34xh and the card's memory answer?  Takes the GF1 out of
+   reset with its DAC and interrupts off and clears its DMA control; writes DRAM 100h.
+   0 = yes, 1 = the memory does not, 2 = no register does: another card (a SCSI card at
+   340h) or nothing has these ports, -1 = an access failed.  seen: registers 4Ch and 41h,
+   then what came back for 55h and AAh. */
+int isa8888_gf1_check(const isa8888_backend *be, uint16_t base, uint8_t seen[4]);
 int isa8888_gf1_dram_fill(const isa8888_backend *be, uint16_t base, uint32_t addr, uint32_t n, uint8_t v);
 int isa8888_gf1_dram_read(const isa8888_backend *be, uint16_t base, uint32_t addr, uint8_t *out, uint32_t n);
 int isa8888_gf1_dram_write(const isa8888_backend *be, uint16_t base, uint32_t addr, const uint8_t *in, uint32_t n);

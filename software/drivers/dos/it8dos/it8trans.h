@@ -43,6 +43,7 @@ static int trans_args(void) {
   return n;
 }
 
+#ifndef TRANS_NO_ENV
 /* The value of a DOS variable, or NULL. */
 static const char __far *trans_env(const char *name) {
   unsigned seg = *(unsigned __far *)MK_FP(_psp, 0x2C), n = strlen(name);
@@ -54,4 +55,5 @@ static const char __far *trans_env(const char *name) {
       return e + n + 1u;
   return NULL;
 }
+#endif
 #endif

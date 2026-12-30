@@ -31,7 +31,7 @@ static int enter(unsigned *fl) {
       return 0;
     }
     if (!t0) {
-      t0 = now32() | 1u;
+      t0 = (now32() - 1u) | 1u;    /* never ahead of the clock: then the wait would end at once */
       st.upload_waits++;
     } else if (now32() - t0 > IT8SH_WAIT_US) {
       stopped = st.stopped = 1;       /* that upload never ends */

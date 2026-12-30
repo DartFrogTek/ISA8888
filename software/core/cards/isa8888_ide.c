@@ -113,13 +113,13 @@ int isa8888_ide_open(isa8888_ide *s, const isa8888_backend *be, uint16_t cmd, ui
   if (id_reset(s) != 0) return -1;
   /* a busy drive takes no register, not even the choice of the other drive */
   for (unit = 1; unit >= 0; --unit) {
-    uint64_t t = be->now_us ? be->now_us(be->ctx) + ID_LONG_US : 0;
+    const uint64_t end = be->now_us ? be->now_us(be->ctx) + ID_LONG_US : 0;
     uint32_t n = 0;
     uint8_t v;
     do {
       id_select(s, unit, 0);
       v = id_rd(s, ID_R_DRIVE);
-    } while (!s->failed && v != 0xFF && (v & 0x10) != (unit ? 0x10 : 0) && (be->now_us ? be->now_us(be->ctx) < t : ++n < ID_LONG_US));
+    } while (!s->failed && v != 0xFF && (v & 0x10) != (unit ? 0x10 : 0) && (be->now_us ? be->now_us(be->ctx) < end : ++n < ID_LONG_US));
     (void)id_ready(s, ID_LONG_US);
   }
   return s->failed ? -1 : ISA8888_IDE_OK;
@@ -181,11 +181,11 @@ int isa8888_ide_identify(isa8888_ide *s, int unit, isa8888_ide_drive *d)
   return s->failed ? -1 : 0;
 }
 
-int isa8888_ide_read(isa8888_ide *s, int unit, const isa8888_ide_drive *d, uint32_t lba, unsigned n, uint8_t *buf)
+/* The registers of a read or a write; the command is still to come. */
+static int id_place(isa8888_ide *s, int unit, const isa8888_ide_drive *d, uint32_t lba, unsigned n)
 {
-  unsigned i;
-  int rc;
   s->why = NULL;
+  s->status = s->error = 0;
   if (d->packet || !n || n > 128 || lba >= d->sectors || n > d->sectors - lba) { s->why = "no such sectors"; return ISA8888_IDE_ERROR; }
   if (!id_ready(s, ID_CMD_US)) return id_fail(s, "the drive stays busy");
   if (d->lba) id_select(s, unit, (uint8_t)(0x40u | (lba >> 24 & 15u)));
@@ -199,21 +199,56 @@ int isa8888_ide_read(isa8888_ide *s, int unit, const isa8888_ide_drive *d, uint3
   id_wr(s, ID_R_LOW, (uint8_t)(lba & 0xFFu));
   id_wr(s, ID_R_MID, (uint8_t)(lba >> 8 & 0xFFu));
   id_wr(s, ID_R_HIGH, (uint8_t)(lba >> 16 & 0xFFu));
-  for (i = 0; i < n; ++i) {
-    if (!i) { if ((rc = id_command(s, 0x20)) != 0) return rc; }
-    else {
-      (void)id_get(s, s->ctl);
-      if (!id_ready(s, ID_CMD_US)) return id_fail(s, "the drive stays busy");
-      if (s->status & (ID_ST_ERR | ID_ST_DF)) return id_fail(s, "the drive reports an error");
-      if (!(s->status & ID_ST_DRQ)) return id_fail(s, "the drive stopped early");
-    }
-    if (id_words(s, buf + 512ul * i, 256) != 0) return -1;
-  }
+  return 0;
+}
+/* The drive's turn between two sectors.  0 = it is ready for the next one */
+static int id_next(isa8888_ide *s)
+{
   (void)id_get(s, s->ctl);
   if (!id_ready(s, ID_CMD_US)) return id_fail(s, "the drive stays busy");
   if (s->status & (ID_ST_ERR | ID_ST_DF)) return id_fail(s, "the drive reports an error");
-  if (s->status & ID_ST_DRQ) return id_fail(s, "the drive has more data than it should");
+  if (!(s->status & ID_ST_DRQ)) return id_fail(s, "the drive stopped early");
   return 0;
+}
+static int id_end(isa8888_ide *s, const char *more)
+{
+  (void)id_get(s, s->ctl);
+  if (!id_ready(s, ID_CMD_US)) return id_fail(s, "the drive stays busy");
+  if (s->status & (ID_ST_ERR | ID_ST_DF)) return id_fail(s, "the drive reports an error");
+  if (s->status & ID_ST_DRQ) return id_fail(s, more);
+  return 0;
+}
+
+int isa8888_ide_read(isa8888_ide *s, int unit, const isa8888_ide_drive *d, uint32_t lba, unsigned n, uint8_t *buf)
+{
+  unsigned i;
+  int rc = id_place(s, unit, d, lba, n);
+  if (rc) return rc;
+  for (i = 0; i < n; ++i) {
+    if ((rc = i ? id_next(s) : id_command(s, 0x20)) != 0) return rc;
+    if (id_words(s, buf + 512ul * i, 256) != 0) return -1;
+  }
+  return id_end(s, "the drive has more data than it should");
+}
+
+int isa8888_ide_write(isa8888_ide *s, int unit, const isa8888_ide_drive *d, uint32_t lba, unsigned n, const uint8_t *buf)
+{
+  unsigned i, k;
+  const uint8_t *p;
+  int rc = id_place(s, unit, d, lba, n);
+  if (rc) return rc;
+  for (i = 0; i < n; ++i) {
+    if ((rc = i ? id_next(s) : id_command(s, 0x30)) != 0) return rc;
+    p = buf + 512ul * i;
+    for (k = 0; k < 512u; k += 2)
+      if (s->failed || s->be->port_write16(s->be->ctx, s->cmd, (uint16_t)(p[k] | (unsigned)p[k + 1] << 8)) != 0) { s->failed = 1; return -1; }
+  }
+  if ((rc = id_end(s, "the drive wants more data than it should")) != 0) return rc;
+  id_wr(s, ID_R_STATUS, 0xE7);             /* flush cache: a drive that does not know it has none */
+  if (!id_ready(s, ID_LONG_US)) return id_fail(s, "the drive stays busy");
+  if (s->status & ID_ST_DF) return id_fail(s, "the drive reports an error");
+  if ((s->status & ID_ST_ERR) && !((s->error = id_rd(s, ID_R_ERROR)) & 0x04)) return id_fail(s, "the drive reports an error");
+  return s->failed ? -1 : 0;
 }
 
 int isa8888_ide_packet(isa8888_ide *s, int unit, const uint8_t *cdb, uint8_t *buf, uint32_t len, uint32_t *got)

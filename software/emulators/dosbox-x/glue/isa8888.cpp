@@ -1253,13 +1253,13 @@ static bool isa8888_mem_parse(const char *s, std::vector<uint8_t> &pages, std::s
 
 /* DOS must keep its own things out of the card's pages. */
 static bool isa8888_mem_dos_clear(const std::vector<uint8_t> &pages, std::string &why) {
-    Section_prop *dos = static_cast<Section_prop *>(control->GetSection("dos"));
-    if (dos->Get_bool("umb") || std::string(dos->Get_string("ems")) != "false") {
+    Section_prop *ini = static_cast<Section_prop *>(control->GetSection("dos"));
+    if (ini->Get_bool("umb") || std::string(ini->Get_string("ems")) != "false") {
         why = "set umb = false and ems = false in [dos]: DOS would use the same addresses";
         return false;
     }
     for (const uint8_t p : pages)
-        if (p < 0xD0 && dos->Get_bool("private area in umb")) {
+        if (p < 0xD0 && ini->Get_bool("private area in umb")) {
             why = "for C8000-CFFFF set private area in umb = false in [dos]: DOS keeps its tables there";
             return false;
         }

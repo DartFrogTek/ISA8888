@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Simulated VGA card (see the header).  Compiled into isa8888_backend_sim.c. */
 #include "isa8888_vga_sim.h"
+#include "isa8888_crt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,7 +265,7 @@ int isa8888_vga_sim_open(isa8888_backend *be, const isa8888_vga_sim_opts *o)
   memset(be, 0, sizeof(*be));
   if (o->type && *o->type)
     v->old = !strcmp(o->type, "cga") ? 1 : !strcmp(o->type, "hercules") ? 2 : !strcmp(o->type, "mda") ? 3 : !strcmp(o->type, "tandy") ? 4 : 0;
-  f = !v->old && o->rom && *o->rom ? fopen(o->rom, "rb") : NULL;
+  f = !v->old && o->rom && *o->rom ? isa8888_fopen(o->rom, "rb") : NULL;
   if (f) {
     v->rom_len = (uint32_t)fread(v->rom, 1, sizeof(v->rom), f);
     fclose(f);
@@ -272,7 +273,7 @@ int isa8888_vga_sim_open(isa8888_backend *be, const isa8888_vga_sim_opts *o)
   memcpy(v->r.magic, v->old ? "OLD1" : "VGA1", 4);
   v->r.pad[0] = (uint8_t)v->old;
   v->full_decode = o->full_decode;
-  if (o->dump && strlen(o->dump) < sizeof(v->dump)) strcpy(v->dump, o->dump);
+  if (o->dump && strlen(o->dump) < sizeof(v->dump)) memcpy(v->dump, o->dump, strlen(o->dump) + 1u);
   be->ctx = v;
   be->port_read = v_rd;
   be->port_write = v_wr;
@@ -291,7 +292,7 @@ void isa8888_vga_sim_close(isa8888_backend *be)
   vga_sim *v = be ? (vga_sim *)be->ctx : NULL;
   FILE *f;
   if (!v) return;
-  if (v->dump[0] && (f = fopen(v->dump, "wb")) != NULL) {
+  if (v->dump[0] && (f = isa8888_fopen(v->dump, "wb")) != NULL) {
     fwrite(&v->r, sizeof(v->r), 1, f);
     fwrite(v->plane, sizeof(v->plane), 1, f);
     fclose(f);

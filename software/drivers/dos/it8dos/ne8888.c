@@ -529,9 +529,12 @@ static void __far work_leave(void) {
   chip = 1;
   (void)isa8888_nic_close(&nic);
   sh->net_entry = 0;
-  if (sh->guard == sh->net_port)
-    sh->guard = 0;
-  sh->net_port = 0;
+  {
+    u16 mine = sh->net_port;
+    sh->net_port = 0;
+    if (sh->guard == mine)
+      sh->guard = IT8SH_LOOK(it8_alias);
+  }
   sh->net_wait = 0;
   _dos_setvect(0x08, old08);
   if (st.irq) {

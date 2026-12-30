@@ -25,6 +25,7 @@
    core/fdc/fdc.c and core/cards/isa8888_gf1.c are compiled into it8888ctl.c,
    not here. */
 #include "it8888ctl_core.h"
+#include "../../../../../../core/backends/sim/isa8888_crt.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,9 +42,9 @@ int ctl_core_open(isa8888_backend *be, char *err, size_t errlen)
 {
   isa8888_fdc_sim_opts o;
   static uint8_t blank[368640];
-  const char *img = getenv("IT8888_FAKE_FDC_IMAGE");
-  const char *wp = getenv("IT8888_FAKE_FDC_PROTECT");
-  const char *slow = getenv("IT8888_FAKE_FDC_SLOW_AT");
+  const char *img = isa8888_getenv("IT8888_FAKE_FDC_IMAGE");
+  const char *wp = isa8888_getenv("IT8888_FAKE_FDC_PROTECT");
+  const char *slow = isa8888_getenv("IT8888_FAKE_FDC_SLOW_AT");
   memset(&o, 0, sizeof(o));
   if (img && img[0]) {
     o.image = img;
@@ -61,7 +62,7 @@ void ctl_core_close(isa8888_backend *be) { isa8888_fdc_sim_close(be); }
 /* the windows of the two-card setup; IT8888_FAKE_FDC_WIN64=0 leaves cfg64 closed */
 int ctl_core_cfg_read(const isa8888_backend *be, uint16_t off, uint32_t *v)
 {
-  const char *w = getenv("IT8888_FAKE_FDC_WIN64");
+  const char *w = isa8888_getenv("IT8888_FAKE_FDC_WIN64");
   (void)be;
   *v = off == 0x5C ? 0xA3008340u : off == 0x60 ? 0xA4008240u : off == 0x64 && !(w && w[0] == '0') ? 0xA30087F0u : 0u;
   return 0;

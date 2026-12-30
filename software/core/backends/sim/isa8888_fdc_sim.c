@@ -6,6 +6,7 @@
 #include "isa8888_fdc_sim.h"
 #include "../../include/isa8888/fdc.h"
 
+#include "isa8888_crt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,7 +186,7 @@ static int load_disk(fs_ctx *s, const char *image, const uint8_t *data, uint32_t
   uint32_t n = 0;
   const isa8888_fdc_geometry *g;
   if (image && image[0]) {
-    FILE *f = fopen(image, "rb");
+    FILE *f = isa8888_fopen(image, "rb");
     long sz;
     if (!f) {
       snprintf(err, errlen, "fdc sim: cannot open image '%s'", image);
@@ -909,7 +910,9 @@ int isa8888_fdc_sim_open(isa8888_backend *be, const isa8888_fdc_sim_opts *o, cha
     free(s);
     return -1;
   }
-  if (o->gus_base && !(s->dram = (uint8_t *)calloc(1, FS_DRAM))) {
+  if (o->gus_base)
+    s->dram = (uint8_t *)calloc(1, FS_DRAM);
+  if (o->gus_base && !s->dram) {
     snprintf(err, errlen, "fdc sim: out of memory");
     free(s->img);
     free(s);

@@ -9,8 +9,14 @@
  * core's it8888_cfg.c, pci_path.c and setup.c.  Build it with -s: the resident
  * part runs on other stacks.  What does not stay in memory: it8trans.h.
  *
+ * What a program does without, it says before the include:
+ *   IT8TSR_NO_CARD    it touches no card (rd8888)
+ *   IT8TSR_NO_TURNS   it has the ISA8888 for itself and does not unload (pg8888)
+ *   IT8TSR_OWN_FIND   it finds its ISA8888 itself (hd8888, id8888)
+ *
  * IT8TSR_HW: a file with hw_in8() and so on for a simulated card.  It defines
- * IT8TSR_CFG if it has cfg_rd32() too, IT8TSR_NO_PCI if nothing has to be found.
+ * IT8TSR_CFG if it has cfg_rd32() too, IT8TSR_NO_PCI if nothing has to be found,
+ * IT8TSR_NO_CFG if there is no config access at all.
  */
 #ifndef IT8TSR_H
 #define IT8TSR_H
@@ -20,9 +26,10 @@
 
 #define BDA_TICKS   ((volatile u32 IT8_FAR *)MK_FP(0x40, 0x6C))
 
-static u8 bus, dev, fn;               /* the IT8888 */
 static u32 tsc_mult;                  /* microseconds = TSC * tsc_mult >> 32 */
+#if !defined(IT8TSR_NO_CARD) && !defined(IT8TSR_NO_TURNS)
 static int stopped;                   /* an access was slow: no more of them */
+#endif
 
 /* ---- the clock: the CPU's time stamp counter.  Games reprogram the timer
    chip, so the resident part does not use it. ---- */
@@ -65,11 +72,13 @@ extern int cpu_has_tsc(void);
   "none:" \
   value [ax] modify [bx cx dx];
 
+#ifndef IT8TSR_NO_CARD
 static u32 now32(void) {
   u32 t[2];
   rdtsc_to(t);
   return t[1] * tsc_mult + (u32)(((uint64_t)t[0] * tsc_mult) >> 32);
 }
+#endif
 
 static u32 tsc_low(void) {
   u32 t[2];
@@ -123,6 +132,9 @@ extern unsigned irq_off(void);
 extern void irq_back(unsigned fl);
 #pragma aux irq_back = "push ax" "popf" parm [ax];
 
+#if !defined(IT8TSR_NO_CARD) && !defined(IT8TSR_NO_CFG)
+static u8 bus, dev, fn;               /* the IT8888 */
+
 static u32 cfg_addr(u8 b, u8 d, u8 fun, u8 off) {
   return 0x80000000ul | ((u32)b << 16) | ((u32)d << 11) | ((u32)fun << 8) | (off & 0xFCu);
 }
@@ -138,20 +150,26 @@ static u32 cfg_rd32(u8 b, u8 d, u8 fun, u8 off) {
   irq_back(fl);
   return v;
 }
-
+#endif
 #endif
 
+#ifndef IT8TSR_NO_CARD
 /* ---- the other drivers on this ISA8888 (it8share.h) ---- */
 
 #define IT8SH_FAR IT8_FAR
 typedef volatile struct it8_share IT8_FAR *it8sh_t;
 #define it8sh_tsc tsc_low
+#ifdef IT8TSR_NO_TURNS
+#define IT8SH_NO_TURNS
+#endif
 #include "it8share.h"
+#endif
 
 static void say(const char *m) {
   unsigned n;
   (void)_dos_write(1, m, strlen(m), &n);
 }
+#ifndef IT8TSR_NO_TURNS
 static void say_n(const char *m, u32 v, int base) {
   char b[12];
   say(m);
@@ -179,8 +197,9 @@ static void free_program(u16 psp) {
     m += size + 1u;
   }
 }
+#endif
 
-#ifndef IT8TSR_NO_PCI
+#if !defined(IT8TSR_NO_PCI) && !defined(IT8TSR_NO_CARD)
 static int path_rd(void *c, uint8_t b, uint8_t d, uint8_t fun, uint8_t off, uint32_t *v) {
   (void)c;
   *v = cfg_rd32(b, d, fun, off);
@@ -233,6 +252,7 @@ static int is_set_up(void) {
   return 1;
 }
 
+#ifndef IT8TSR_OWN_FIND
 /* The IT8888 that has the port block it8_alias.  Says so and returns 0 if there is none. */
 static int find_it8888(void) {
   int any = 0;
@@ -247,7 +267,9 @@ static int find_it8888(void) {
   return 0;
 }
 #endif
+#endif
 
+#ifndef IT8TSR_NO_CARD
 /* Memory from the end of what is free: a block behind this program would leave a
    hole when the program goes resident and gives its last part back. */
 static int alloc_top(unsigned paras, unsigned *seg) {
@@ -290,11 +312,28 @@ static int share_find(void) {
   return 0;
 }
 
+#ifndef IT8TSR_NO_TURNS
+/* `id8888 /boot` started the PC from a disk behind this ISA8888?  That disk works inside the
+   BIOS's INT 13h and has not seen the block yet: from now on it takes turns too. */
+static void share_disk(void) {
+  union REGS q;
+  q.x.ax = 0x8813;
+  q.x.bx = 0x4449;
+  q.x.cx = FP_SEG(sh);
+  q.x.si = FP_OFF(sh);
+  q.x.dx = 0x80;
+  int86(0x13, &q, &q);
+}
+
 /* That one, or a new one. */
 static int share_open(void) {
   unsigned m, i;
-  if (share_find())
-    return sh->version == IT8SH_VERSION;
+  if (share_find()) {
+    if (sh->version != IT8SH_VERSION)
+      return 0;
+    share_disk();
+    return 1;
+  }
   if (alloc_top(IT8SH_PARAS, &m) != 0)
     return 0;
   {
@@ -305,6 +344,7 @@ static int share_open(void) {
   }
   sh = (it8sh_t)MK_FP(m, 0);
   it8sh_init(tsc_mult);
+  share_disk();
   return 1;
 }
 
@@ -318,6 +358,7 @@ static int old_gus8888(void) {
   return q.x.ax == 0x3847 && *(u32 IT8_FAR *)MK_FP(s.es, 24) < 4ul;
 }
 
+#if !defined(IT8TSR_OWN_FIND) || !defined(IT8TSR_NO_CFG)   /* a simulated disk card has none next to it */
 /* The PicoGFX driver (pg8888) works from another CPU core and takes no turns. */
 static int pg8888_here(void) {
   union REGS q;
@@ -330,6 +371,9 @@ static int pg8888_here(void) {
   say("pg8888 has this ISA8888 for itself. Restart the PC without it.\r\n");
   return 1;
 }
+#endif
+#endif
+#endif
 
 /* Call fp on the resident stack; all registers, their upper halves too, come
    back as they were. */

@@ -33,6 +33,7 @@ It checks out DOSBox-X at the pinned commit as the submodule `software/emulators
 | `dev_sb.ps1` | Sound Blaster 16 CT2230 ([setup](testbed.md#a-sound-blaster-16-ct2230)) | `.\dev_sb.ps1 -Card sb16-ct2230 -CardOpl` |
 | `dev_sb.ps1` | the same card, [16-bit sound over DMA 5](#16-bit-sound-over-dma-5) | `.\dev_sb.ps1 -Card sb16-ct2230 -Game duke3d -Stereo -Dma16` |
 | `dev_sb.ps1` | Sound Blaster 16 CT4170, Plug and Play ([setup](testbed.md#a-plug-and-play-sound-blaster-16-ct4170)) | `.\dev_sb.ps1 -Card sb16-ct4170 -CardOpl` |
+| `dev_ide.ps1` | a CompactFlash card or hard disk on a sound card's IDE port as C: ([more](#a-disk-on-an-ide-port)) | `.\dev_ide.ps1 -Format` |
 | `dev_scsi.ps1` | the disk on a SCSI card as C: ([more](#a-disk-on-a-scsi-card)) | `.\dev_scsi.ps1 -Format` |
 | `dev_pgus.ps1` | PicoGUS in its other modes ([more](#the-other-parts-of-a-picogus)) | `.\dev_pgus.ps1 adlib -Joy` |
 | `dev_ne2k.ps1` | NE2000 | `.\dev_ne2k.ps1` |
@@ -368,6 +369,26 @@ Added 2026-12-27. The test disc passed on the M93p that day: 4 MB at 165 KB/s, n
 - The `usb` mode has no sound card, so a game's other sound is the PC speaker (`-Speaker`) or MIDI. The `sb` mode has the drive and a Sound Blaster: use `dev_sb.ps1 -Cd` for it. The sound goes on while the disc is read.
 - After a change of discs the next look at the drive shows the new one. DOSBox-X's `DIR` prints the old label once more.
 - In a conf file: `250-253` in `ports`, and `imgmount d ISA8888-CD -t iso`. No CD driver is needed in DOSBox-X's DOS.
+
+## A disk on an IDE port
+
+**Passed on the M93p on 2026-12-29** with a CT2940 and an 8 GB CompactFlash card, formatted there and with Doom copied to it and started: 30 MB read at 383 KB/s, 22 MB written and compared at 137 KB/s, nothing sent twice, slowest access 40 us. A hard disk and a slave have not been tried. A CompactFlash card in a CF-to-IDE adapter, or a hard disk, on the IDE header of a sound card such as the CT2940 is C: in DOSBox-X. The card needs all 16 data lines. Elevated, DOSBox-X closed, in `software\emulators\dosbox-x\run`:
+
+| Command | What it does |
+| --- | --- |
+| `.\dev_ide.ps1 -Format` | a blank disk: makes one DOS partition (FAT16, at most 2 GB), then the disk is C: |
+| `.\dev_ide.ps1 -Format -Erase` | the same for a disk with something on it. **All of it is lost** |
+| `.\dev_ide.ps1` | C: is the disk |
+| `.\dev_ide.ps1 -Dir C:\GAMES\KEEN -CopyTo KEEN` | copies that folder of this PC to `C:\KEEN` on the disk |
+| `.\dev_ide.ps1 -Run KEEN\KEEN4E` | starts a program on the disk |
+| `.\dev_ide.ps1 -ReadOnly` | nothing is written to the disk |
+
+- It needs a boot with the normal `it8888ctl setup`, which it runs itself in a fresh boot. In a boot with `setup scsi` the IDE ports are closed: power off first.
+- What DOS writes is on the disk within half a second. Every sector is read back and compared. A command that fails is sent again after a reset of the drive, three times.
+- The disk it formats can start FreeDOS: its boot sector loads `KERNEL.SYS` from the root directory.
+- In DOSBox-X, `ISAIDE /?` has the rest: a slave drive, what was read and written. One of `ISAIDE` and `ISASCSI` at a time.
+- In a conf file: `1340-1347:85e8,1348:87ee` in `ports`, `ide port=1340`, `ide control=1348`, and `isaide c`. The port must be on: `it8888ctl ide-test` does that, once per boot.
+- Rebuild DOSBox-X first (`build.ps1`).
 
 ## A disk on a SCSI card
 

@@ -232,7 +232,11 @@ if ($isa.Text) { Log $isa.Text }
 # ---- 1. driver ----
 $r = Ctl @('version')
 if (-not $DryRun) {
-    if ($r.Exit -ne 0) { Fail-Card 'driver version' $r 'driver and it8888ctl do not match' }
+    if ($r.Exit -ne 0) {
+        $why = 'driver and it8888ctl do not match'
+        if ($r.Text -match 'open .* failed: [23]\b') { $why = 'the driver has no card: install it again (install_rebuild_it8888vdma_signed.ps1 -SkipBuild), if the card is in Device Manager' }
+        Fail-Card 'driver version' $r $why
+    }
     else { Result 'driver version' 'PASS' (($r.Lines | Where-Object { $_ -match 'it8888vdma \d' }) -replace '^version: ', '') }
 }
 $s0 = Get-State 'before'

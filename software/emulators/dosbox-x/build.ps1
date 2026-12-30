@@ -210,6 +210,7 @@ $files = @(
     @{ Src = Join-Path $core "backends\win32\isa8888_backend_win32.h";        Dst = "isa8888_backend_win32.h" },
     @{ Src = Join-Path $core "backends\sim\isa8888_backend_sim.c";            Dst = "isa8888_backend_sim.c" },
     @{ Src = Join-Path $core "backends\sim\isa8888_backend_sim.h";            Dst = "isa8888_backend_sim.h" },
+    @{ Src = Join-Path $core "backends\sim\isa8888_crt.h";                    Dst = "isa8888_crt.h" },
     @{ Src = Join-Path $core "backends\sim\isa8888_vga_sim.c";            Dst = "isa8888_vga_sim.c" },
     @{ Src = Join-Path $core "backends\sim\isa8888_vga_sim.h";            Dst = "isa8888_vga_sim.h" },
     @{ Src = Join-Path $core "backends\sim\isa8888_picomem_sim.c";            Dst = "isa8888_picomem_sim.c" },
@@ -229,6 +230,11 @@ $files = @(
     @{ Src = Join-Path $core "cards\isa8888_mke.h";                             Dst = "isa8888core\cards\isa8888_mke.h" },
     @{ Src = Join-Path $core "cards\isa8888_scsi.c";                            Dst = "isa8888core\cards\isa8888_scsi.c" },
     @{ Src = Join-Path $core "cards\isa8888_scsi.h";                            Dst = "isa8888core\cards\isa8888_scsi.h" },
+    @{ Src = Join-Path $core "cards\isa8888_ide.c"; Dst = "isa8888core\cards\isa8888_ide.c" },
+    @{ Src = Join-Path $core "cards\isa8888_ide.h"; Dst = "isa8888core\cards\isa8888_ide.h" },
+    @{ Src = Join-Path $core "cards\isa8888_ide_disk.c"; Dst = "isa8888core\cards\isa8888_ide_disk.c" },
+    @{ Src = Join-Path $core "cards\isa8888_ide_disk.h"; Dst = "isa8888core\cards\isa8888_ide_disk.h" },
+    @{ Src = Join-Path $core "cards\isa8888_fat16.h"; Dst = "isa8888core\cards\isa8888_fat16.h" },
     @{ Src = Join-Path $core "cards\isa8888_irqline.h";                      Dst = "isa8888core\cards\isa8888_irqline.h" },
     @{ Src = Join-Path $core "cards\isa8888_irqwire.h";                      Dst = "isa8888core\cards\isa8888_irqwire.h" },
     @{ Src = Join-Path $core "fdc\fdc.c";                                    Dst = "isa8888core\fdc\fdc.c" },
@@ -236,6 +242,7 @@ $files = @(
     @{ Src = Join-Path $core "include\isa8888\types.h";                      Dst = "isa8888core\include\isa8888\types.h" },
     @{ Src = Join-Path $core "backends\sim\isa8888_fdc_sim.c";              Dst = "isa8888core\backends\sim\isa8888_fdc_sim.c" },
     @{ Src = Join-Path $core "backends\sim\isa8888_fdc_sim.h";              Dst = "isa8888core\backends\sim\isa8888_fdc_sim.h" },
+    @{ Src = Join-Path $core "backends\sim\isa8888_crt.h";                  Dst = "isa8888core\backends\sim\isa8888_crt.h" },
     # IT8888 config values (window words and the match the glue checks them with)
     @{ Src = Join-Path $core "hw\it8888_cfg.c";                              Dst = "isa8888core\hw\it8888_cfg.c" },
     @{ Src = Join-Path $core "include\isa8888\it8888_cfg.h";                Dst = "isa8888core\include\isa8888\it8888_cfg.h" }

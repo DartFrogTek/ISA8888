@@ -145,10 +145,22 @@ int main(void)
     o.scsi = 0; h.writes = 0;
     CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_ALREADY && r.open == (ISA8888_OPEN_SCSI | ISA8888_OPEN_PNP) && h.writes == 0);
   }
-  isa8888_setup_windows(0, ISA8888_SETUP_ALT_SCSI | ISA8888_SETUP_ALT_VGA, w);
-  for (i = 0; i < ISA8888_SETUP_WINDOWS; ++i)
+  /* SCSI and IDE in one boot, and the PicoGUS's port: 280h-2FFh is closed for it */
+  for (k = 0; k < 2; ++k) {
+    al = k ? 0x9000 : 0x8000;
+    o = power_on(&h, al);
+    o.disks = 1; o.scsi = k;
+    CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_OK && r.open == (SMALL | ISA8888_OPEN_SCSI | ISA8888_OPEN_NO_280 | ISA8888_OPEN_PNP));
+    CHECK(h.cfg[0x58 >> 2] == (k ? 0xE60095C0ul : 0xE60085C0ul) && h.cfg[0x68 >> 2] == (k ? 0xE2009778ul : 0xE2008778ul));
+    o.disks = o.scsi = 0; h.writes = 0;
+    CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_ALREADY && r.open == (SMALL | ISA8888_OPEN_SCSI | ISA8888_OPEN_NO_280 | ISA8888_OPEN_PNP) && h.writes == 0);
+  }
+  for (al = 0; al < 8; ++al) {
+  isa8888_setup_windows(0, al, w);
+  for (i = 0; i < ISA8888_SETUP_WINDOWS && al != 6 && al != 7; ++i)
     for (k = 0; k < i; ++k)
       CHECK(w[k].base + (1u << w[k].size_log2) <= w[i].base || w[i].base + (1u << w[i].size_log2) <= w[k].base);
+  }
   o = power_on(&h, 0x8000);
   CHECK(isa8888_setup_run(&o, 0, &r) == ISA8888_SETUP_OK);
 

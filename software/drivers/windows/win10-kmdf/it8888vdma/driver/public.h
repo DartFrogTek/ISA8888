@@ -47,8 +47,10 @@ typedef UINT64 uint64_t;
 
 #define FILE_DEVICE_IT8888VDMA 0x8888
 
+/* A control code is a DWORD.  CTL_CODE alone is a negative int for a device type
+   from 8000h on, which every call would convert. */
 #define IT8888_IOCTL(index, method, access) \
-  CTL_CODE(FILE_DEVICE_IT8888VDMA, (index), (method), (access))
+  ((unsigned long)CTL_CODE(FILE_DEVICE_IT8888VDMA, (index), (method), (access)))
 
 #define IOCTL_IT8888_GET_INFO \
   IT8888_IOCTL(0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -181,7 +183,7 @@ typedef UINT64 uint64_t;
 
 #ifndef IT8888_DMA_WRITE_MAX
 #define IT8888_DMA_WRITE_MAX 65536
-#endif#define IT8888_TRACE_MAX_USER 128
+#endif
 #define IT8888_TRACE_RING_SIZE 512
 
 #pragma pack(push, 1)

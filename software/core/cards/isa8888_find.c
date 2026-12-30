@@ -194,7 +194,7 @@ static int fc_crtc(const isa8888_backend *be, uint16_t alias, uint16_t index, in
   return 0;
 }
 
-static int fc_video(const isa8888_backend *be, uint16_t alias, int port102, isa8888_found *f)
+static int fc_video(const isa8888_backend *be, uint16_t alias, int port102, int port2e8, isa8888_found *f)
 {
   uint8_t v;
   int yes;
@@ -205,9 +205,9 @@ static int fc_video(const isa8888_backend *be, uint16_t alias, int port102, isa8
   if (fc_crtc(be, alias, 0x3B4, &yes) != 0) return -1;
   if (yes) { f->video = ISA8888_VIDEO_MONO; return 0; }
   /* switch a VGA on, as a PC BIOS does: 46E8h (2E8h in 10 bits), 102h and 3C3h */
-  FC_W(0x2E8, 0x16);
+  if (port2e8) FC_W(0x2E8, 0x16);
   if (port102) FC_W(0x102, 1);
-  FC_W(0x2E8, 0x0E);
+  if (port2e8) FC_W(0x2E8, 0x0E);
   FC_W(0x3C3, 1);
   FC_R(0x3CC, &v);
   if (fc_vga(be, alias, &yes) != 0) return -1;
@@ -231,14 +231,16 @@ int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int opened, is
   f->ne2k = f->ne2k_cr != 0xFF;
 
   /* a PicoMEM's test port gives one more at every read */
-  FC_R(0x2A3, &v);
-  FC_R(0x2A3, &w);
-  if (w == (uint8_t)(v + 1u)) {
+  if (!(opened & ISA8888_OPEN_NO_280)) {
     FC_R(0x2A3, &v);
-    f->picomem = v == (uint8_t)(w + 1u);
+    FC_R(0x2A3, &w);
+    if (w == (uint8_t)(v + 1u)) {
+      FC_R(0x2A3, &v);
+      f->picomem = v == (uint8_t)(w + 1u);
+    }
   }
   /* a PicoGFX (a PicoGUS board with its own firmware) says who it is; both reads change nothing in it */
-  if (!f->picomem) {
+  if (!f->picomem && !(opened & ISA8888_OPEN_NO_280)) {
     FC_R(0x2A0, &v);
     if (v == 0xD2) {
       FC_R(0x2A5, &f->pgfx_ver);
@@ -249,7 +251,7 @@ int isa8888_find_cards(const isa8888_backend *be, uint16_t alias, int opened, is
   if ((opened & ISA8888_OPEN_PGUS) && isa8888_find_pgus(be, alias, f) != 0) return -1;
   if (isa8888_find_sb(be, alias, f) != 0) return -1;
 
-  if (fc_video(be, alias, opened & ISA8888_OPEN_VGA, f) != 0) return -1;
+  if (fc_video(be, alias, opened & ISA8888_OPEN_VGA, !(opened & ISA8888_OPEN_NO_280), f) != 0) return -1;
 
   if (be->mem_read) {
     f->n_areas = isa8888_mem_scan(be, 0xA0000ul, 0xFFFFFul, f->area, ISA8888_FOUND_AREAS);

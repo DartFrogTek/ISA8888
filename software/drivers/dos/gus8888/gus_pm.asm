@@ -20,9 +20,11 @@ _DATA   segment dword public use32 'DATA'
 _DATA   ends
 _BSS    segment dword public use32 'BSS'
 _BSS    ends
-ZEND    segment para public use32 'BSS'
+STACK   segment para stack use32 'STACK'
+STACK   ends
+ZEND    segment para public use32 'STACK'
 ZEND    ends
-DGROUP  group CONST, CONST2, _DATA, _BSS, ZEND
+DGROUP  group CONST, CONST2, _DATA, _BSS, STACK, ZEND
 
         extrn   pm_main_:near, pm_port_:near, pm_cli_:near, pm_timer_:near, pm_wire_:near, pm_rmport_:near
 
@@ -299,11 +301,13 @@ seldata dw 0
 _hdpmi_entry dd 0, 0
 _DATA   ends
 
-_BSS    segment
+STACK   segment
 mainstk db STKSZ dup (?)
+STACK   ends
+_BSS    segment
 stacks  db STKSZ * NSTK dup (?)
 _BSS    ends
 ZEND    segment
 image_end label byte
 ZEND    ends
-        end
+        end begin

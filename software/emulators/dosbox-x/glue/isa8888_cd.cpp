@@ -194,18 +194,25 @@ CDROM_Interface_ISA8888::~CDROM_Interface_ISA8888() {
                 (unsigned long long)(n_us ? n_read * 2000000u / n_us : 0), (unsigned long long)n_fail);
 }
 
+/* FRAMES_TO_MSF with its results in bytes, as the callers want them */
+static void to_msf(uint32_t frames, unsigned char *m, unsigned char *s, unsigned char *f) {
+    *f = (unsigned char)(frames % 75u);
+    *s = (unsigned char)(frames / 75u % 60u);
+    *m = (unsigned char)(frames / 4500u);
+}
+
 bool CDROM_Interface_ISA8888::GetAudioTracks(int &stTrack, int &end, TMSF &leadOut) {
     if (!look(false) || !tracks) return false;
     stTrack = 1;
     end = (int)tracks;
-    FRAMES_TO_MSF((int)total + 150, &leadOut.min, &leadOut.sec, &leadOut.fr);
+    to_msf(total + 150u, &leadOut.min, &leadOut.sec, &leadOut.fr);
     return true;
 }
 
 bool CDROM_Interface_ISA8888::GetAudioTrackInfo(int n, TMSF &start, unsigned char &attr) {
     if (!look(false) || n < 1 || n > (int)tracks + 1) return false;
     const bool out = n == (int)tracks + 1;     /* the lead-out, as DOSBox-X's image files have it */
-    FRAMES_TO_MSF((int)(out ? total : track[n - 1].lba) + 150, &start.min, &start.sec, &start.fr);
+    to_msf((out ? total : track[n - 1].lba) + 150u, &start.min, &start.sec, &start.fr);
     attr = !out && track[n - 1].data ? 0x40 : 0;
     return true;
 }
@@ -217,8 +224,8 @@ bool CDROM_Interface_ISA8888::GetAudioSub(unsigned char &attr, unsigned char &n,
     n = t;
     attr = track[t - 1].data ? 0x40 : 0;
     index = 1;
-    FRAMES_TO_MSF((int)rel, &relPos.min, &relPos.sec, &relPos.fr);
-    FRAMES_TO_MSF((int)lba + 150, &absPos.min, &absPos.sec, &absPos.fr);
+    to_msf(rel, &relPos.min, &relPos.sec, &relPos.fr);
+    to_msf(lba + 150u, &absPos.min, &absPos.sec, &absPos.fr);
     return true;
 }
 
@@ -311,7 +318,7 @@ bool CDROM_Interface_ISA8888::ReadSectorsHost(void *buffer, bool raw, unsigned l
             unsigned char m, s, f;
             memset(d, 0, RAW_SECTOR_SIZE);
             memcpy(d, sync, 12);
-            FRAMES_TO_MSF((int)first + 150, &m, &s, &f);
+            to_msf(first + 150u, &m, &s, &f);
             d[12] = (uint8_t)(m / 10u * 16u + m % 10u);
             d[13] = (uint8_t)(s / 10u * 16u + s % 10u);
             d[14] = (uint8_t)(f / 10u * 16u + f % 10u);

@@ -6,6 +6,10 @@ rem   regress nonet                  no network cable, or no DHCP on the network
 rem   regress scsi                   with a SCSI card (UMAX UDS-IS11) next to the others.
 rem                                  First of all after the power was off for 30 seconds.
 rem                                  Its ports are the GUS's, so the sound card is a Sound Blaster
+rem   regress ide                    starts the PC from the disk on a Sound Blaster's IDE port and
+rem                                  tests everything from there (regide.bat, REGIDE.TXT)
+rem   regress all                    looks which cards are there and runs everything that fits them,
+rem                                  with restarts of the PC in between (regall.bat, REGALL.TXT)
 rem What needs a network card is left out if none answers, and so is the SCSI disk
 rem without "scsi" or a second ISA8888.  hdtest writes to that disk, in a directory of its own.
 rem Without a GUS the Sound Blaster is tested in its place, a Sound Blaster 16 with "scsi"
@@ -14,6 +18,8 @@ rem A DOS disk with some files must be in A:.  Nothing is written to it.
 c:
 cd \
 set PATH=C:\
+if "%1"=="ide" goto ide
+if "%1"=="all" goto all
 set BAD=
 set NET=1
 set SC=
@@ -46,8 +52,13 @@ if errorlevel 1 goto noscsi
 echo .... cards: started >> regress.txt
 it8dos test sum=regress.txt %1 %2
 if errorlevel 6 goto dead
-if errorlevel 5 goto v86
-if errorlevel 1 set BAD=1
+rem 5 = a test failed: the other cards are tested all the same.  4 = JEMMEX or EMM386
+if errorlevel 5 goto cardbad
+if errorlevel 4 goto v86
+if not errorlevel 1 goto cardend
+:cardbad
+set BAD=1
+:cardend
 
 if "%NET%"=="" goto nonet
 echo .... network card: started >> regress.txt
@@ -336,6 +347,10 @@ echo RESULT: not run, no setup for a SCSI card: see IT8DOS.LOG. It must be the f
 echo Power off at the wall for 30 seconds, then: regress scsi
 type regress.txt
 goto end
+:ide
+regide ide %2 %3
+:all
+regall %2 %3 %4
 :v86
 echo RESULT: not run, JEMMEX is loaded already. Restart the PC first. >> regress.txt
 :again

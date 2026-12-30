@@ -34,6 +34,7 @@ $tests = @(
     @{ Name = "test_scsi"; Src = @("tests/test_scsi.c", "cards/isa8888_scsi.c"); Inc = @() },
     @{ Name = "test_scsi_disk"; Src = @("tests/test_scsi_disk.c", "cards/isa8888_scsi_disk.c", "cards/isa8888_scsi.c"); Inc = @() },
     @{ Name = "test_ide"; Src = @("tests/test_ide.c", "cards/isa8888_ide.c"); Inc = @() },
+    @{ Name = "test_ide_disk"; Src = @("tests/test_ide_disk.c", "cards/isa8888_ide_disk.c", "cards/isa8888_ide.c"); Inc = @() },
     @{ Name = "test_multi"; Src = @("tests/test_multi.c", "cards/isa8888_multi.c"); Inc = @() },
     @{ Name = "test_pgus"; Src = @("tests/test_pgus.c", "cards/isa8888_pgus.c", "cards/isa8888_mke.c", "cards/isa8888_gf1.c"); Inc = @() },
     @{ Name = "test_ports"; Src = @("tests/test_ports.c", "cards/isa8888_bridge.c"); Inc = @("cards") },
@@ -79,7 +80,7 @@ foreach ($t in $tests) {
         & $cc -std=c99 -O1 -g -Wall -Wextra ($inc | ForEach-Object { "-I$_" }) @src -o $exe $(if ($t.Pthread) { "-lpthread" })
     } else {
         $exe = Join-Path $out "$($t.Name).exe"
-        $clArgs = @("/nologo", "/W3", "/O1") + ($inc | ForEach-Object { "/I`"$_`"" }) + ($src | ForEach-Object { "`"$_`"" }) +
+        $clArgs = @("/nologo", "/W4", "/external:anglebrackets", "/external:W3", "/O1") + ($inc | ForEach-Object { "/I`"$_`"" }) + ($src | ForEach-Object { "`"$_`"" }) +
                   @("/Fe:`"$exe`"", "/Fo:`"$out\\`"")
         # Through a small batch file: cmd's quoting rules make a one-line
         # "vcvars && cl" with quoted paths fragile.

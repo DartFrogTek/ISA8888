@@ -7,6 +7,7 @@
 #include <windows.h>
 #include "../public.h"
 #include "isa8888_backend_sim.h"
+#include "isa8888_crt.h"
 #include "it8888_fake.h"
 #include "../../../../../../../core/tests/pnp_card.h"
 #include "../../../../../../../core/tests/scsi_card.h"
@@ -44,18 +45,18 @@ static void fk_pause(void) {
 
 HANDLE fake_open(void) {
   isa8888_sim_opts o;
-  const char *e = getenv("IT8888_FAKE_SLOW_MS");
+  const char *e = isa8888_getenv("IT8888_FAKE_SLOW_MS");
   if (!g_open) {
     memset(&o, 0, sizeof(o));
     o.ppm = -932;
-    o.ack_wait = getenv("IT8888_FAKE_ACKWAIT") && *getenv("IT8888_FAKE_ACKWAIT") == '1';
+    o.ack_wait = isa8888_getenv("IT8888_FAKE_ACKWAIT") && *isa8888_getenv("IT8888_FAKE_ACKWAIT") == '1';
     if (isa8888_sim_open(&g_be, &o) != 0)
       return INVALID_HANDLE_VALUE;
     QueryPerformanceFrequency(&g_qpf);
     QueryPerformanceCounter(&g_t0);
     if (e && *e)
       g_slow_ms = atof(e);
-    e = getenv("IT8888_FAKE_PAUSE_MS");
+    e = isa8888_getenv("IT8888_FAKE_PAUSE_MS");
     if (e && *e)
       g_pause_ms = atof(e);
     g_open = 1;
@@ -87,9 +88,9 @@ static void sf_init(void) {
   g_sf.Rule6GapUs = IT8888_RULE6_GAP_US_DEFAULT;
   g_sf.SlowMode = IT8888_SLOW_RECORD;
   g_sf.SlowUs = IT8888_SLOW_US_DEFAULT;
-  if (getenv("IT8888_FAKE_CHANNELS")) g_channels = (uint32_t)strtoul(getenv("IT8888_FAKE_CHANNELS"), NULL, 0);
-  if (getenv("ISA8888_FAKE_RULE6_MODE")) g_sf.Rule6Mode = (uint32_t)atoi(getenv("ISA8888_FAKE_RULE6_MODE"));
-  if (getenv("ISA8888_FAKE_SLOW_MODE")) g_sf.SlowMode = (uint32_t)atoi(getenv("ISA8888_FAKE_SLOW_MODE"));
+  if (isa8888_getenv("IT8888_FAKE_CHANNELS")) g_channels = (uint32_t)strtoul(isa8888_getenv("IT8888_FAKE_CHANNELS"), NULL, 0);
+  if (isa8888_getenv("ISA8888_FAKE_RULE6_MODE")) g_sf.Rule6Mode = (uint32_t)atoi(isa8888_getenv("ISA8888_FAKE_RULE6_MODE"));
+  if (isa8888_getenv("ISA8888_FAKE_SLOW_MODE")) g_sf.SlowMode = (uint32_t)atoi(isa8888_getenv("ISA8888_FAKE_SLOW_MODE"));
 }
 static int fk_host_only(DWORD code) {
   switch (code) {
@@ -150,7 +151,7 @@ static int fk_r6_check(DWORD code) {
 /* the driver's settle read before a DDMA-window burst (the gate): 0 = stop */
 static int fk_gate(void) {
   double t0 = fk_ms();
-  if (getenv("IT8888_FAKE_WEDGED") && *getenv("IT8888_FAKE_WEDGED") == '1') Sleep(45);
+  if (isa8888_getenv("IT8888_FAKE_WEDGED") && *isa8888_getenv("IT8888_FAKE_WEDGED") == '1') Sleep(45);
   fk_acc(t0, IT8888_ACC_CFG_READ, 0);
   if ((fk_ms() - t0) * 1000.0 >= g_sf.SlowUs) {
     g_sf.GateStops++;
@@ -167,10 +168,10 @@ static int fk_gate(void) {
 static uint32_t *fk_regs(void) {
   static uint32_t r[64];
   static int have;
-  const char *fn = getenv("IT8888_FAKE_CFG");
+  const char *fn = isa8888_getenv("IT8888_FAKE_CFG");
   if (!fn || !*fn) return NULL;
   if (!have) {
-    FILE *f = fopen(fn, "rb");
+    FILE *f = isa8888_fopen(fn, "rb");
     have = 1;
     if (!f || fread(r, sizeof(r), 1, f) != 1) { memset(r, 0, sizeof(r)); r[0] = 0x88881283u; r[1] = 0x02000000u; r[0x58 >> 2] = 0xE4000220u; }
     if (f) fclose(f);
@@ -183,17 +184,17 @@ static void fk_cfg_write(uint16_t off, uint32_t v) {
   if (!r || off > 0xFC || (off & 3)) return;
   if (off >= 0x58 && off <= 0x6C) v &= 0xF700FFFFu;   /* read-only bits: a window has 128 ports at most */
   r[off >> 2] = v;
-  f = fopen(getenv("IT8888_FAKE_CFG"), "wb");
+  f = isa8888_fopen(isa8888_getenv("IT8888_FAKE_CFG"), "wb");
   if (f) { fwrite(r, 256, 1, f); fclose(f); }
 }
 /* power lost (sleep): the file <IT8888_FAKE_CFG>.lost exists; a recovery deletes it */
 static int fk_lost(int clear) {
   char fn[512];
   FILE *f;
-  if (!getenv("IT8888_FAKE_CFG")) return 0;
-  snprintf(fn, sizeof(fn), "%s.lost", getenv("IT8888_FAKE_CFG"));
+  if (!isa8888_getenv("IT8888_FAKE_CFG")) return 0;
+  snprintf(fn, sizeof(fn), "%s.lost", isa8888_getenv("IT8888_FAKE_CFG"));
   if (clear) return remove(fn);
-  f = fopen(fn, "rb");
+  f = isa8888_fopen(fn, "rb");
   if (f) fclose(f);
   return f != NULL;
 }
@@ -203,9 +204,9 @@ static uint32_t fk_channels(const uint32_t *set) {
   char fn[512];
   FILE *f;
   if (set) g_channels = *set;
-  if (!getenv("IT8888_FAKE_CFG")) return g_channels;
-  snprintf(fn, sizeof(fn), "%s.channels", getenv("IT8888_FAKE_CFG"));
-  f = fopen(fn, set ? "wb" : "rb");
+  if (!isa8888_getenv("IT8888_FAKE_CFG")) return g_channels;
+  snprintf(fn, sizeof(fn), "%s.channels", isa8888_getenv("IT8888_FAKE_CFG"));
+  f = isa8888_fopen(fn, set ? "wb" : "rb");
   if (f) {
     if (set) fwrite(&g_channels, sizeof(g_channels), 1, f);
     else if (fread(&g_channels, sizeof(g_channels), 1, f) != 1) g_channels = 0x0Eu;
@@ -219,14 +220,14 @@ static uint32_t fk_channels(const uint32_t *set) {
    recovery (not with IT8888_FAKE_PGUS_STAYS). */
 static int g_pg[3], g_pg_reg = -1, g_pg_knock, g_pg_n;
 static int fk_pgus(int save) {
-  const char *fn = getenv("IT8888_FAKE_PGUS");
+  const char *fn = isa8888_getenv("IT8888_FAKE_PGUS");
   static int have;
   FILE *f;
   if (!fn || !*fn) return 0;
   if (!save && have) return 1;
-  if ((f = fopen(fn, save ? "w" : "r")) == NULL) return 0;
+  if ((f = isa8888_fopen(fn, save ? "w" : "r")) == NULL) return 0;
   if (save) fprintf(f, "%d %d %d\n", g_pg[0], g_pg[1], g_pg[2]);
-  else if (fscanf(f, "%d %d %d", &g_pg[0], &g_pg[1], &g_pg[2]) != 3) { fclose(f); return 0; }
+  else if (isa8888_fscanf(f, "%d %d %d", &g_pg[0], &g_pg[1], &g_pg[2]) != 3) { fclose(f); return 0; }
   fclose(f);
   have = 1;
   return 1;
@@ -249,7 +250,7 @@ static pgus_card g_pc;
 static uint8_t g_pc_lo;
 static int fk_pc(uint16_t port, uint8_t *v, int write) {
   static const uint8_t has[8] = {0, 0x03, 0x33, 0x03, 0x2F, 0x53, 0x63, 0};
-  const char *e = getenv("IT8888_FAKE_PGUS_USB");
+  const char *e = isa8888_getenv("IT8888_FAKE_PGUS_USB");
   uint64_t us = (uint64_t)(fk_ms() * 1000.0);
   if (!fk_pgus(0) || !fk_open(port)) return 0;
   if (!g_pc.has) {
@@ -276,7 +277,7 @@ static int fk_pgus_read(uint16_t port, uint8_t *v) {
   uint16_t p = port & 0x3FFu;
   if (!fk_pgus(0)) return 0;
   if (!fk_open(port)) { *v = 0xFF; return 1; }
-  if (g_pg[0] != 5 && p >= 0x220 && p <= 0x22F && getenv("IT8888_FAKE_SB16") && *getenv("IT8888_FAKE_SB16")) return 0;   /* a CT2230 next to it */
+  if (g_pg[0] != 5 && p >= 0x220 && p <= 0x22F && isa8888_getenv("IT8888_FAKE_SB16") && *isa8888_getenv("IT8888_FAKE_SB16")) return 0;   /* a CT2230 next to it */
   if (g_pg[0] != 5 && p >= 0x220 && p <= 0x22F) { *v = 0xFF; return 1; }   /* no DSP in the GUS firmware */
   if (g_pg[0] == 1 && p == 0x246) { *v = 0; return 1; }
   if (p != 0x1D1 && p != 0x1D2) return 0;
@@ -321,11 +322,11 @@ static int fk_pgus_write(uint16_t port, uint8_t v) {
    IT8888_FAKE_SB16_RO=1: they do not. */
 static int g_sb_ver;
 static int fk_sb16_regs(unsigned *r, int save) {
-  const char *fn = getenv("IT8888_FAKE_SB16");
+  const char *fn = isa8888_getenv("IT8888_FAKE_SB16");
   FILE *f;
   int ok;
-  if (!fn || !*fn || (f = fopen(fn, save ? "w" : "r")) == NULL) return 0;
-  ok = save ? fprintf(f, "%X %X\n", r[0], r[1]) > 0 : fscanf(f, "%x %x", &r[0], &r[1]) == 2;
+  if (!fn || !*fn || (f = isa8888_fopen(fn, save ? "w" : "r")) == NULL) return 0;
+  ok = save ? fprintf(f, "%X %X\n", r[0], r[1]) > 0 : isa8888_fscanf(f, "%x %x", &r[0], &r[1]) == 2;
   fclose(f);
   return ok;
 }
@@ -353,7 +354,7 @@ static int fk_sb16_write(uint16_t port, uint8_t v) {
   g_be.port_read(g_be.ctx, (uint16_t)(port - 1u), &i);
   if (i != 0x80 && i != 0x81) return 0;
   r[i & 1] = v;
-  if (!getenv("IT8888_FAKE_SB16_RO")) (void)fk_sb16_regs(r, 1);
+  if (!isa8888_getenv("IT8888_FAKE_SB16_RO")) (void)fk_sb16_regs(r, 1);
   return 1;
 }
 /* IT8888_FAKE_DMA16=words|bytes|dead|noisy|holds: channel 5 and the card's 16-bit DMA, with
@@ -361,7 +362,7 @@ static int fk_sb16_write(uint16_t port, uint8_t v) {
    bytes: neither; dead: no transfer happens; noisy: DRQ5 is on while the card is idle;
    holds: the registers do not take what is written. */
 static struct { int cmd, need, left, on, irq; uint8_t arg[3]; uint32_t addr, count, start; int dir, armed, masked; double done; uint8_t mem[65536]; } fk_d;
-static const char *fk_d16(void) { const char *e = getenv("IT8888_FAKE_DMA16"); return e && *e ? e : NULL; }
+static const char *fk_d16(void) { const char *e = isa8888_getenv("IT8888_FAKE_DMA16"); return e && *e ? e : NULL; }
 static void fk_d16_run(void) {
   uint32_t k, n;
   if (!fk_d.on || fk_ms() < fk_d.done) return;
@@ -404,18 +405,18 @@ static int fk_d16_write(uint16_t port, uint8_t v) {
 /* IT8888_FAKE_PNP=<file>: the Sound Blaster is a Plug and Play card (core tests/pnp_card.h) and
    answers only where it was switched on.  A file that is missing = the card after power-on. */
 static int fk_pnp(pnp_bus *b, int save) {
-  const char *fn = getenv("IT8888_FAKE_PNP");
+  const char *fn = isa8888_getenv("IT8888_FAKE_PNP");
   FILE *f;
   int ok = 0;
   if (!fn || !*fn) return 0;
   if (save) {
-    if ((f = fopen(fn, "wb")) != NULL) { fwrite(b, sizeof(*b), 1, f); fclose(f); }
+    if ((f = isa8888_fopen(fn, "wb")) != NULL) { fwrite(b, sizeof(*b), 1, f); fclose(f); }
     return 1;
   }
-  if ((f = fopen(fn, "rb")) != NULL) { ok = fread(b, sizeof(*b), 1, f) == 1; fclose(f); }
+  if ((f = isa8888_fopen(fn, "rb")) != NULL) { ok = fread(b, sizeof(*b), 1, f) == 1; fclose(f); }
   if (!ok) {
     memset(b, 0, sizeof(*b)); b->n = 1; pnp_vibra16(&b->c[0], 1);
-    if (getenv("IT8888_FAKE_IDE")) {        /* and an IDE part, as on a CT2940 */
+    if (isa8888_getenv("IT8888_FAKE_IDE")) {        /* and an IDE part, as on a CT2940 */
       b->c[0].len -= 2;
       pnp_part(&b->c[0], "CTL2011", "PNP0600");
       pnp_irq(&b->c[0], 1u << 10 | 1u << 11 | 1u << 12 | 1u << 15); pnp_io(&b->c[0], 0x168, 0x1E8, 8, 8); pnp_io(&b->c[0], 0x36E, 0x3EE, 8, 2);
@@ -448,11 +449,11 @@ static int fk_pnp_port(uint16_t port, uint8_t *v, int write) {
 static int fk_ide(uint16_t port, uint32_t *v, int width, int write) {
   static ide_card c;
   static int on;
-  const char *e = getenv("IT8888_FAKE_IDE");
+  const char *e = isa8888_getenv("IT8888_FAKE_IDE");
   int reg = -1;
   if (!e || strlen(e) != 2 || !fk_open(port)) return 0;
-  if (!on) { on = 1; c.kind[0] = e[0] - '0'; c.kind[1] = e[1] - '0'; c.lines8 = getenv("IT8888_FAKE_IDE_8BIT") != NULL; c.spin = 3; c.status = 0x50; }
-  if (getenv("IT8888_FAKE_PNP")) {
+  if (!on) { on = 1; c.kind[0] = e[0] - '0'; c.kind[1] = e[1] - '0'; c.lines8 = isa8888_getenv("IT8888_FAKE_IDE_8BIT") != NULL; c.spin = 3; c.status = 0x50; }
+  if (isa8888_getenv("IT8888_FAKE_PNP")) {
     if (g_pnp_have <= 0) return 0;
     if ((reg = pnp_at(&g_pnp, 0, 2, 0, 8, port)) < 0 && pnp_at(&g_pnp, 0, 2, 1, 1, port) == 0) reg = 8;
   } else if ((port & 0x3FFu) >= 0x1F0 && (port & 0x3FFu) <= 0x1F7) reg = (port & 0x3FF) - 0x1F0;
@@ -465,7 +466,7 @@ static int fk_ide(uint16_t port, uint32_t *v, int width, int write) {
 }
 /* IT8888_FAKE_PICOGFX=1: a PicoGFX's ID and version at 2A0h, next to the other cards */
 static int fk_pgfx(uint16_t port, uint8_t *v) {
-  const char *e = getenv("IT8888_FAKE_PICOGFX");
+  const char *e = isa8888_getenv("IT8888_FAKE_PICOGFX");
   if (!e || *e != '1' || !fk_open(port) || (port & 0x3F0u) != 0x2A0u) return 0;
   *v = (port & 15u) == 0 ? 0xD2 : (port & 15u) == 5 ? 1 : 0xFF;
   return 1;
@@ -475,7 +476,7 @@ static int fk_pgfx(uint16_t port, uint8_t *v) {
 static int fk_multi(uint16_t port, uint8_t *v, int write) {
   static multi_card c;
   static int on;
-  const char *e = getenv("IT8888_FAKE_MULTI");
+  const char *e = isa8888_getenv("IT8888_FAKE_MULTI");
   uint64_t us = (uint64_t)(fk_ms() * 1000.0);
   if (!e || !fk_open(port)) return 0;
   if (!on) {
@@ -496,28 +497,28 @@ static int fk_multi(uint16_t port, uint8_t *v, int write) {
 static int fk_scsi_w(uint16_t port, uint32_t *v, int width, int write) {
   static scsi_card c;
   static int on;
-  const char *e = getenv("IT8888_FAKE_SCSI"), *x;
+  const char *e = isa8888_getenv("IT8888_FAKE_SCSI"), *x;
   unsigned base = e && *e ? (unsigned)strtoul(e, NULL, 16) : 0u, k = (port & 0x3FFu) - base;
   if (!base || !fk_open(port)) return 0;
   if (!on) {
     on = 1;
-    c.asleep = getenv("IT8888_FAKE_SCSI_SLEEPS") != NULL;
+    c.asleep = isa8888_getenv("IT8888_FAKE_SCSI_SLEEPS") != NULL;
     c.blocks = 204800;
-    if ((x = getenv("IT8888_FAKE_SCSI_DISK")) != NULL) {
+    if ((x = isa8888_getenv("IT8888_FAKE_SCSI_DISK")) != NULL) {
       c.disk = (uint8_t *)calloc(c.blocks, 512);
       if (c.disk && !strcmp(x, "used")) c.disk[5] = 1;
       c.lose = !strcmp(x, "loses");
     }
-    if ((x = getenv("IT8888_FAKE_SCSI_DRIVES")) != NULL) c.drives = (uint8_t)strtoul(x, NULL, 16);
-    if (getenv("IT8888_FAKE_SCSI_WIDE")) c.wide = c.early_irq = c.drops = 1;
-    if (getenv("IT8888_FAKE_SCSI_TORN")) c.torn = 1;
-    if ((x = getenv("IT8888_FAKE_SCSI_REFUSE")) != NULL) c.refuse = atoi(x);
-    if (getenv("IT8888_FAKE_SCSI_NOEND")) c.no_end = 1;
-    if ((x = getenv("IT8888_FAKE_SCSI_BUF")) != NULL) { c.no_buf = !strcmp(x, "none"); c.buf_bad = atoi(x); }
-    if ((x = getenv("IT8888_FAKE_SCSI_HELD")) != NULL) c.held = (uint32_t)strtoul(x, NULL, 16);
-    if ((x = getenv("IT8888_FAKE_SCSI_SPIKES")) != NULL) c.spikes = atoi(x);
-    if ((x = getenv("IT8888_FAKE_SCSI_CUT")) != NULL) c.cut = (uint32_t)strtoul(x, NULL, 16);
-    if ((x = getenv("IT8888_FAKE_SCSI_JOINED")) != NULL) c.joined = (uint32_t)strtoul(x, NULL, 16);
+    if ((x = isa8888_getenv("IT8888_FAKE_SCSI_DRIVES")) != NULL) c.drives = (uint8_t)strtoul(x, NULL, 16);
+    if (isa8888_getenv("IT8888_FAKE_SCSI_WIDE")) c.wide = c.early_irq = c.drops = 1;
+    if (isa8888_getenv("IT8888_FAKE_SCSI_TORN")) c.torn = 1;
+    if ((x = isa8888_getenv("IT8888_FAKE_SCSI_REFUSE")) != NULL) c.refuse = atoi(x);
+    if (isa8888_getenv("IT8888_FAKE_SCSI_NOEND")) c.no_end = 1;
+    if ((x = isa8888_getenv("IT8888_FAKE_SCSI_BUF")) != NULL) { c.no_buf = !strcmp(x, "none"); c.buf_bad = atoi(x); }
+    if ((x = isa8888_getenv("IT8888_FAKE_SCSI_HELD")) != NULL) c.held = (uint32_t)strtoul(x, NULL, 16);
+    if ((x = isa8888_getenv("IT8888_FAKE_SCSI_SPIKES")) != NULL) c.spikes = atoi(x);
+    if ((x = isa8888_getenv("IT8888_FAKE_SCSI_CUT")) != NULL) c.cut = (uint32_t)strtoul(x, NULL, 16);
+    if ((x = isa8888_getenv("IT8888_FAKE_SCSI_JOINED")) != NULL) c.joined = (uint32_t)strtoul(x, NULL, 16);
   }
   if (write) sc_key(&c, port & 0x7FFu, (uint8_t)*v);
   if (k > 31 || c.asleep) return 0;
@@ -542,7 +543,7 @@ static int fk_modem(uint16_t port, uint8_t *v, int write) {
   static uint8_t r[8], dll[2];
   static char out[200], cmd[32];
   static size_t at, n;
-  const char *e = getenv("IT8888_FAKE_MODEM");
+  const char *e = isa8888_getenv("IT8888_FAKE_MODEM");
   unsigned base = e && *e ? (unsigned)strtoul(e, NULL, 16) : 0u, k = (port & 0x3FFu) - base;
   if (!base || k > 7 || !fk_open(port)) return 0;
   if (write) {
@@ -564,7 +565,7 @@ static int fk_modem(uint16_t port, uint8_t *v, int write) {
       size_t l = strlen(cmd);
       if (*v == '\r') {
         const char *end = "OK";
-        const char *no = getenv("IT8888_FAKE_MODEM_NOVOICE");
+        const char *no = isa8888_getenv("IT8888_FAKE_MODEM_NOVOICE");
         if (!strcmp(cmd, "AT+FCLASS=8")) { if (no) end = "ERROR"; else fk_v.voice = 1; }
         else if (!strcmp(cmd, "AT+FCLASS=0")) fk_v.voice = 0;
         else if (!strncmp(cmd, "AT+V", 4) && !fk_v.voice) end = "ERROR";
@@ -648,7 +649,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
     if (outb >= sizeof(IT8888_SAFETY)) {
       IT8888_SAFETY *o = (IT8888_SAFETY *)out;
       *o = g_sf;
-      if (getenv("ISA8888_FAKE_TIMED_OUT")) { o->SlowCount = 1; o->SlowLastUs = 46000; }   /* an earlier access timed out */
+      if (isa8888_getenv("ISA8888_FAKE_TIMED_OUT")) { o->SlowCount = 1; o->SlowLastUs = 46000; }   /* an earlier access timed out */
       o->Flags = (g_latched ? IT8888_SAFETY_F_LATCHED : 0u) | (g_r6_pend ? IT8888_SAFETY_F_RULE6_PENDING : 0u);
       n = sizeof(*o);
     }
@@ -693,14 +694,14 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       st->OwnerProcessId = (uint32_t)GetCurrentProcessId();
       st->ChannelAllowMask = fk_channels(NULL);
       /* test hooks: another owner, or an abandoned arm (dry runs only) */
-      if (getenv("ISA8888_FAKE_OTHER_OWNER")) {
+      if (isa8888_getenv("ISA8888_FAKE_OTHER_OWNER")) {
         st->Flags = IT8888_STATE_OWNED;
-        st->OwnerProcessId = (uint32_t)atoi(getenv("ISA8888_FAKE_OTHER_OWNER"));
+        st->OwnerProcessId = (uint32_t)atoi(isa8888_getenv("ISA8888_FAKE_OTHER_OWNER"));
       }
-      if (getenv("ISA8888_FAKE_ABANDONED")) {
+      if (isa8888_getenv("ISA8888_FAKE_ABANDONED")) {
         st->Flags |= IT8888_STATE_ABANDONED;
         st->AbandonedChannel = 1; st->AbandonedFlags = 0x4005u; st->AbandonCount = 1;
-        st->AbandonedProcessId = (uint32_t)atoi(getenv("ISA8888_FAKE_ABANDONED"));
+        st->AbandonedProcessId = (uint32_t)atoi(isa8888_getenv("ISA8888_FAKE_ABANDONED"));
       }
       if (fk_lost(0)) st->Flags |= IT8888_STATE_POWER_LOST;
       st->Features |= IT8888_FEATURE_POWER_WATCH | IT8888_FEATURE_RECOVER;
@@ -725,7 +726,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       int go = (((IT8888_RECOVER *)in)->Flags & IT8888_RECOVER_GO) != 0;
       memset(o, 0, sizeof(*o));
       o->Version = IT8888_RECOVER_VERSION;
-      o->Result = getenv("IT8888_FAKE_RECOVER") ? (uint32_t)atoi(getenv("IT8888_FAKE_RECOVER")) : 0u;
+      o->Result = isa8888_getenv("IT8888_FAKE_RECOVER") ? (uint32_t)atoi(isa8888_getenv("IT8888_FAKE_RECOVER")) : 0u;
       o->BridgeId = 0x10801B21u;
       o->CardId = o->Result ? 0xFFFFFFFFu : 0x88881283u;
       if (go && o->Result != IT8888_RECOVER_UNSUPPORTED) {
@@ -733,7 +734,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
         if (!o->Result) {
           uint16_t k;
           (void)fk_lost(1);
-          if (fk_pgus(0) && !getenv("IT8888_FAKE_PGUS_STAYS")) { g_pg[0] = g_pg[1] = g_pg[2]; (void)fk_pgus(1); }   /* the ISA reset restarts it */
+          if (fk_pgus(0) && !isa8888_getenv("IT8888_FAKE_PGUS_STAYS")) { g_pg[0] = g_pg[1] = g_pg[2]; (void)fk_pgus(1); }   /* the ISA reset restarts it */
           for (k = 4; k < 0x100; k += 4) if (fk_regs()) fk_cfg_write(k, k == 4 ? 0x02000000u : 0);
         } else g_latched = 1;
       }
@@ -757,7 +758,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       IT8888_CFG_ACCESS a = *(IT8888_CFG_ACCESS *)in;
       double t0 = fk_ms();
       a.Value = fk_cfg(a.Offset);
-      if (getenv("IT8888_FAKE_WEDGED") && *getenv("IT8888_FAKE_WEDGED") == '1') {
+      if (isa8888_getenv("IT8888_FAKE_WEDGED") && *isa8888_getenv("IT8888_FAKE_WEDGED") == '1') {
         Sleep(45);                 /* a wedged bridge: every config read times out after ~45 ms, all ones */
         a.Value = 0xFFFFFFFFu;
       }
@@ -793,7 +794,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       int ide = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); if (!(ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0)) && !fk_pgfx(a.Port, &v) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_d16_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0); if (!ide && !fk_pgfx(a.Port, &v) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_d16_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);

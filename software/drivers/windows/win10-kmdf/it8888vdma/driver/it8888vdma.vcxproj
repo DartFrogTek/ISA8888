@@ -52,7 +52,7 @@
   <ItemDefinitionGroup>
     <ClCompile>
       <WppEnabled>false</WppEnabled>
-      <WarningLevel>Level3</WarningLevel>
+      <WarningLevel>Level4</WarningLevel><TreatAngleIncludeAsExternal>true</TreatAngleIncludeAsExternal><ExternalWarningLevel>Level3</ExternalWarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
       <ExceptionHandling>false</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>

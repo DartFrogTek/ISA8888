@@ -65,6 +65,7 @@
 #include "../../../core/cards/isa8888_dosfront.h"
 #include "../../../core/cards/isa8888_pair.h"
 #include "../../../core/cards/isa8888_find.h"
+#include "../../../core/cards/isa8888_gf1.h"
 #include "../../../core/cards/isa8888_pgus.h"
 
 typedef uint8_t u8;
@@ -362,7 +363,7 @@ int snprintf(char *out, size_t size, const char *f, ...)
 
 static void say(const char *fmt, ...)
 {
-  static char b[400];
+  static char b[1600];                /* the whole of the longest text, /? */
   char o[2];
   va_list ap;
   const char *p, *q;
@@ -481,6 +482,7 @@ static void cfg_wr(u8 off, u8 w, u32 v)
 typedef volatile struct it8_share *it8sh_t;
 #define IT8SH_FAR
 static u32 it8sh_tsc(void) { return (u32)tsc(); }
+#define IT8SH_TOUCH
 #include "../it8dos/it8share.h"
 #include "../it8dos/it8dma.h"
 
@@ -548,7 +550,7 @@ static int p_w8(void *c, uint16_t port, uint8_t v)
   t = now32();
   hw_out8(port, v);
   if (port == (u16)(alias + 0x224u))
-    mix_at = now32() | 1u;
+    mix_at = (now32() - 1u) | 1u;
   return took(t, port, 1);
 }
 static int p_r16(void *c, uint16_t port, uint16_t *v)
@@ -759,7 +761,7 @@ static u32 fdc_at;                    /* the floppy was last at it, | 1; 0 = nev
 static void fdc_note(void)
 {
   if (sh->turn == IT8SH_FDC || sh->wants)
-    fdc_at = now32() | 1u;
+    fdc_at = (now32() - 1u) | 1u;
 }
 /* The access before an arm or a finish is a read, whoever made the last one. */
 static int sb_guard(void)
@@ -785,6 +787,21 @@ static int t_ring(void *c, unsigned ch, uint32_t n)
   return rc;
 }
 
+/* `id8888 /boot` started the PC from a disk behind this ISA8888?  That disk works inside the
+   BIOS's INT 13h and has not seen the block yet: from now on it takes turns too. */
+static void share_disk(void)
+{
+  rm_regs r;
+  u32 at = (u32)sh - (u32)LIN(0);
+  memset(&r, 0, sizeof r);
+  r.eax = 0x8813;
+  r.ebx = 0x4449;
+  r.ecx = at >> 4;
+  r.esi = at & 15u;
+  r.edx = 0x80;
+  (void)rm_int(0x13, &r);
+}
+
 /* The block of an older driver, or a new one. */
 static int share_open(void)
 {
@@ -800,7 +817,10 @@ static int share_open(void)
       break;
     if (*(const u16 *)(h + 1) == IT8SH_OWNER && !memcmp(h + 8, IT8SH_NAME, 8) && !memcmp(h + 16, IT8SH_NAME, 8)) {
       sh = (it8sh_t)LIN((m + 1u) << 4);
-      return sh->version == IT8SH_VERSION;
+      if (sh->version != IT8SH_VERSION)
+        return 0;
+      share_disk();
+      return 1;
     }
     if (h[0] == 'Z')
       break;
@@ -816,6 +836,7 @@ static int share_open(void)
   memcpy(LIN(m - 8u), IT8SH_NAME, 8);
   sh = (it8sh_t)LIN(m);
   it8sh_init(tsc_mult);
+  share_disk();
   return 1;
 }
 
@@ -2889,7 +2910,9 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
   want_both = (u8)has_word((const char *)tail + 1, tail[0], "/both");
   want_16 = (u8)has_word((const char *)tail + 1, tail[0], "/dma16");
   want_sb |= want_both | want_16;
-  if (tail[0] > 1u && !poll && !want_joy && !want_sb) {
+  for (i = 1; i <= tail[0] && tail[i] <= ' '; ++i) {      /* `gus8888 %1 %2` in a batch file without either */
+  }
+  if (i <= tail[0] && !poll && !want_joy && !want_sb) {
     say("gus8888: a GUS, a Sound Blaster, or a PicoGUS in any mode but USB, on the ISA8888 for games on real DOS\n"
         "  it8dos setup         first, once after the PC was switched on\n"
         "  hdpmi32i -r -x       the program it works through\n"
@@ -3088,6 +3111,16 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     say(stopped ? "The card took too long to answer. Power off at the wall for 30 seconds.\n"
                 : "No GUS answers at 240h. A PicoGUS must be in GUS mode.\n");
     return 1;
+  }
+  {
+    /* DMA with nobody on the request line can freeze the PC */
+    u8 seen[4];
+    int k = isa8888_gf1_check(&be, (u16)(alias + 0x240u), seen);
+    if (k > 0) {
+      say("The GUS answers at 240h, but %s (%02X %02X %02X %02X).\nPower off at the wall for 30 seconds, and do not use hd8888 (a SCSI card) in the same boot.\n",
+          k == 2 ? "not at 340h: another card has these ports" : "its memory does not", seen[0], seen[1], seen[2], seen[3]);
+      return 1;
+    }
   }
   wire_find(!poll && !is_sb);         /* with two cards the clock asks both */
   if (stopped) {

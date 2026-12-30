@@ -48,7 +48,7 @@ static void tick(unsigned us)
     last_n = tbcr;
     sent++;
     tx_end = 0;
-    cr &= (uint8_t)~4u;
+    cr &= 0xFBu;
     isr |= 2;
     tsr = 1;
   }
@@ -103,7 +103,7 @@ static int wr_(void *c, uint16_t p, uint8_t v)
     if (v & 3u) s = (uint8_t)(v & 3u);
     if ((v & 4u) && !(s & 1u)) { cr |= 4; tx_end = clk + tbcr * 8u / 10u + 20u; }
     cr = (uint8_t)((v & 0xF8u) | (cr & 4u) | s);
-    if (s & 1u) { cr &= (uint8_t)~4u; tx_end = 0; isr |= 0x80; } else isr &= 0x7F;
+    if (s & 1u) { cr &= 0xFBu; tx_end = 0; isr |= 0x80; } else isr &= 0x7F;
     if (((v >> 6) != 0) && !locked) bad_page++;
     return 0;
   }

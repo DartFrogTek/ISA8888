@@ -61,7 +61,7 @@ static int c_wr(void *x, uint16_t port, uint8_t v)
     if (c->reg == 0x43) c->r43 = w;
     if (c->reg == 0x44) c->r44 = w;
     if (c->reg == 0x00) c->v00[c->voice] = v;
-    if (c->reg == 0x45) { c->ctl45 = v; c->irq &= (uint8_t)~0x04; if ((v & 4) && !c->timer_at) c->timer_at = c->now + 5000; }
+    if (c->reg == 0x45) { c->ctl45 = v; c->irq &= 0xFBu; if ((v & 4) && !c->timer_at) c->timer_at = c->now + 5000; }
     if (c->reg == 0x41 && (v & 1)) {
       uint32_t i, a = (uint32_t)c->r42 << 4;
       if (!c->armed) { ++c->bad_kick; return 0; }

@@ -2,6 +2,7 @@
 /* Simulated PicoMEM (see the header).  Compiled into isa8888_backend_sim.c,
    after isa8888_vga_sim.c, whose clock it uses. */
 #include "isa8888_picomem_sim.h"
+#include "isa8888_crt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,7 +143,7 @@ static void p_step(pm_sim *p)
 /* The configuration table, as in PICOMEM.CFG on the card: 768 bytes. */
 static int p_cfg(pm_sim *p, int save)
 {
-  FILE *f = p->cfg[0] ? fopen(p->cfg, save ? "wb" : "rb") : NULL;
+  FILE *f = p->cfg[0] ? isa8888_fopen(p->cfg, save ? "wb" : "rb") : NULL;
   size_t n;
   uint8_t t[768];
   if (!f) return -1;
@@ -199,7 +200,7 @@ static void p_command(pm_sim *p, uint8_t c)
   case 0x31: p->ram[P_PM_IRR] = 0; break;
   case 0x62:
     p->ram[P_PARAM] = p->img ? 1 : 0;
-    strcpy((char *)p->ram + P_PARAM + 1, "   FDD0 : simulated floppy");
+    { static const char t[] = "   FDD0 : simulated floppy"; memcpy(p->ram + P_PARAM + 1, t, sizeof(t)); }
     break;
   case 0x61: p->ram[P_PARAM] = 0; break;              /* no USB devices */
   case 0x82: break;
@@ -282,11 +283,11 @@ int isa8888_picomem_sim_open(isa8888_backend *be, const isa8888_picomem_sim_opts
   memset(be, 0, sizeof(*be));
   memset(p->rom, 0xFF, sizeof(p->rom));
   p->base = o->base ? o->base : 0xD0000u;
-  if (o->rom && *o->rom && (f = fopen(o->rom, "rb")) != NULL) {
+  if (o->rom && *o->rom && (f = isa8888_fopen(o->rom, "rb")) != NULL) {
     if (fread(p->rom, 1, sizeof(p->rom), f) != sizeof(p->rom)) memset(p->rom, 0xFF, sizeof(p->rom));
     fclose(f);
   }
-  if (o->floppy && *o->floppy && (f = fopen(o->floppy, "rb")) != NULL) {
+  if (o->floppy && *o->floppy && (f = isa8888_fopen(o->floppy, "rb")) != NULL) {
     fseek(f, 0, SEEK_END);
     n = ftell(f);
     rewind(f);
@@ -304,7 +305,7 @@ int isa8888_picomem_sim_open(isa8888_backend *be, const isa8888_picomem_sim_opts
   p->ram[P_CONF + 102] = 0xAA;
   p->ram[P_CONF + 103] = 1;
   p->ram[P_FASTBOOT] = p->ram[P_PMBOOT] = 1;
-  if (o->config && strlen(o->config) < sizeof(p->cfg)) strcpy(p->cfg, o->config);
+  if (o->config && strlen(o->config) < sizeof(p->cfg)) memcpy(p->cfg, o->config, strlen(o->config) + 1u);
   if (p_cfg(p, 0) != 0) p->ram[7] = 0xFD;             /* none: the BIOS starts from its defaults */
   be->ctx = p;
   be->port_read = p_rd;

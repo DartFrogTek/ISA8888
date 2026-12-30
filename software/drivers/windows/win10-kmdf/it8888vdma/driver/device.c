@@ -152,8 +152,10 @@ NTSTATUS It8888EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
 {
   PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
   NTSTATUS status;
-  ULONG val;
+  ULONG val = 0;
 
+  UNREFERENCED_PARAMETER(Raw);
+  UNREFERENCED_PARAMETER(Translated);
   status = WdfFdoQueryForInterface(Device, &GUID_BUS_INTERFACE_STANDARD,
                                    (PINTERFACE)&ctx->BusInterface,
                                    sizeof(BUS_INTERFACE_STANDARD), 1, NULL);
