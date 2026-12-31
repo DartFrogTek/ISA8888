@@ -2494,6 +2494,30 @@ static int sb_find(void)
 }
 
 /* The ports to catch, as the card says it has them. */
+/* With "setup scsi" the PicoGUS's control port is closed and cannot be asked: is there MIDI
+   at 330h, and nothing else in the 16 ports from there? */
+static void midi_port(isa8888_config *cfg)
+{
+  const u16 hp = isa8888_setup_port(alias, 0x330);
+  isa8888_mpu m;
+  u8 v = 0xFF;
+  int i;
+  if (sh->scsi320) {
+    say("No MIDI in this boot: the SCSI card at 320h has the port 330h too.\n");
+    return;
+  }
+  for (i = 2; i < 16; ++i)
+    if (be.port_read(be.ctx, (u16)(hp + i), &v) != 0 || v != 0xFFu)
+      return;
+  if (be.port_read(be.ctx, (u16)(hp + 1u), &v) != 0 || v == 0xFFu)
+    return;
+  if (isa8888_mpu_open(&be, hp, &m) != 0 || isa8888_mpu_close(&be, hp) != 0)
+    return;
+  sh->midi = 1;
+  isa8888_config_add_range(cfg, 0x330, 0x331, hp);
+  cfg->midi_irq = MIDI_IRQ;
+  lo->st.has = ISA8888_PGUS_MPU;
+}
 static void pgus_ports(isa8888_config *cfg)
 {
   const u16 ctrl = isa8888_setup_port(alias, 0x1D0);
@@ -2502,7 +2526,10 @@ static void pgus_ports(isa8888_config *cfg)
 #define HP(p) isa8888_setup_port(alias, (p))
 #define AT(cmd, port) (isa8888_pgus_get(&be, ctrl, (cmd), &v) == 0 && v == (port))
   if (has & ISA8888_PGUS_MPU) {
-    if (AT(ISA8888_PGUS_SET_MPUPORT, 0x330)) {
+    if (sh->scsi320) {
+      say("No MIDI in this boot: the SCSI card at 320h has the port 330h too.\n");
+    } else if (AT(ISA8888_PGUS_SET_MPUPORT, 0x330)) {
+      sh->midi = 1;
       isa8888_config_add_range(cfg, 0x330, 0x331, HP(0x330));
       cfg->midi_irq = MIDI_IRQ;
       on |= ISA8888_PGUS_MPU;
@@ -2961,6 +2988,10 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     say("Not enough memory, or drivers of different versions. Use gus8888 and fd8888 from the same build.\n");
     return 1;
   }
+#ifdef GUS_QEMU
+  if (env_get("PGSHUT"))              /* as in a boot with "setup scsi" */
+    opened = 0;
+#endif
 #ifndef GUS_SIM
   if (!find_it8888()) {
     say("No IT8888 on the PCI bus.\n");
@@ -3035,6 +3066,8 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     isa8888_config_defaults(++cfg, ISA8888_CARD_GUS);
   if (pg.pgus)
     pgus_ports(cfg);
+  else if (!(opened & ISA8888_OPEN_PGUS))
+    midi_port(cfg);
   if (stopped) {
     say("The card took too long to answer. Power off at the wall for 30 seconds.\n");
     return 1;
@@ -3117,7 +3150,7 @@ int pm_main(u32 low_lin, u32 our_base, u32 selflat)
     u8 seen[4];
     int k = isa8888_gf1_check(&be, (u16)(alias + 0x240u), seen);
     if (k > 0) {
-      say("The GUS answers at 240h, but %s (%02X %02X %02X %02X).\nPower off at the wall for 30 seconds, and do not use hd8888 (a SCSI card) in the same boot.\n",
+      say("The GUS answers at 240h, but %s (%02X %02X %02X %02X).\nPower off at the wall for 30 seconds.\n",
           k == 2 ? "not at 340h: another card has these ports" : "its memory does not", seen[0], seen[1], seen[2], seen[3]);
       return 1;
     }

@@ -104,6 +104,17 @@ static void test_mem(void)
   CHECK(isa8888_cfg_memwin_valid(0xD0000000ul, 0xD00FFFFFul) && !isa8888_cfg_memwin_valid(0xD0000000ul, 0xD007FFFFul) &&
         !isa8888_cfg_memwin_valid(0xD0080000ul, 0xD00FFFFFul) && !isa8888_cfg_memwin_valid(0, 0xFFFFFul) &&
         !isa8888_cfg_memwin_valid(0xD0100000ul, 0xD00FFFFFul));
+  /* below 1 MB, for 8-bit cards: the smallest window that covers the part */
+  CHECK(isa8888_cfg_mem_low_decode(0xD4000, 0xDFFFF, 1) == 0xA2000D00ul);
+  CHECK(isa8888_cfg_mem_low_decode(0xD0000, 0xDFFFF, 2) == 0xC2000D00ul);   /* the Ortec card's own setup */
+  CHECK(isa8888_cfg_mem_low_decode(0xD8000, 0xDFFFF, 1) == 0xA1000D80ul);
+  CHECK(isa8888_cfg_mem_low_decode(0xC8000, 0xCBFFF, 1) == 0xA0000C80ul);
+  CHECK(isa8888_cfg_mem_low_decode(0xCC000, 0xD3FFF, 1) == 0xA3000C00ul);
+  CHECK(isa8888_cfg_mem_low_valid(0xC0000, 0xDFFFF) && !isa8888_cfg_mem_low_valid(0xBC000, 0xC3FFF) &&
+        !isa8888_cfg_mem_low_valid(0xDC000, 0xE3FFF) && !isa8888_cfg_mem_low_valid(0xD2000, 0xD7FFF) &&
+        !isa8888_cfg_mem_low_valid(0xD4000, 0xD6FFF) && !isa8888_cfg_mem_low_valid(0xD8000, 0xD4000) &&
+        !isa8888_cfg_mem_low_valid(0xD4000, 0xFFFFFFFFul) && isa8888_cfg_mem_low_decode(0xD2000, 0xD7FFF, 1) == 0);
+  CHECK(isa8888_cfg_bridge_memwin(0, 0xFFFFFul) == 0);
 }
 
 int main(void)

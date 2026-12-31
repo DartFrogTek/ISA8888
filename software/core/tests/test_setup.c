@@ -140,9 +140,12 @@ int main(void)
     al = k ? 0x9000 : 0x8000;
     o = power_on(&h, al);
     o.scsi = 1;
-    CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_OK && r.open == (ISA8888_OPEN_SCSI | ISA8888_OPEN_PNP));
+    CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_OK && r.open == (ISA8888_OPEN_SCSI | ISA8888_OPEN_PNP | ISA8888_OPEN_NO_280 | ISA8888_OPEN_SCSI_280));
+    CHECK(h.cfg[0x68 >> 2] == (k ? 0xE7009280ul : 0xE7008280ul) && isa8888_setup_scsi_base(al, 0x280) == al + 0x280);
     CHECK(h.cfg[0x58 >> 2] == (k ? 0xE2009778ul : 0xE2008778ul) && isa8888_setup_scsi_port(al) == al + 0x779);
     o.scsi = 0; h.writes = 0;
+    CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_ALREADY && r.open == (ISA8888_OPEN_SCSI | ISA8888_OPEN_PNP | ISA8888_OPEN_NO_280 | ISA8888_OPEN_SCSI_280) && h.writes == 0);
+    h.cfg[0x68 >> 2] = k ? 0xE7009680ul : 0xE7008680ul;      /* a boot by the setup before 2026-12-30 */
     CHECK(isa8888_setup_run(&o, al, &r) == ISA8888_SETUP_ALREADY && r.open == (ISA8888_OPEN_SCSI | ISA8888_OPEN_PNP) && h.writes == 0);
   }
   /* SCSI and IDE in one boot, and the PicoGUS's port: 280h-2FFh is closed for it */

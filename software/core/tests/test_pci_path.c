@@ -230,6 +230,19 @@ static void test_mem(void)
   CHECK(isa8888_path_free_mem(rb, re, 2, ub, ue, 3, 0xD1100000ul) == 0xD1000000ul);   /* not on 16 MB */
   CHECK(isa8888_path_free_mem(rb, re, 2, all_b, all_e, 1, 0) == 0);
   CHECK(isa8888_path_free_mem(rb, re, 0, ub, ue, 3, 0) == 0);                         /* ranges unknown */
+  {
+    /* the M93p's root bus, 2026-12-30 */
+    static const uint32_t mb[] = {0xA0000, 0xD4000, 0xD8000, 0xDC000, 0xE0000, 0xE4000, 0xDF200000ul};
+    static const uint32_t me[] = {0xBFFFF, 0xD7FFF, 0xDBFFF, 0xDFFFF, 0xE3FFF, 0xE7FFF, 0xFEAFFFFFul};
+    static const uint32_t xb[] = {0xD8800}, xe[] = {0xD88FF}, yb[] = {0xD0000}, ye[] = {0xDFFFF};
+    uint32_t a = 1, z = 1;
+    CHECK(isa8888_path_low_mem(mb, me, 7, NULL, NULL, 0, &a, &z) && a == 0xD4000 && z == 0xDFFFF);
+    CHECK(isa8888_path_low_mem(mb, me, 7, xb, xe, 1, &a, &z) && a == 0xD4000 && z == 0xD7FFF);  /* the first of two equal parts */
+    CHECK(!isa8888_path_low_mem(mb, me, 7, yb, ye, 1, &a, &z));
+    CHECK(!isa8888_path_low_mem(mb, me, 1, NULL, NULL, 0, &a, &z));   /* only the VGA range */
+    CHECK(!isa8888_path_low_mem(mb, me, 0, NULL, NULL, 0, &a, &z));
+    CHECK(isa8888_path_passes_mem(6, 0, 0xD4000, 0xDFFFF) && !isa8888_path_passes_mem(6, 0x0000FFF0ul, 0xD4000, 0xDFFFF));
+  }
 }
 
 int main(void)

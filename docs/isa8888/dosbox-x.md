@@ -265,7 +265,7 @@ screen    = picogfx
 
 DOS programs get the PicoMEM's own 4 MB of expanded memory (EMS), in DOSBox-X's DOS or in a DOS that boots from the card. Tested in simulation only (2026-12-24: the published PicoMEM 2 BIOS, its PMEMM driver, all 255 pages written and read back), not run on a card yet. It needs driver 0.5.
 
-1. Set the card's IRQ jumper to 7. Fit the card alone. After a full power-off: `software\testbed\card_memory.ps1 -PicoMem`. The scan should list a 16 KB BIOS at D0000.
+1. Take all the IRQ and DMA jumpers off the card: DOSBox-X does not need them, and with one on, the card can work against another card on the same line. Leave its emulated cards (network, sound, CD-ROM, clock) off in its setup. After a full power-off: `software\testbed\card_memory.ps1 -PicoMem`. The scan should list a 16 KB BIOS at D0000.
 2. Put `PMEMM.EXE` and `PM2000.COM` from the [PicoMEM's drivers](https://github.com/FreddyVRetro/ISA-PicoMEM/tree/main/drivers) in `software\testbed\byo\picomem`.
 3. From an administrator PowerShell: `software\emulators\dosbox-x\run\dev_picomem.ps1`.
 4. The first time, press S when it says "Press S for Setup". On the Memory page set EMS Port to 2A8. EMS Addr then shows E000. Esc saves and goes on. The card remembers this.
@@ -274,7 +274,7 @@ DOS then starts with "Installation completed - 4080K RAM Available". `EMMSTAT` a
 
 - `-Net` also loads PM2000, the packet driver for the PicoMEM's WiFi network card (an NE2000 at 300h). Set the WiFi up on the card first. Not tested in any way yet.
 - `-Boot` boots from the disk images on the card's MicroSD in place of DOSBox-X's own DOS (`boot card = true`). For EMS there, put `DEVICE=PMEMM.EXE /n` in that disk's `CONFIG.SYS`. The `[autoexec]` section does not run.
-- `-Irq 5` for another jumper position (3, 5, 6 or 7).
+- `-Irq 5`: the interrupt the guest sees (3, 5, 6 or 7; 7 if left out). No jumper has to match it.
 - `-Sim <bios.bin> [-Floppy <image>]` runs a simulated card with that BIOS. `card_memory.ps1` saves the BIOS of a real card to a file.
 - **Speed.** Reads and writes at rising addresses go to the driver up to 1 KB at a time, so block copies are limited by the 8-bit ISA bus (at most about 1 MB/s, worked out, not measured). A single read somewhere else is one driver call.
 - **The interrupt is read, not wired.** The IT8888 does not pass the card's interrupt to the PC. The PicoMEM also sets a byte in its shared memory, and DOSBox-X reads that byte once per ms and raises the interrupt in the guest.
@@ -410,7 +410,8 @@ Passed on the M93p on 2026-12-27 with a BlueSCSI v2: it made the partition and c
 - DOSBox-X waits for the card. A DOS program's interrupts get their time after every 4 KB, so its sound goes on.
 - Sound is DOSBox-X's own Sound Blaster, on Windows' sound output.
 - In DOSBox-X, `ISASCSI /?` has the rest: another disk on the cable, read only, what was read and written.
-- In a conf file: `1340-134f:8340,1379:8379,1779:8779` in `ports`, `scsi port=1340`, `scsi wake=1779`, and `isascsi c`. The card must be awake: `it8888ctl scsi-test` wakes it, once per boot. With `scsi wake`, DOSBox-X wakes it again if it hangs in the fast mode.
+- The card goes to the first of the ports 280h, 340h, 220h and 320h that no other card has, so a GUS can stay in (since 2026-12-30, passed on the M93p at 320h). `-ScsiPort 0x280` picks one.
+- In a conf file, for a card at 340h: `1340-134f:8340,1379:8379,1779:8779` in `ports`, `scsi port=1340`, `scsi wake=1779`, and `isascsi c`. The card must be awake: `it8888ctl scsi-test` wakes it, once per boot. With `scsi wake`, DOSBox-X wakes it again if it hangs in the fast mode.
 
 ## PicoGUS uploads while the game runs
 

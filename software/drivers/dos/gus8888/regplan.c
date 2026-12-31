@@ -275,14 +275,15 @@ static void plan(void) {
     add('-', "mode", sb == 4 && !*card("SBPNP") ? "sb16" : "sbcard", back, "PGMODE.TXT", "Sound Blaster with the GUS next to it", "");
   if (full && sb && pg[0])
     add('-', "mode", "both", "", "PGMODE.TXT", "Sound Blaster and GUS in one game", "");
-  /* The SCSI card's ports 340h are a GUS's too, so the PicoGUS is something else then */
-  back = !pg[0] ? "" : sb ? "midi" : "sb";
-  if (!scsi || (gus && !pg[0]))
-    add('S', "scsi", "", "", "", "SCSI disk", scsi ? "a GUS has the SCSI card's ports 340h" : "noscsi");
+  if (!scsi)
+    add('S', "scsi", "", "", "", "SCSI disk", "noscsi");
   else {
-    add(*card("SCSI") || pg[0] ? '-' : 'S', "scsi", has("nonet") ? "nonet" : "", back, "REGRESS.TXT", "SCSI disk with everything else, Sound Blaster sound",
-        *card("SCSI") || pg[0] ? "" : "no SCSI card with a disk");
-    add('?', "scsiboot", sb || pg[0] ? "sb" : "none", back, "REGIDE.TXT", "PC started from the SCSI disk", "");
+    /* next to a GUS hd8888 puts the card at 320h: no MIDI in these parts */
+    add(*card("SCSI") ? '-' : 'S', "scsi", has("nonet") ? "nonet" : "", back, "REGRESS.TXT",
+        gus ? "SCSI disk with everything else, GUS sound" : "SCSI disk with everything else, Sound Blaster sound",
+        *card("SCSI") ? "" : "no SCSI card with a disk");
+    add('?', "scsiboot", gus ? "gus" : sb ? "sb" : "none", back, "REGIDE.TXT", "PC started from the SCSI disk", "");
+    back = !pg[0] ? "" : sb ? "midi" : "sb";        /* this part plays on a Sound Blaster */
     if (ide)
       add('?', "two", "", back, "REGTWO.TXT", "SCSI and IDE disk at the same time", "");
   }

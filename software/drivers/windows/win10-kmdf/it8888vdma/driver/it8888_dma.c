@@ -45,7 +45,7 @@ static NTSTATUS It8888DmaAllocateLow16M(PDEVICE_CONTEXT ctx, ULONG size)
   PHYSICAL_ADDRESS pa;
   PVOID va;
 
-  low.QuadPart = 0;
+  low.QuadPart = 0x00100000LL;   /* below 1 MB a bridge window for IT8888_MEM_LOW would hide it from the card */
   high.QuadPart = 0x00ffffffLL;
   boundary.QuadPart = 0;
 

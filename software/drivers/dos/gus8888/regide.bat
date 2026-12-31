@@ -4,7 +4,7 @@ rem the disk on a SCSI card, and everything is tested from there.  Type on the D
 rem after the power was off:
 rem   regress ide           or: regress ide nonet
 rem   regress ide sb        the sound comes from the Sound Blaster and not from the GUS
-rem   regide scsi sb        the same with a SCSI card's disk: its ports are the GUS's too
+rem   regide scsi           the same with a SCSI card's disk; also with sb or nonet
 rem First the cards, from the stick.  Then ideboot copies the drivers and the games to the disk
 rem and starts it, and its AUTOEXEC.BAT goes on here with "go".  The report is REGIDE.TXT, on the
 rem disk and on the stick.  A DOS disk with some files must be in A:.  Nothing is written to it.

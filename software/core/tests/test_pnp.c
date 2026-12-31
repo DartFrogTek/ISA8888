@@ -17,6 +17,8 @@ typedef struct bus {
   long left;                /* accesses until one fails, -1 = never */
   long n;
   int dsp_n, dsp_reset, mix_i, unread;
+  uint16_t busy;            /* another card answers at this port */
+  int midi;                 /* a PicoGUS's MIDI port at 330h */
   int net;                  /* the last card is an NE2000; 2 = and another one is at 300h */
   uint8_t dsp_q[2], mix81;
 } bus;
@@ -40,6 +42,8 @@ static int rd(void *c, uint16_t hp, uint8_t *v)
   b->unread = 0;
   CHECK(open_port(b, hp));
   *v = 0xFF;
+  if (b->busy && hp == b->busy) *v = 0x20;
+  if (b->midi && (hp & 0x3FF) == 0x331) *v = 0x80;
   if (b->net && (hp & 0x3FF) == 0x300 && (b->net == 2 || pnp_at(&b->p, b->p.n - 1, 0, 0, 32, hp) == 0)) *v = 0x21;
   if (pnp_read(&b->p, (uint16_t)(hp & 0x3FF), v)) return 0;
   if ((o = dsp(b, hp)) < 0) return 0;
@@ -147,6 +151,23 @@ int main(void)
   memset(&f, 0, sizeof(f)); f.gus = 1; f.fdc = 1; f.ne2k = 1;
   CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == 0 && p.part[0].irq == 7 && p.part[0].dma == 3 && f.sb_irq == 7 && f.sb_dma == 3);
   CHECK(isa8888_found_channels(&f, 0x0F) == 0x0E);
+
+  /* another card's MIDI is at 330h: this one's stays off, the rest is as before, and the next setup leaves it so */
+  for (k = 0; k < 2; ++k) {
+    be = on(&b, 0x8000); b.midi = 1;
+    b.p.n = 1; pnp_vibra16(&b.p.c[0], k); pnp_power_on(&b.p);
+    memset(&f, 0, sizeof(f)); f.gus = f.ne2k = 1;
+    for (i = 0; i < 2; ++i) {
+      CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == 0 && p.part[0].state == (i ? ISA8888_PNP_ON : ISA8888_PNP_SET) && p.part[0].n_io == 3);
+      CHECK(p.part[0].io[0] == 0x220 && p.part[0].io[1] == 0 && p.part[0].io[2] == 0x388 && p.part[0].irq == 7 && p.part[0].dma == 3);
+      CHECK(f.sb && f.sb_pnp && base(&b, 0, 0, 1) == 0);
+    }
+  }
+  /* the same when the description is wrong about the address bits */
+  be = on(&b, 0x8000); b.midi = 1;
+  b.p.n = 1; pnp_vibra16(&b.p.c[0], 0); b.p.c[0].all16 = 1; pnp_power_on(&b.p);
+  memset(&f, 0, sizeof(f));
+  CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == 0 && f.sb && base(&b, 0, 0, 0) == 0x8220 && base(&b, 0, 0, 1) == 0);
 
   /* a jumpered Sound Blaster has 220h: this one goes to 240h, without 330h */
   be = on(&b, 0x8000);
@@ -303,6 +324,11 @@ int main(void)
     pnp_power_on(&b.p);
     memset(&f, 0, sizeof(f));
     CHECK(isa8888_pnp_setup(&be, 0x8000, &f, &p) == 0 && p.n_parts == 3 && t->state == ISA8888_PNP_NO_FIT && t->compat == 0x41D00600u && b.p.activations == 2);
+    for (k = 0; k < 2; ++k) {             /* a serial port at 3E8h has 3EEh, another IDE port is at 1E8h: it stays off */
+      b.busy = k ? 0x85EF : 0x87EE;
+      CHECK(isa8888_pnp_switch_on(&be, 0x8000, &p, t, at, 2) == 0 && t->state == ISA8888_PNP_NO_FIT && b.p.activations == 2);
+    }
+    b.busy = 0;
     if (i) b.p.c[0].stuck = 1;
     CHECK(isa8888_pnp_switch_on(&be, 0x8000, &p, t, at, 2) == 0 && b.p.c[0].state == PNP_WAIT_KEY);
     if (i) { CHECK(t->state == ISA8888_PNP_REFUSED && b.p.activations == 2); continue; }

@@ -128,6 +128,17 @@ int isa8888_cfg_mem_window(uint32_t value, uint32_t *base, uint32_t *limit);
 #define ISA8888_MEM_BLOCK 0x00100000ul
 int isa8888_cfg_mem_host_valid(uint32_t host);
 
+/* The other way (2026-12-30), for 8-bit cards: their strobes SMEMR#/SMEMW# are
+   outputs of the IT8888 only for PCI addresses below 1 MB, so the window sits
+   at the ISA address itself.  Only for a part of C0000h-DFFFFh that the PC
+   passes to its slots.  1 = first..last is in there, in 16 KB steps. */
+#define ISA8888_MEM_LOW_FIRST 0x000C0000ul
+#define ISA8888_MEM_LOW_LAST  0x000DFFFFul
+#define ISA8888_MEM_LOW_STEP  0x4000ul
+int isa8888_cfg_mem_low_valid(uint32_t first, uint32_t last);
+/* The register value of the smallest window that covers it; 0 = not valid. */
+uint32_t isa8888_cfg_mem_low_decode(uint32_t first, uint32_t last, uint8_t speed);
+
 /* PCI-PCI bridge memory window (20h, 32 bits: base A31:20 in bits 15:4, limit
    A31:20 in bits 31:20). */
 #define ISA8888_BRIDGE_MEM 0x20u

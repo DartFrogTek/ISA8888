@@ -154,6 +154,19 @@ BOOLEAN It8888CardIoWindowOk(PDEVICE_CONTEXT ctx, const IT8888_BRIDGE_IOWIN *win
   return TRUE;
 }
 
+/* Two slots cannot both have memory below 1 MB: the bridge windows are 1 MB each. */
+BOOLEAN It8888CardMemLowOk(PDEVICE_CONTEXT ctx)
+{
+  ULONG i;
+  BOOLEAN ok = TRUE;
+  It8888CardsLock();
+  for (i = 0; i < IT8888_MAX_CARDS; ++i)
+    if (g_Cards[i] && g_Cards[i] != ctx && g_Cards[i]->Mem.Va && !g_Cards[i]->Mem.Host)
+      ok = FALSE;
+  It8888CardsUnlock();
+  return ok;
+}
+
 VOID It8888CardGet(PDEVICE_CONTEXT ctx, PIT8888_CARD out)
 {
   ULONG i;

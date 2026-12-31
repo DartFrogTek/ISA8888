@@ -104,7 +104,9 @@
 #define HD_VERSION    0x0101u
 #define HD_SLOW_US    20000ul      /* one bus access this slow: stop for good */
 #define HD_STACK      3072u
-#define HD_BASE       0x340u        /* where the card is told to answer on its ISA bus */
+#if !defined(HD_IDE) && !defined(HD_RAM)
+#define HD_BASE       0x340u        /* where the card is told to answer on its ISA bus, if 280h is closed and no GUS has it */
+#endif
 
 typedef struct hd_stats {
   u32 calls, errors;
@@ -669,6 +671,7 @@ static int unload(void) {
 
 #ifndef HD_RAM
 /* The ISA8888 with the SCSI card: the one that was set up with "scsi". */
+static int hd_open;                    /* ISA8888_OPEN_.. of its setup */
 #ifndef HD_QEMU
 static int find_scsi(void) {
   isa8888_setup_ops op;
@@ -680,8 +683,10 @@ static int find_scsi(void) {
   while (next_it8888()) {
     any = 1;
     it8_alias = (u16)(isa8888_cfg_ddma_base(cfg_rd32(bus, dev, fn, ISA8888_CFG_DDMA_CH01), 1) & 0xF000u);
-    if (it8_alias && is_set_up() && isa8888_setup_state(&op, it8_alias, &open) == ISA8888_SETUP_READY && (open & HD_OPEN))
+    if (it8_alias && is_set_up() && isa8888_setup_state(&op, it8_alias, &open) == ISA8888_SETUP_READY && (open & HD_OPEN)) {
+      hd_open = open;
       return 1;
+    }
   }
   say(any ? "No ISA8888 is set up for the " HD_KIND " port in this boot. The first setup after the PC was switched on must be\r\n"
             "it8dos " HD_SETUP ", or for a second ISA8888 it8dos -c 2 " HD_SETUP ".\r\n"
@@ -689,7 +694,7 @@ static int find_scsi(void) {
   return 0;
 }
 #else
-static int find_scsi(void) { it8_alias = HDQ_ALIAS; return 1; }
+static int find_scsi(void) { it8_alias = HDQ_ALIAS; hd_open = HDQ_OPEN; return 1; }
 #endif
 
 /* The ISA8888 that the other drivers use?  They go by IT8ALIAS, and may load later. */
@@ -866,6 +871,8 @@ static int ide_open(int id) {
     if (isa8888_pnp_switch_on(&be, it8_alias, p, t, want, 2) != 0)
       return -1;
     on = t->state == ISA8888_PNP_SET || t->state == ISA8888_PNP_ON;
+    if (t->state == ISA8888_PNP_NO_FIT)
+      hd.disk.why = "another card answers at the IDE port 1E8h or 3EEh, so it stays off";
   }
   if (on)
     rc = ide_look(id);
@@ -874,7 +881,58 @@ static int ide_open(int id) {
 }
 #endif
 
+#ifdef HD_BASE
+/* Does another card answer at `port` of the ISA bus?  A GUS at 240h has 340h too. */
+static int taken(u16 port) {
+  uint8_t v = 0xFF;
+  int i;
+  if (port == HD_BASE && (be.port_read(be.ctx, (u16)(it8_alias + 0x246u), &v) != 0 || v != 0xFF))
+    return 1;
+  for (i = 0; i < 16 && v == 0xFF; ++i)
+    if (be.port_read(be.ctx, (u16)(it8_alias + port + i), &v) != 0)
+      return 1;
+  return v != 0xFF;
+}
+/* The card goes off, then its port is chosen: `want`, or the first free one.  Nothing is
+   written to a port where another card answers.  0 = none. */
+static u16 choose_port(u16 want) {
+  static const u16 at[3] = { 0x280u, HD_BASE, 0x320u };      /* the first is no other card's, with "setup scsi" */
+  u16 p = 0;
+  int i;
+  if (want == 0x280u && !(hd_open & ISA8888_OPEN_SCSI_280)) {
+    say("Port 280h is closed in this boot. It needs it8dos setup scsi, first after the power was off for 30 seconds.\r\n");
+    return 0;
+  }
+  if (isa8888_scsi_off(&be, isa8888_setup_scsi_port(it8_alias), (u16)(it8_alias + 0x379u), (u16)(it8_alias + HD_LOOK)) != 0)
+    return 0;
+  for (i = want || (hd_open & ISA8888_OPEN_SCSI_280) ? 0 : 1; i < (want ? 1 : 3) && !p && !stopped; ++i) {
+    p = want ? want : at[i];
+    if (taken(p))
+      p = 0;
+  }
+  if (stopped)
+    return 0;
+  if (!p) {
+    say(want ? "Another card has that port. Without /port " HD_ME " looks for a free one.\r\n"
+             : "Other cards have the ports 340h (a GUS has) and 320h: no port for the SCSI card.\r\n");
+    return 0;
+  }
+  if (p == 0x320u && hd.with) {
+    if (sh->midi) {
+      say("The SCSI card's port 320h goes over the MIDI port, which gus8888 gives to games.\r\n"
+          "Restart the PC and load " HD_ME " before gus8888: then it leaves MIDI out.\r\n");
+      return 0;
+    }
+    sh->scsi320 = 1;
+  }
+  return p;
+}
+#endif
+
 int main(void) {
+#ifdef HD_BASE
+  u16 port = 0;
+#endif
   int argc, i, want = 0, id = -1, fast = 1, boot = 0, rc;
 #ifdef HD_RAM
   u32 kb = RAM_KB;
@@ -921,6 +979,8 @@ int main(void) {
 #else
     else if (!stricmp(a, "/hand"))
       fast = 0;
+    else if (!stricmp(a, "/port:280") || !stricmp(a, "/port:340") || !stricmp(a, "/port:320"))
+      port = (u16)strtoul(a + 6, NULL, 16);
     else if (!strnicmp(a, "/id:", 4) && a[4] >= '0' && a[4] <= '6' && !a[5])
       id = a[4] - '0';
 #endif
@@ -946,6 +1006,7 @@ int main(void) {
 #define HD_GAP "        "
 #define HD_WHAT "the hard disk on an ISA8888's SCSI card"
 #define HD_MORE "         [/id:n] [/hand]   the disk with SCSI ID n; not through the chip's buffer\r\n" \
+                "         [/port:320]       the card's port, 280, 340 or 320; without it a free one. No MIDI with 320\r\n" \
                 "  " HD_ME " /boot [/id:n]     ends this DOS and starts the PC from the disk\r\n" \
                 "  " HD_ME " /sys [/id:n]      makes the disk ready for /boot, its files stay\r\n"
 #endif
@@ -1020,8 +1081,13 @@ int main(void) {
   (void)fast;
   rc = ide_open(id);
 #else
-  rc = isa8888_scsi_disk_open(&hd.disk, &be, (u16)(it8_alias + HD_BASE), isa8888_setup_scsi_port(it8_alias),
-                              (u16)(it8_alias + 0x379u), HD_BASE, id, fast);
+  rc = 1;
+  port = choose_port(port);
+  if (!port && !stopped)
+    return 1;
+  if (port)
+    rc = isa8888_scsi_disk_open(&hd.disk, &be, (u16)(it8_alias + port), isa8888_setup_scsi_port(it8_alias),
+                                (u16)(it8_alias + 0x379u), port, id, fast);
 #endif
   if (stopped) {
     say_n("The card took too long to answer (", st.slow_us, 10);
@@ -1032,14 +1098,6 @@ int main(void) {
     say("No disk: ");
     say(hd.disk.why ? hd.disk.why : "it is not ready");
     say(".\r\n");
-#if !defined(HD_IDE) && !defined(HD_QEMU)
-    {
-      uint8_t v = 0xFF;
-      if (be.port_read(be.ctx, (u16)(it8_alias + 0x246u), &v) == 0 && v != 0xFF)
-        say("A GUS answers at 240h, and it has the SCSI card's ports 340h too. For a PicoGUS:\r\n"
-            "restart the PC, it8dos setup disks, it8dos mode midi. A real GUS has to come out.\r\n");
-    }
-#endif
     return 1;
   }
 #ifdef BT_KIND
@@ -1078,7 +1136,9 @@ int main(void) {
 #else
     say_n(" (ID ", hd.disk.id, 10);
     say_n(", ", hd.size / 2048u, 10);
-    say(hd.disk.fast ? " MB, through the chip's buffer).\r\n" : " MB, by hand: slow).\r\n");
+    say(hd.disk.fast ? " MB, through the chip's buffer" : " MB, by hand: slow");
+    say_n(", card at ", hd.disk.isa, 16);
+    say(hd.disk.isa == 0x320u ? "h: no MIDI at 330h in this boot).\r\n" : "h).\r\n");
 #endif
 #endif
     say_n(HD_ME " uses ", paras / 64u + 1u, 10);

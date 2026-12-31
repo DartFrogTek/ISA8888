@@ -19,6 +19,7 @@ The contract is `software/drivers/windows/win10-kmdf/it8888vdma/driver/public.h`
 | 5 | `IOCTL_IT8888_RECOVER`, `IT8888_CFG_FLAG_KEEP_SPEED`, the state flag `POWER_LOST` and three counters in `IT8888_STATE` added (feature bits 40000h and 80000h). After sleep or a Fast Startup the hardware IOCTLs fail with `ERROR_DEVICE_NOT_CONNECTED` (1167). Callers built for contracts 1 to 4 still work. |
 | 6 | `IOCTL_IT8888_IRQ_FIND`, `IRQ_SET`, `IRQ_ARM`, `IRQ_DISARM` and `IRQ_INFO` added (feature bit 100000h). Older callers still work. |
 | 7 | `IRQ_ARM` flag `IT8888_IRQ_GENERIC` and `IOCTL_IT8888_IRQ_RESUME` added (feature bit 200000h). Older callers still work. |
+| 8 | `MEM_MAP` flag `IT8888_MEM_LOW` added (feature bit 400000h). `First` and `Last` are inputs with it. Older callers still work, but see no ISA memory in a boot that uses it. |
 
 ## PCI/config/I/O
 
@@ -44,6 +45,7 @@ Each card has its own device and its own driver state (owner, DMA, safety record
 Bytes at ISA A0000h-FFFFFh, for cards with a BIOS or RAM. No card with memory tried yet.
 
 - `IOCTL_IT8888_MEM_MAP`: which 1 MB PCI block (at a multiple of 16 MB) reaches ISA 000000h-0FFFFFh. `HostBase` 0 only reads back what is mapped. The IT8888's memory window (config 70h) and the bridges' memory windows must already be open there (`it8888ctl mem-open`). The driver checks this and refuses with error 487 if not, so a wrong value cannot reach another device or RAM. The mapping lasts until the driver restarts.
+- `IT8888_MEM_LOW` in `MEM_MAP`: a part of C0000h-DFFFFh at its own address instead, for 8-bit cards (`it8888ctl mem-open low`; passed on the M93p with a PicoMEM). Refused with 487 also when another ISA8888 has one, and with `ERROR_BUSY` (170) when the DMA buffer is below 1 MB.
 - `IOCTL_IT8888_MEM_READ`, `IOCTL_IT8888_MEM_WRITE`: up to 4096 bytes in accesses of 1, 2 or 4 bytes. Address and count must be multiples of the width.
 
 ## DMA buffer

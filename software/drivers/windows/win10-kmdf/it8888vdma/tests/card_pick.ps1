@@ -192,7 +192,9 @@ function Test-IsaResume([string]$Ctl, $Card, [int]$BootType) {
 # the DMA buffer, and says which cards answer.  Every script that needs a card
 # calls Use-IsaSetup: the first one in a boot runs it, the others find it done.
 # Mark "all-ports".  "all" is the same without the PicoGUS control port 1D0h: the setup of
-# an it8888ctl from before 2026-12-26.  The fitted cards are its fourth word ("fitted=fdc,gus,ne2k").
+# an it8888ctl from before 2026-12-26, or `setup scsi`.  "all-disks" is `setup disks`: SCSI, IDE and the
+# PicoGUS's control port, without 280h-2FFh (PicoMEM, PicoGFX) and a video card's switch 46E8h.
+# "all-low" is `setup low`: the ports of "all-ports", and card memory below 1 MB (8-bit cards).  The fitted cards are its fourth word ("fitted=fdc,gus,ne2k").
 
 # Is a DMA channel off that a card of this boot's setup needs?  $State: it8888ctl's
 # state lines.  The setup allows them, but the driver forgets that when it restarts
@@ -206,8 +208,9 @@ function Test-IsaChannelGap([string[]]$State, $Fitted) {
 # Did the setup $What open the ports of $Need (fdc, gus, sb, ne2k-<base>, video,
 # picomem, memory, pgus)?  The other names are the setups before 2026-12-24.
 function Test-IsaMark([string]$What, [string]$Need) {
-    if ($What -eq "all-ports") { return $true }
+    if ($What -in "all-ports", "all-low") { return $true }
     if ($What -eq "all") { return ($Need -ne "pgus") }
+    if ($What -eq "all-disks") { return ($Need -notin "picomem", "picogfx") }
     $has = @(switch -Wildcard ($What) {
         "fdc"            { "fdc" }
         "fdc+gus"        { "fdc", "gus" }
@@ -242,10 +245,12 @@ $IsaCardNames = @{ fdc = "a floppy controller"; gus = "a PicoGUS in GUS mode (or
 # .Fitted (cards that answer, $null = not known).  $PicoGus ("gus" or "sb"): when only the
 # other one answers, a PicoGUS is switched to this mode (software\testbed\picogus_mode.ps1,
 # about 10 s: it resets every card on this ISA8888 and sets them up again).
-function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(), [scriptblock]$Say = { param($s) Write-Host $s }, [string]$Dir = $env:TEMP, [switch]$DryRun, [ValidateSet("", "gus", "sb")][string]$PicoGus = "", [switch]$Scsi) {
+function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(), [scriptblock]$Say = { param($s) Write-Host $s }, [string]$Dir = $env:TEMP, [switch]$DryRun, [ValidateSet("", "gus", "sb")][string]$PicoGus = "", [switch]$Scsi, [switch]$Disks, [switch]$Low) {
     $ErrorActionPreference = "Continue"
     $r = [pscustomobject]@{ Ok = $false; Why = ""; Fresh = $false; Fitted = $null }
-    $words = @("setup") + @(if ($Scsi) { "scsi" })      # -Scsi: port 779h in place of the PicoGUS's control port
+    # -Scsi: port 779h in place of the PicoGUS's control port and IDE.  -Disks: in place of 280h-2FFh
+    # -Low: card memory below 1 MB, for 8-bit cards; ports as without it
+    $words = @("setup") + @(if ($Disks) { "disks" } elseif ($Scsi) { "scsi" } elseif ($Low) { "low" })
     if ($DryRun) { $null = & $Say "> it8888ctl $words     (only if it did not run in this boot yet)"; $r.Ok = $true; $r.Fresh = $true; return $r }
     $off = "Shut down, power off at the wall for 30 s, boot, then run this again."
     $which = $(if ($Card.Slot) { $Card.Slot } else { "$($Card.Number)" })
@@ -255,10 +260,18 @@ function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(),
     if ($st) { $r.Why = "$st." -replace '^POWER LOST: the', 'The'; return $r }
     $what = Get-IsaMark $Card $Boot
     if ($what -in "failed", "started") { $r.Why = "The card setup failed earlier in this boot. $off"; return $r }
+    if ($Low -and $what -and $what -ne "all-low") { $r.Why = "This boot was set up without `low`, and the memory of an 8-bit card needs it. $off"; return $r }
     $again = ($what -like "all*" -and (Test-IsaChannelGap $state (Get-IsaFitted $Card $Boot)) -and (Select-String -Path $Ctl -SimpleMatch -Quiet "CHANNELS: "))
     if (-not $what -or $again) {
         if (-not (Select-String -Path $Ctl -SimpleMatch -Quiet "setup [plan] [pgus]")) { $r.Why = "This it8888ctl.exe has no 'setup' command yet: build and install the current driver and tools (install_rebuild_it8888vdma_signed.ps1), then a full power-off."; return $r }
         $r.Fresh = -not $again
+        if ($Disks -and -not (Select-String -Path $Ctl -SimpleMatch -Quiet "SETUP KIND: ")) { $r.Why = "This it8888ctl.exe is too old for 'setup disks': build it again (docs\isa8888\testbed.md). Nothing was sent."; return $r }
+        if ($Low -and -not $again) {
+            if (-not (Select-String -Path $Ctl -SimpleMatch -Quiet "MEMORY: low, ")) { $r.Why = "This it8888ctl.exe is too old for 'setup low': build and install the current driver and tool (docs\isa8888\testbed.md). Nothing was sent."; return $r }
+            Push-Location $Dir          # does this PC pass any of it to its slots?  Writes nothing
+            try { $d = @(& (Resolve-Path $Ctl).Path "card=$which" mem-open low dry 2>&1 | ForEach-Object { "$_" }); $code = $LASTEXITCODE } finally { Pop-Location }
+            if ($code -ne 0) { $d | ForEach-Object { $null = & $Say "    $_" }; $r.Why = "'setup low' is not possible here, see the lines above. Nothing was sent to the cards."; return $r }
+        }
         if ($Need -contains "pgus" -and -not (Select-String -Path $Ctl -SimpleMatch -Quiet "PICOGUS PORT: ")) { $r.Why = "This it8888ctl.exe is too old: its setup does not open the PicoGUS's control port. Rebuild the tool (docs\isa8888\testbed.md, 'PicoGUS: GUS or Sound Blaster'). Nothing was sent."; return $r }
         $null = & $Say "> it8888ctl card=$which $words     ($(if ($again) { 'again, for a DMA channel that is off' } else { 'once per boot, for every card' }))"
         Set-IsaMark $Card $Boot "started"
@@ -275,7 +288,7 @@ function Use-IsaSetup([string]$Ctl, $Card, [string]$Boot, [string[]]$Need = @(),
         $end = "$(@($t | Where-Object { $_ -match '^SETUP: ' }) | Select-Object -Last 1)" -replace '^SETUP: ', ''
         if ($code -eq 0 -and $end -match '^(DONE|ALREADY)') {
             $fit = "$(@($t | Where-Object { $_ -match '^FITTED:' }) | Select-Object -Last 1)" -replace '^FITTED:\s*', '' -replace '^none$', ''
-            $what = $(if ($t -match '^PICOGUS PORT: [0-9A-F]{4}$') { "all-ports" } else { "all" })
+            $what = $(if ($t -match '^SETUP KIND: disks') { "all-disks" } elseif ($t -match '^PICOGUS PORT: [0-9A-F]{4}$') { $(if ($t -match '^MEMORY: low, ') { "all-low" } else { "all-ports" }) } else { "all" })
             Set-IsaMark $Card $Boot $what ("fitted=" + (($fit -split '\s+' | Where-Object { $_ }) -join ','))
         } elseif ($code -in 1, 2, 4, 7) {        # nothing was written: the next run may try again
             Remove-IsaMark $Card

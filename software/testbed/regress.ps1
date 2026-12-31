@@ -11,12 +11,22 @@
 #   .\regress.ps1 -Card gus                    # PicoGUS in GUS mode only: DDMA uploads, verified
 #   .\regress.ps1 -Card ne2k                   # NE2000 only: PROM (MAC) and buffer RAM
 #   .\regress.ps1 -Card sb                     # Sound Blaster only: a tone by DMA, and 16-bit DMA on a card that has it
-#   .\regress.ps1 -Scsi                        # every card with a SCSI card next to them (no PicoGUS): port 779h open
+#   .\regress.ps1 -Scsi                        # every card with a SCSI card next to them: port 779h open
+#   .\regress.ps1 -Card scsi,midi               # the SCSI card, then the PicoGUS's MIDI port next to it (2026-12-30)
+#   .\regress.ps1 -Card scsi -ScsiPort 0x220    # the SCSI card at that port: 0x280, 0x340, 0x220 or 0x320 (2026-12-30)
+#   .\regress.ps1 -Set two-boards-all -Disk dos33   # the cards and tests of sets\two-boards-all.cfg, on both ISA8888s (card_sets.ps1)
+#   .\regress.ps1 -Card sb,ide,modem            # these tests, in this order (2026-12-30)
 #   ... -Slot it8893                           # which ISA8888, when there are several
 #   ... -Accept                                # save this run's values as known-good
 #
 # Without -Card it tests the cards that answer.  A card that answered at the last
 # -Accept and does not now is a failure.  -Card fdc,ne2k: these, and each has to answer.
+#
+# Tests besides the cards: fdc+gus (both at once; runs by itself after fdc and gus), ide (the
+# IDE port of a Sound Blaster), io (a multi-I/O card), midi (the PicoGUS's port 330h).
+# video: it answers, and its BIOS is read twice and has the right checksum.
+# picomem: the same if its BIOS is in reach, and bytes go in and out of its RAM (needs a boot set up with `low`).
+# picogfx only has to answer.
 #
 # Several ISA8888 in the PC (2026-12-23): -Slot says which one this run is for
 # (number, root port or adapter, see `it8888ctl cards`); each has its own card
@@ -35,11 +45,13 @@
 #      whether it allowed the DMA channels the cards need.
 #   4. Floppy, then PicoGUS, then both at once (one_card.ps1, needs a known-good
 #      image of the disk), then the network card, the Sound Blaster (10 s of a tone
-#      for each kind of transfer) and the SCSI card with its disk (read only).
+#      for each kind of transfer), the SCSI card with its disk (read only) and, next
+#      to a GUS, the PicoGUS's MIDI port (four notes; hearing them needs a synthesizer).
 #   5. it8888ctl state again: slow accesses, refusals, abandoned DMA since 1.
 #
 # The SCSI card answers only in a boot whose first setup was `it8888ctl setup scsi`,
-# by hand or by -Scsi here.  Then it is tested without being asked for.
+# by hand or by -Scsi here.  Then it is tested without being asked for, at the first
+# port of 280h, 340h, 220h and 320h that no other card has, or at -ScsiPort.
 #
 # After a step that failed on the hardware, no later card step runs.
 #
@@ -49,7 +61,7 @@
 # Exit code: 0 pass, 1 a test failed, 2 not run (wrong boot, busy, bad options).
 
 param(
-    [string[]]$Card = @(),            # fdc, gus, ne2k, sb, scsi; none = every card that answers
+    [string[]]$Card = @(),            # tests in this order: see $tested below; none = every card that answers
     [string]$Slot = '',               # which ISA8888 when there are several: number, root port (28.3) or adapter (asm1083, it8893)
     [string]$Disk = 'default',        # floppy: a name for the disk in the drive; its image is compared under this name
     [ValidateSet('360k', '360k-250', '320k', '320k-250', '1200k')][string]$Geometry = '360k',
@@ -59,6 +71,11 @@ param(
     [int]$Head = 1,
     [int]$Base = 0x300,               # NE2000: the card's I/O base
     [switch]$Scsi,                    # set this boot up for a SCSI card (it8888ctl setup scsi)
+    [ValidateSet(0, 0x280, 0x220, 0x320, 0x340)][int]$ScsiPort = 0,   # where the SCSI card is told to answer; 0 = a free one
+    [string]$Set = '',                # a file in sets\: which cards are behind which ISA8888, and their tests
+    [ValidateSet('', 'normal', 'low', 'scsi', 'disks')][string]$Setup = '',  # the card setup this boot needs (card_sets.ps1 works it out)
+    [string[]]$Optional = @(),        # of -Card: may be missing
+    [int[]]$Refuse = @(),             # ports of another card: the SCSI test must refuse them and write nothing
     [switch]$Accept,                  # save this run's values as known-good (only if nothing failed)
     [switch]$DryRun
 )
@@ -75,8 +92,19 @@ function Quit([string]$why) { Write-Host $why; Write-Host 'NOT RUN'; exit 2 }
 
 # "-Card fdc,gus" from powershell -File comes as one string
 $Card = @($Card | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ -and $_ -ne 'all' })
-$tested = 'fdc', 'gus', 'ne2k', 'sb', 'scsi'
-if ($Card -contains 'scsi') { $Scsi = $true }
+$Optional = @($Optional | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+$tested = 'fdc', 'gus', 'fdc+gus', 'ne2k', 'sb', 'ide', 'scsi', 'midi', 'modem', 'io', 'video', 'picomem', 'picogfx'
+$answer = 'fdc', 'gus', 'ne2k', 'sb', 'video', 'picomem', 'picogfx'       # the setup says whether these are there
+if ($Set) {
+    if ($Card.Count -or $Scsi -or $ScsiPort -or $WriteTest -or $Setup) { Quit '-Set takes its cards and tests from its file. Next to it: -Disk, -NoImage, -Slot, -Accept, -DryRun.' }
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here 'card_sets.ps1'), $Set, '-Run')
+    if ($PSBoundParameters.ContainsKey('Disk')) { $a += '-Disk', $Disk }
+    if ($Slot) { $a += '-Slot', $Slot }
+    foreach ($x in 'NoImage', 'Accept', 'DryRun') { if ($PSBoundParameters.ContainsKey($x)) { $a += "-$x" } }
+    & $psExe @a
+    exit $LASTEXITCODE
+}
+if ($Setup -eq 'scsi' -or (-not $Setup -and ($Card -contains 'scsi' -or $ScsiPort))) { $Scsi = $true }
 $odd = @($Card | Where-Object { $_ -notin $tested })
 if ($odd.Count) { Quit "-Card $($odd -join ','): $($tested -join ', ') have tests here. Leave -Card out for every card that answers." }
 $all = -not $Card.Count
@@ -273,10 +301,10 @@ if (-not $script:stopped) {
 }
 
 # ---- 3. the card setup, and which cards answer ----
-$run = $(if ($all) { @('fdc', 'gus', 'ne2k', 'sb') } else { $Card })
+$run = $(if ($all) { @('fdc', 'gus', 'ne2k', 'sb', 'video', 'picomem') } else { $Card })
 if (-not $script:stopped) {
-    $u = Use-IsaSetup $ctl $isa $boot $(if ($all) { @() } else { @($Card | Where-Object { $_ -ne 'scsi' } | ForEach-Object { $_ -replace '^ne2k$', ('ne2k-{0:x}' -f $Base) }) }) { param($x) Log $x } $runDir -DryRun:$DryRun -Scsi:$Scsi
-    if ($DryRun -and $all -and $Scsi) { $run += 'scsi' }
+    $u = Use-IsaSetup $ctl $isa $boot $(if ($all) { @() } else { @($Card | Where-Object { $_ -in $answer -and $_ -notin $Optional } | ForEach-Object { $_ -replace '^ne2k$', ('ne2k-{0:x}' -f $Base) }) }) { param($x) Log $x } $runDir -DryRun:$DryRun -Scsi:$Scsi -Disks:($Setup -eq 'disks') -Low:($Setup -eq 'low' -or (-not $Setup -and $Card -contains 'picomem'))
+    if ($DryRun -and $all) { $run += @(if ($Scsi) { 'scsi' }) + 'midi' }
     if (-not $u.Ok) { $script:stopped = $true; Result 'card setup' 'FAIL' $u.Why }
     elseif (-not $DryRun -and $null -eq $u.Fitted) { $script:stopped = $true; Result 'card setup' 'FAIL' 'this boot was set up by an older script: shut down, power off at the wall for 30 s, boot, then run this first' }
     elseif (-not $DryRun) {
@@ -292,9 +320,13 @@ if (-not $script:stopped) {
             $run = @($run | Where-Object { $fit -contains $_ })
             foreach ($x in $fit) { if ($x -notin $tested) { Result $x 'SKIP' 'answers; this run has no test for it' } }
             # "all" and not "all-ports": the PicoGUS's port is closed, so 779h is open
-            if ($Scsi -or (Get-IsaMark $isa $boot) -eq 'all') { $run += 'scsi' }
+            if ($Scsi -or (Get-IsaMark $isa $boot) -in 'all', 'all-disks') { $run += 'scsi' }
+            if ($fit -contains 'gus') { $run += 'midi' }
             if (-not $run.Count) { Result 'cards' 'FAIL' 'no card with a test answers' }
-        } else { Result 'cards that answer' 'PASS' $t }
+        } else {
+            Result 'cards that answer' 'PASS' $t
+            foreach ($x in @($run | Where-Object { $_ -in $Optional -and $_ -in $answer -and $fit -notcontains $_ })) { Result $x 'SKIP' 'does not answer; the set has it with a ?' ; $run = @($run | Where-Object { $_ -ne $x }) }
+        }
         if ($run -contains 'sb') { $need['sb'] = $(if ($fit -contains 'gus') { 3 } else { 1 }) }
         # the setup chooses them from the cards that answer
         $m = (Get-State 'after the setup').Mask
@@ -394,14 +426,146 @@ function Test-Sb {
     else { Fail-Card '16-bit DMA' $r 'dma16-test record did not pass' }
 }
 function Test-Scsi {
-    $r = Ctl @('scsi-test')
+    $r = Ctl (@('scsi-test') + @(if ($ScsiPort) { '0x{0:x}' -f $ScsiPort }))
     if ($DryRun) { return }
     if ($r.Exit -ne 0 -or $r.Text -notmatch 'RESULT: PASS: the card works, and (\d+) drive') {
         if ($r.Exit -eq 0) { Result 'SCSI card' 'FAIL' 'the card works, but no drive answers' } else { Fail-Card 'SCSI card' $r 'scsi-test did not pass' }
         return
     }
     $fast = $(if ($r.Text -match '(?m)^FAST MODE: (.+)$') { $Matches[1].Trim() } else { 'not tried' })
+    if ($r.Text -match '(?m)^card at ([0-9A-F]+)h .*: a 5380') { Log "    the SCSI card is at $($Matches[1])h" }
     Compare-Known 'SCSI card' 'scsi.fast' ($fast -replace ' \(writing is tried.*$', '') "bus lines good, disk read the same each time, fast mode: $fast"
+}
+# Last, so that the SCSI card is awake next to it.
+function Test-Midi {
+    $r = Ctl @('pgus-test', 'midi')
+    if ($DryRun) { return }
+    if ($r.Exit -eq 0 -and $r.Text -match 'RESULT: PASS') { Compare-Known 'PicoGUS MIDI' 'pgus.midi' 'works' 'port 330h answers and took every note'; return }
+    $none = $(if ($r.Text -match 'this is not only MIDI') { 'not tested: the SCSI card is at 320h and covers 330h' }
+              elseif ($r.Text -match 'no PicoGUS answers|nothing answers at 330h|switched off in the card') { 'no MIDI port answers' } else { '' })
+    if ($none -and $all -and -not $known.ContainsKey('pgus.midi')) { Result 'PicoGUS MIDI' 'SKIP' $none; return }
+    if ($none) { Result 'PicoGUS MIDI' 'FAIL' $none; return }
+    Fail-Card 'PicoGUS MIDI' $r 'pgus-test midi did not pass'
+}
+# Another card has the port: the SCSI test has to say so and write nothing there.  The
+# tests of the other cards after this show whether they noticed anything.
+function Test-Refuse([int]$Port) {
+    $r = Ctl @('scsi-test', ('0x{0:x}' -f $Port))
+    if ($DryRun) { return }
+    $t = 'SCSI kept off {0:X}h' -f $Port
+    if ($r.Exit -eq 2 -and $r.Text -match 'RESULT: NOT STARTED: another card has that port') {
+        Result $t 'PASS' $(if ($r.Text -match '(?m)^[0-9A-F]+h is taken by (.+)$') { "refused, nothing written there: $($Matches[1].Trim())" } else { 'refused, nothing written there' })
+    } elseif ($r.Exit -eq 2) { Result $t 'FAIL' "refused for another reason: $(@($r.Lines | Where-Object { $_ -match '^RESULT: ' }) | Select-Object -Last 1)" }
+    else { Fail-Card $t $r 'the SCSI card was put on a port that another card should have' }
+}
+# The IDE port of a Sound Blaster.  Reads only.
+function Test-Ide {
+    $r = Ctl @('ide-test')
+    if ($DryRun) { return }
+    if ($r.Exit -eq 0 -and $r.Text -match 'RESULT: PASS: .*and (\d+) drive') { Compare-Known 'IDE port' 'ide' 'works' "$($Matches[1]) drive(s) read, all 16 data lines good"; return }
+    if ($r.Text -match 'RESULT: FAIL: no drive found' -and -not $known.ContainsKey('ide')) { Result 'IDE port' 'SKIP' 'no drive is connected to it'; return }
+    if ($r.Exit -eq 2) { Result 'IDE port' 'FAIL' ("$(@($r.Lines | Where-Object { $_ -match '^RESULT: ' }) | Select-Object -Last 1)" -replace '^RESULT: ', ''); return }
+    Fail-Card 'IDE port' $r 'ide-test did not pass'
+}
+function Test-Modem {
+    $r = Ctl @('modem-test')
+    if ($DryRun) { return }
+    if ($r.Exit -eq 0 -and $r.Text -match 'RESULT: PASS') { Compare-Known 'modem' 'modem' 'works' 'its serial port and AT commands work'; return }
+    if ($r.Text -match 'RESULT: FAIL: no serial port answers') {
+        if ('modem' -in $Optional) { Result 'modem' 'SKIP' 'does not answer; the set has it with a ?' } else { Result 'modem' 'FAIL' 'no serial port answers' }
+        return
+    }
+    Fail-Card 'modem' $r 'modem-test did not pass'
+}
+function Test-Io {
+    $r = Ctl @('io-test')
+    if ($DryRun) { return }
+    if ($r.Exit -eq 0 -and $r.Text -match 'RESULT: (PASS.*)') { Compare-Known 'multi-I/O card' 'io' ($Matches[1].Trim()) $Matches[1].Trim() }
+    else { Fail-Card 'multi-I/O card' $r 'io-test did not pass' }
+}
+# A card with a BIOS: found where it should be, checksum right, the same twice.  Reads only.
+# A SerdaVision that is a CGA, Hercules, MDA or Tandy card has no BIOS.
+# Is card memory below 1 MB in this boot?  Then what is open: @(first, last)
+function Get-LowRange {
+    if ($DryRun -or (Get-IsaMark $isa $boot) -ne 'all-low') { return $null }
+    $m = [regex]::Matches((Ctl @('mem-scan')).Text, '(?m)^([0-9A-F]{5})-([0-9A-F]{5})\s+\d+ KB  (.*)$')
+    if (-not $m.Count) { return $null }
+    $rom = @($m | Where-Object { $_.Groups[3].Value -like 'card BIOS*' } | ForEach-Object { [Convert]::ToInt32($_.Groups[1].Value, 16) })
+    return [pscustomobject]@{ First = [Convert]::ToInt32($m[0].Groups[1].Value, 16); Last = [Convert]::ToInt32($m[$m.Count - 1].Groups[2].Value, 16); Rom = $rom }
+}
+function Test-Video {
+    $o = Get-LowRange
+    if ($o -and $o.First -gt 0xC0000) { Result 'video card' 'PASS' ('answers at its ports. Its memory was not tested: this PC keeps C0000h to itself, only {0:X5}-{1:X5} goes to the cards' -f $o.First, $o.Last); return }
+    Test-Bios 'video card' 'video' 0xC0000 0xC7FFF $true
+}
+# The PicoMEM keeps one byte for tests at 4001h of its memory.  Its command 0Bh puts a value there from
+# inside and gives back what was there, so a write and a read are each checked by the other way.
+function Swap-PicoByte([int]$p, [int]$v) {
+    $null = Ctl @('out', ('0x{0:X}' -f ($p + 1)), '1', "$v")
+    $null = Ctl @('in', ('0x{0:X}' -f ($p + 1)), '1')
+    $null = Ctl @('out', ('0x{0:X}' -f $p), '1', '11')
+    for ($n = 0; $n -lt 20; $n++) {
+        $r = Ctl @('in', ('0x{0:X}' -f $p), '1')
+        if ($r.Exit -ne 0 -or $r.Text -notmatch '=0x([0-9a-f]+)') { return -1 }
+        $s = [Convert]::ToInt32($Matches[1], 16)
+        if ($s -eq 1) { continue }
+        if ($s -ne 0) { return -1 }
+        $r = Ctl @('in', ('0x{0:X}' -f ($p + 1)), '1')
+        if ($r.Exit -eq 0 -and $r.Text -match '=0x([0-9a-f]+)') { return [Convert]::ToInt32($Matches[1], 16) }
+        return -1
+    }
+    return -1
+}
+function Test-PicoMem {
+    if ($DryRun) { Log '> it8888ctl mem-scan, then bytes in and out of its RAM'; return }
+    $o = Get-LowRange
+    if (-not $o) { Result 'PicoMEM' 'SKIP' 'answers at its ports. Its memory needs a boot set up with `low`: power off at the wall for 30 s, then -Card picomem or a set with it'; return }
+    # its BIOS is where it was set to be (D0000h, or BIOS in config.txt), its RAM 16 KB above
+    $rom = @($o.Rom | Where-Object { $_ -ge 0xC8000 }) | Select-Object -First 1
+    $at = $(if ($rom) { $rom } else { 0xD0000 }) + 0x4001
+    if ($at -lt $o.First -or $at -gt $o.Last) { Result 'PicoMEM' 'SKIP' ('answers at its ports. Its RAM at {0:X5}h is not in the part this PC passes to the cards, {1:X5}-{2:X5}' -f ($at - 1), $o.First, $o.Last); return }
+    $p = $isa.Base + 0x6A0                # 2A0h as the setup opens it
+    $keep = Swap-PicoByte $p 0x5A
+    if ($keep -lt 0) { Result 'PicoMEM' 'FAIL' 'answers at its ports, but its command 0Bh did not finish'; return }
+    $rd = 0; $wr = 0; $vals = 0xA5, 0x3C, 0xC3
+    foreach ($v in $vals) {
+        $q = Ctl @('mem-read', ('0x{0:X5}' -f $at), ('0x{0:X5}' -f $at))
+        if ($q.Exit -ne 0) { Fail-Card 'PicoMEM' $q 'mem-read did not pass'; return }
+        if ($q.Text -match ('(?m)^{0:X5}: 5A' -f $at)) { $rd++ }
+        $q = Ctl @('mem-write', ('0x{0:X5}' -f $at), "$v")
+        if ($q.Exit -notin 0, 1) { Fail-Card 'PicoMEM' $q 'mem-write did not pass'; return }
+        if ((Swap-PicoByte $p 0x5A) -eq $v) { $wr++ }
+    }
+    $null = Swap-PicoByte $p $keep
+    if ($rd -ne 3 -or $wr -ne 3) { Result 'PicoMEM' 'FAIL' ('answers at its ports. Its RAM at {0:X5}h: {1} of 3 reads right, {2} of 3 writes arrived' -f ($at - 1), $rd, $wr); return }
+    if ($rom) { Result 'PicoMEM RAM' 'PASS' ('{0:X5}h, 3 reads and 3 writes right' -f ($at - 1)); Test-Bios 'PicoMEM BIOS' 'picomem' $rom ($rom + 0x3FFF) $false; return }
+    Result 'PicoMEM' 'PASS' ('RAM at {0:X5}h, 3 reads and 3 writes right. Its BIOS is not in the part this PC passes to the cards, {1:X5}-{2:X5}' -f ($at - 1), $o.First, $o.Last)
+}
+function Test-Bios([string]$Name, [string]$Key, [int]$First, [int]$Last, [bool]$MayMiss) {
+    $a = @(('0x{0:x5}' -f $First), ('0x{0:x5}' -f $Last))
+    $r = Ctl (@('mem-scan') + $a)
+    if ($DryRun) { $null = Ctl (@('mem-read') + $a + "out=$Key-1.bin"); $null = Ctl (@('mem-read') + $a + "out=$Key-2.bin"); return }
+    if ($r.Exit -ne 0) { Fail-Card $Name $r 'mem-scan did not pass'; return }
+    if ($r.Text -notmatch ('(?m)^{0:X5}-.*card BIOS, (\d+) bytes, checksum (OK|WRONG)' -f $First)) {
+        # the setup says which type it is; run again in the same boot it only lists the cards
+        $type = $(if ($MayMiss) { (Ctl (@('setup') + @(if ($Setup -in 'scsi', 'disks') { $Setup }))).Text } else { '' })
+        if ($MayMiss -and $type -match '(?m)^video card: ' -and $type -notmatch '(?m)^video card: VGA') { Result $Name 'PASS' 'answers; it has no BIOS, as a CGA, Hercules, MDA or Tandy type'; return }
+        if ($r.Text -match 'card BIOS|something answers') { Result $Name 'FAIL' ('answers at its ports and in memory, but there is no BIOS at {0:X5}h' -f $First) }
+        elseif ($MayMiss) { Result $Name 'SKIP' 'answers at its ports. Its memory reads nothing (FF), as an 8-bit card does in a boot set up without `low`. With a 16-bit card it is a fault' }
+        else { Result $Name 'FAIL' 'answers at its ports, but its memory reads nothing (FF)' }
+        return
+    }
+    $n = [int]$Matches[1]
+    if ($Matches[2] -ne 'OK') { Result $Name 'FAIL' "its BIOS ($n bytes) has a wrong checksum: a bad read, or a contact"; return }
+    $h = @(foreach ($i in 1, 2) {
+        $f = "$Key-$i.bin"
+        $q = Ctl @('mem-read', $a[0], ('0x{0:x5}' -f ($First + $n - 1)), "out=$f")
+        if ($q.Exit -ne 0) { Fail-Card $Name $q 'mem-read did not pass'; return }
+        (Get-FileHash (Join-Path $runDir $f) -Algorithm SHA256).Hash
+    })
+    if ($h.Count -ne 2) { return }
+    if ($h[0] -ne $h[1]) { Result $Name 'FAIL' 'its BIOS read differently the second time'; return }
+    Compare-Known $Name "bios.$Key" $h[0] ('BIOS at {0:X5}h, {1} KB, checksum right, the same twice' -f $First, [int]($n / 1024))
 }
 # Both at once: sound uploads and port accesses while the floppy reads.
 function Test-Both {
@@ -416,11 +580,29 @@ function Test-Both {
     if ($r.Exit -eq 0 -and $r.Text -match '(?m)^PASS\s+PicoGUS DMA uploads\s+(\d+)') { Result 'floppy and GUS at once' 'PASS' "$($Matches[1]) uploads during a whole disk, image same as known-good" }
     else { Fail-Card 'floppy and GUS at once' $r 'one_card.ps1 did not pass' }
 }
-foreach ($t in @(@{ Cards = @('fdc'); Do = { Test-Fdc } }, @{ Cards = @('gus'); Do = { Test-Gus } },
-                 @{ Cards = @('fdc', 'gus'); Do = { Test-Both } }, @{ Cards = @('ne2k'); Do = { Test-Ne2k } },
-                 @{ Cards = @('sb'); Do = { Test-Sb } }, @{ Cards = @('scsi'); Do = { Test-Scsi } })) {
-    if ($script:stopped -or @($t.Cards | Where-Object { $run -notcontains $_ }).Count) { continue }
-    & $t.Do
+$order = @($(if ($all) { @('fdc', 'gus', 'ne2k', 'sb', 'video', 'picomem', 'scsi', 'midi' | Where-Object { $run -contains $_ }) } else { $run }))
+if (-not $Setup -and $order -contains 'fdc' -and $order -contains 'gus' -and $order -notcontains 'fdc+gus') {     # after the later of the two
+    $at = [Math]::Max([array]::IndexOf($order, 'fdc'), [array]::IndexOf($order, 'gus'))
+    $order = @($order[0..$at]) + 'fdc+gus' + @($order | Select-Object -Skip ($at + 1))
+}
+foreach ($p in $Refuse) { if (-not $script:stopped) { Test-Refuse $p } }
+foreach ($t in $order) {
+    if ($script:stopped) { break }
+    switch ($t) {
+        'fdc'     { Test-Fdc }
+        'gus'     { Test-Gus }
+        'fdc+gus' { Test-Both }
+        'ne2k'    { Test-Ne2k }
+        'sb'      { Test-Sb }
+        'ide'     { Test-Ide }
+        'scsi'    { Test-Scsi }
+        'midi'    { Test-Midi }
+        'modem'   { Test-Modem }
+        'io'      { Test-Io }
+        'video'   { Test-Video }
+        'picomem' { Test-PicoMem }
+        default   { if (-not $DryRun) { Result $t 'PASS' 'answers; this run has no further test for it' } }
+    }
 }
 
 # ---- 5. driver counters since the start ----

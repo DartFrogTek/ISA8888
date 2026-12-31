@@ -3,6 +3,7 @@
  * The PCI path to the IT8888: see include/isa8888/pci_path.h.
  */
 #include "../include/isa8888/pci_path.h"
+#include "../include/isa8888/it8888_cfg.h"
 
 #define RD(b, d, f, o, v) rd(ctx, (uint8_t)(b), (uint8_t)(d), (uint8_t)(f), (uint8_t)(o), (v))
 
@@ -278,6 +279,30 @@ int isa8888_path_passes_mem(uint32_t cfg04, uint32_t cfg20, uint32_t base, uint3
   uint32_t b, l;
   return cfg04 != 0xFFFFFFFFul && (cfg04 & 2u) != 0 && isa8888_path_mem_window(cfg20, &b, &l) &&
          b <= base && limit <= l;
+}
+
+int isa8888_path_low_mem(const uint32_t *rb, const uint32_t *re, unsigned rn,
+                         const uint32_t *ub, const uint32_t *ue, unsigned un,
+                         uint32_t *first, uint32_t *last)
+{
+  uint32_t at, start = 0, run = 0, best = 0;
+  unsigned i;
+  for (at = ISA8888_MEM_LOW_FIRST; at < ISA8888_MEM_LOW_LAST; at += ISA8888_MEM_LOW_STEP) {
+    uint32_t end = at + (ISA8888_MEM_LOW_STEP - 1ul);
+    int ok = isa8888_path_ranges_hold(rb, re, rn, at, end);
+    for (i = 0; ok && i < un; ++i)
+      ok = !(ub[i] <= end && at <= ue[i]);
+    if (!ok) { run = 0; continue; }
+    if (!run)
+      start = at;
+    run += ISA8888_MEM_LOW_STEP;
+    if (run > best) {
+      best = run;
+      *first = start;
+      *last = end;
+    }
+  }
+  return best != 0;
 }
 
 static int mem_host_ok(const uint32_t *rb, const uint32_t *re, unsigned rn,

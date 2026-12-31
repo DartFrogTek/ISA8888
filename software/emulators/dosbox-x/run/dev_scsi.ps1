@@ -7,12 +7,17 @@
 #   .\dev_scsi.ps1 -Dir D:\GAMES\KEEN -CopyTo KEEN   # and copies all of it to C:\KEEN
 #   .\dev_scsi.ps1 -Run KEEN\KEEN4E                  # starts a program on the disk
 #   .\dev_scsi.ps1 -ReadOnly                         # nothing is written to the disk
+#   .\dev_scsi.ps1 -ScsiPort 0x320                  # the card at that ISA port: 0x280, 0x340, 0x220 or 0x320
 #   .\dev_scsi.ps1 -DryRun                           # print what would run, touch nothing
 #
 # The card's wake-up port 779h is open only if this boot was set up for it: this
 # script does that in a fresh boot (`it8888ctl setup scsi`).  In a boot that was
 # set up without it, power off at the wall for 30 s first.  That setup closes the
 # PicoGUS's control port, so the PicoGUS stays in the mode it is in.
+#
+# The card goes to the first of the ports 280h, 340h, 220h and 320h that no other card has,
+# so a GUS and a Sound Blaster can stay in (since 2026-12-30).  At 320h it covers the MIDI port
+# 330h: no MIDI on the PicoGUS or the Sound Blaster until the power was off.
 #
 # What DOS writes is on the disk within half a second, and is read back and
 # compared.  A disk with anything in its first 64 KB is never formatted.
@@ -29,6 +34,7 @@ param(
     [string]$Run = "",       # what to type at C:; "GAME\PLAY" goes into the folder GAME first
     [switch]$ReadOnly,
     [ValidateRange(-1, 6)][int]$Id = -1,   # the disk's SCSI ID; -1 = the first one
+    [ValidateSet(0, 0x280, 0x220, 0x320, 0x340)][int]$ScsiPort = 0,   # the card's ISA port; 0 = a free one
     [switch]$Slow,           # every byte by hand, not through the chip's buffer
     [string]$Machine = "",   # DOSBox-X's machine, e.g. tandy, ega, cga
     [string]$Cycles = "30000",
@@ -76,13 +82,14 @@ if ($Dir) {
 
 Say "=== SCSI disk in DOSBox-X, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')$(if ($DryRun) { ' (DRY RUN)' }) ==="
 $alias = 0x8000
+$at = $(if ($ScsiPort) { $ScsiPort } else { 0x340 })      # where the card answers on the ISA bus
 if (-not $DryRun) {
     foreach ($p in @($ctl, $dosbox, $conf)) { if (-not (Test-Path $p)) { Say "MISSING: $p"; Finish } }
     $ctl = (Resolve-Path $ctl).Path
     $me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Say "Run this in an elevated PowerShell (Run as administrator)."; Finish }
     if (Get-Process dosbox-x, it8888ctl -ErrorAction SilentlyContinue) { Say "Close DOSBox-X and it8888ctl first (the driver allows one user at a time)."; Finish }
-    if (-not (Select-String -Path $ctl -SimpleMatch -Quiet "FAST MODE: ")) { Say "This it8888ctl.exe is older than the script: build it (docs\isa8888\testbed.md)."; Finish }
+    if (-not (Select-String -Path $ctl -SimpleMatch -Quiet "the first of these that no other card has")) { Say "This it8888ctl.exe is older than the script: build it (docs\isa8888\testbed.md)."; Finish }
 
     $isa = Select-IsaCard $ctl $Slot
     if (-not $isa.Ok) { Say $isa.Why; Finish }
@@ -98,20 +105,23 @@ if (-not $DryRun) {
 
     # wakes the card (once per boot is enough) and looks at the bus and every drive on it
     Say "> it8888ctl card=$which scsi-test     (wakes the card and looks at its drives, about 10 s)"
-    $s = Ctl @("card=$which", "scsi-test")
+    $s = Ctl (@("card=$which", "scsi-test") + @(if ($ScsiPort) { "0x{0:x}" -f $ScsiPort }))
     $end = "$(@($s | Where-Object { $_ -match '^RESULT: ' }) | Select-Object -Last 1)"
-    $s | Where-Object { $_ -match '^ID \d|blocks of|fast reading|^\s+\d+ small |^FAST MODE|^RESULT' } | ForEach-Object { Say "  $_" }
-    if ($end -notmatch '^RESULT: PASS') { $s | Where-Object { $_ -notmatch '^ID \d|blocks of|fast reading|^\s+\d+ small |^FAST MODE|^RESULT' } | ForEach-Object { Say "  $_" }; Say "The SCSI card is not in order: see above. Not started."; Finish }
+    $s | Where-Object { $_ -match '^ID \d|blocks of|fast reading|^\s+\d+ small |^FAST MODE|^RESULT|is taken by|^card at' } | ForEach-Object { Say "  $_" }
+    if ($end -notmatch '^RESULT: PASS') { $s | Where-Object { $_ -notmatch '^ID \d|blocks of|fast reading|^\s+\d+ small |^FAST MODE|^RESULT|is taken by|^card at' } | ForEach-Object { Say "  $_" }; Say "The SCSI card is not in order: see above. Not started."; Finish }
     if ($s -match '^FAST MODE: none') { $Slow = $true }      # it would only fail again
+    $where = @($s | ForEach-Object { if ($_ -match '^card at ([0-9A-F]+)h .*: a 5380 at \+0') { $Matches[1] } }) | Select-Object -Last 1
+    if ($where) { $at = [Convert]::ToInt32($where, 16) }
     if (-not ($s -match '^ID \d')) { Say "No drive answers on the SCSI cable. Not started."; Finish }
     if ("$(Ctl @("card=$which", "alias"))" -match "0x([1-9a-fA-F]000)") { $alias = [Convert]::ToInt32($Matches[1], 16) }
 }
 
-# The card's ports where no DOS program looks: guest 1340h-134Fh, and the glue uses them there.
+# The card's ports where no DOS program looks: guest 1340h-134Fh (1280h for 280h), and the glue uses them there.
 # 1379h and 1779h are 379h and 779h, for the wake-up.
+$guest = 0x1000 + $at
 $dbArgs = @("-conf", $conf, "-set", "log logfile=$log", "-set", "isa8888 trace file=$trace",
             "-set", "cpu cycles=$(if ($Cycles -match '^\d+$') { "fixed $Cycles" } else { $Cycles })",
-            "-set", ("isa8888 alias={0:x4}" -f $alias), "-set", ("isa8888 ports=1340-134f:{0:x4},1379:{1:x4},1779:{2:x4}" -f ($alias + 0x340), ($alias + 0x379), ($alias + 0x779)), "-set", "isa8888 scsi port=1340", "-set", "isa8888 scsi wake=1779")
+            "-set", ("isa8888 alias={0:x4}" -f $alias), "-set", ("isa8888 ports={0:x4}-{1:x4}:{2:x4},1379:{3:x4},1779:{4:x4}" -f $guest, ($guest + 15), ($alias + $at), ($alias + 0x379), ($alias + 0x779)), "-set", ("isa8888 scsi port={0:x4}" -f $guest), "-set", "isa8888 scsi wake=1779")
 if ($Slow) { $dbArgs += @("-set", "isa8888 scsi fast=false") }
 if ($Slot) { $dbArgs += @("-set", "isa8888 slot=$which") }
 if ($Machine) { $dbArgs += @("-set", "dosbox machine=$Machine") }

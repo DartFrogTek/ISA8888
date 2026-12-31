@@ -97,6 +97,12 @@ int isa8888_path_mem_window(uint32_t cfg20, uint32_t *base, uint32_t *limit);
 /* 1 = the bridge passes memory at base..limit down: window over all of it and
    memory on in its command register (cfg04). */
 int isa8888_path_passes_mem(uint32_t cfg04, uint32_t cfg20, uint32_t base, uint32_t limit);
+/* The longest part of C0000h-DFFFFh, in 16 KB steps, that is inside the root
+   bus's ranges (so the PC passes it on, and it is not RAM or a BIOS copy) and
+   that no device uses.  1 = found. */
+int isa8888_path_low_mem(const uint32_t *range_base, const uint32_t *range_end, unsigned range_count,
+                         const uint32_t *used_base, const uint32_t *used_end, unsigned used_count,
+                         uint32_t *first, uint32_t *last);
 
 /* Where the first MB of the ISA bus can go on the PCI side: the lowest 16 MB
    boundary whose first MB is inside one of the root bus's memory ranges and

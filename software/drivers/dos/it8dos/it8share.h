@@ -43,8 +43,8 @@
 #define IT8SHARE_H
 
 #define IT8SH_NAME    "IT8SHARE"      /* in the block, and in its DOS header */
-#define IT8SH_VERSION 2u
-#define IT8SH_PARAS   5u              /* 80 bytes */
+#define IT8SH_VERSION 3u
+#define IT8SH_PARAS   6u              /* 96 bytes */
 #define IT8SH_OWNER   8u              /* DOS itself: the block outlives the program */
 
 #define IT8SH_PACE_US 20ul
@@ -93,6 +93,10 @@ typedef struct it8_share {
   u8 net_bits;        /* of net_port: a packet is there */
   u8 disks;           /* IT8SH_HD, IT8SH_ID, IT8SH_BOOT: the disk drivers that are there */
   u32 pace_sb;        /* IT8SH_PACE_SB_US */
+  /* A SCSI card at 320h answers at the MIDI port 330h too: one of the two, whoever is first. */
+  u8 scsi320;         /* hd8888 put the card there in this boot; it stays there when hd8888 is gone */
+  u8 midi;            /* gus8888 gives games the MIDI port */
+  u16 spare;
 } it8_share;
 
 typedef char it8_share_fits[sizeof(it8_share) <= IT8SH_PARAS * 16u ? 1 : -1];

@@ -488,7 +488,8 @@ static int fk_multi(uint16_t port, uint8_t *v, int write) {
   return write ? mc_wr(&c, port & 0x3FFu, *v, us) : mc_rd(&c, port & 0x3FFu, v, us);
 }
 /* IT8888_FAKE_SCSI=<ISA port in hex>: a UDS-IS11 (core tests/scsi_card.h).  IT8888_FAKE_SCSI_SLEEPS=1:
-   it wants its key at 779h first.  IT8888_FAKE_SCSI_DRIVES=<bits>:
+   it wants its key at 779h first, and goes to the port the key names; IT8888_FAKE_SCSI_STUCK=1: it stays at its own.
+   IT8888_FAKE_SCSI_NEXT=<letters>: 220h-23Fh and 320h-35Fh are empty but for g = a GUS that shows at 246h only, b = the Sound Blaster, m = MIDI at 330h.  IT8888_FAKE_SCSI_DRIVES=<bits>:
    the IDs with a drive, in hex; IT8888_FAKE_SCSI_SPIKES=<n>: BSY on at one look in n; IT8888_FAKE_SCSI_HELD, _JOINED and _CUT: lines, in hex.
    IT8888_FAKE_SCSI_DISK=blank: 100 MB that can be written; "used": not blank; "loses": forgets what is written.
    IT8888_FAKE_SCSI_BUF=none: its fast mode never works; <n>: one byte in n is wrong there.
@@ -521,9 +522,21 @@ static int fk_scsi_w(uint16_t port, uint32_t *v, int width, int write) {
     if ((x = isa8888_getenv("IT8888_FAKE_SCSI_JOINED")) != NULL) c.joined = (uint32_t)strtoul(x, NULL, 16);
   }
   if (write) sc_key(&c, port & 0x7FFu, (uint8_t)*v);
-  if (k > 31 || c.asleep) return 0;
-  if (write) { if (k < 16) { if (width == 2) sc_write16(&c, (int)k, (uint16_t)*v); else sc_write(&c, (int)k, (uint8_t)*v); } }
-  else *v = k < 16 ? width == 2 ? sc_read16(&c, (int)k) : sc_read(&c, (int)k) : 0xFFFF;
+  if (c.base && !isa8888_getenv("IT8888_FAKE_SCSI_STUCK")) k = (port & 0x7FFu) - c.base;   /* it has 11 address lines */
+  if (k > 31 || c.asleep) {
+    /* the other cards at the ports it can have */
+    const unsigned a = port & 0x3FFu;
+    x = isa8888_getenv("IT8888_FAKE_SCSI_NEXT");
+    if (!x || write) return 0;
+    if (a >> 1 == 0x330 >> 1 && strchr(x, 'm')) return 0;   /* the PicoGUS below has it */
+    if (a == 0x246 && strchr(x, 'g')) { *v = 0; return 1; }
+    if ((a >= 0x280 && a < 0x2A0) || (a >= 0x320 && a < 0x360) || (a >= 0x220 && a < 0x240 && !strchr(x, 'b'))) { *v = 0xFFFF; return 1; }
+    return 0;
+  }
+  k &= 15;                                    /* the upper 16 ports are the same registers (seen at 330h, 2026-12-30) */
+  if (!write) *v = width == 2 ? sc_read16(&c, (int)k) : sc_read(&c, (int)k);
+  else if (width == 2) sc_write16(&c, (int)k, (uint16_t)*v);
+  else sc_write(&c, (int)k, (uint8_t)*v);
   return 1;
 }
 /* IT8888_FAKE_MODEM=<ISA port in hex>: a serial port with a modem that answers AT commands.
@@ -538,6 +551,11 @@ static void fk_play_run(void) {
   fk_v.level -= (now - fk_v.t0) * 8000.0;
   if (fk_v.level < 0) fk_v.level = 0;
   fk_v.t0 = now;
+}
+/* ports no simulated card is left for: IDE at 1E8h, MIDI at 330h */
+static int fk_empty(uint16_t port) {
+  const unsigned a = port & 0x3FFu;
+  return (a >= 0x1E8 && a < 0x1F0) || a == 0x3EE || a == 0x330 || a == 0x331;
 }
 static int fk_modem(uint16_t port, uint8_t *v, int write) {
   static uint8_t r[8], dll[2];
@@ -794,7 +812,7 @@ BOOL fake_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inb, LPVOID out
       int ide = 0;
       double t0 = fk_ms();
       if (a.Port >= 0x8380 && a.Port <= 0x83FF) v = 0; /* the IT8888's DDMA registers */
-      else { fk_slow(); ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0); if (!ide && !fk_pgfx(a.Port, &v) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_d16_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) g_be.port_read(g_be.ctx, a.Port, &v); }
+      else { fk_slow(); ide = fk_ide(a.Port, &w, a.Width, 0) || fk_scsi_w(a.Port, &w, a.Width, 0); if (!ide && !fk_pgfx(a.Port, &v) && !fk_multi(a.Port, &v, 0) && !fk_modem(a.Port, &v, 0) && !fk_pnp_port(a.Port, &v, 0) && !fk_pc(a.Port, &v, 0) && !fk_pgus_read(a.Port, &v) && !fk_d16_read(a.Port, &v) && !fk_sb16_read(a.Port, &v)) { if (fk_empty(a.Port)) v = 0xFF; else g_be.port_read(g_be.ctx, a.Port, &v); } }
       fk_acc(t0, IT8888_ACC_PORT_READ, a.Port);
       fk_pause();
       fk_r6_note(a.Port, 0);

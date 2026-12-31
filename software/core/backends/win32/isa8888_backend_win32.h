@@ -99,6 +99,9 @@ int isa8888_win32_driver_version(const isa8888_backend *be, char *buf, size_t n)
    4 KB of host I/O that reaches the ISA bus, set by it8888ctl init from the
    slot's root bus.  A driver without IT8888_FEATURE_ALIAS gives 8000h.
    0 = filled, -1 = not open / not Windows / the query failed. */
+/* The ISA memory that is open, first and last address; 0 = none.  A0000h-FFFFFh,
+   or less after `it8888ctl mem-open low`. */
+int isa8888_win32_mem_range(const isa8888_backend *be, uint32_t *first, uint32_t *last);
 int isa8888_win32_alias(const isa8888_backend *be, uint16_t *alias);
 /* A real interrupt from the card, for a guest's own card driver (contract 7,
    IT8888_IRQ_GENERIC).  The driver never touches the card for it, so it goes

@@ -400,6 +400,7 @@ All ISA signals are connected already.
 | Start-up straps (BALE, AEN, TC) | J3 with R3 to R5 | their meaning printed on the board |
 | IT8888 settings from the EEPROM (U2) | fitted, address and write protect fixed to ground | a link for write protect |
 | Hardware interrupts | J8, J9 and two 74HCT05 | links to choose INTA# to INTD# |
+| Memory of 8-bit cards in the high window | nothing: such a card sees no strobe there | two Schottky diodes and two jumpers, open as delivered ([below](#8-bit-memory-cards-in-the-high-window-two-diodes-and-two-jumpers)) |
 | PCI device number | PCIe: fixed by R103 to AD16 | not needed with one IT8888 behind the bridge |
 
 **To do:**
@@ -415,6 +416,37 @@ All ISA signals are connected already.
 - The [power switch](#slot-power-a-check-in-the-control-panel-and-a-power-switch-board) wants its place in the same revision.
 
 **Also to correct:** `docs/reference/PinMapping.md` gives pin 136 for NOGO/CLKRUN#. It is 133; 136 is ground.
+
+### 8-bit memory cards in the high window: two diodes and two jumpers
+
+Added 2026-12-31, for the same revision. Planned: the diodes are not tested on any board.
+
+**Why:** measured with the TLA714 on 2026-12-31, with a PicoMEM at ISA D4001h ([details](../isa8888/testbed.md#8-bit-cards-with-memory)):
+
+| Window | MEMR#, MEMW# | SMEMR#, SMEMW# | The card |
+| --- | --- | --- | --- |
+| below 1 MB (PCI 000D4001h) | pulse | pulse | answers |
+| high (PCI F00D4001h) | pulse | stay high | reads give FFh |
+
+The IT8888 decides by the full PCI address, and an 8-bit card has only the SMEM pair. The owner of an 8-bit Ortec card found the same on his own PC and proposed the diodes. Below 1 MB the PC often has option ROMs in the way.
+
+**Circuit,** for each pair: SMEM# line, jumper, Schottky anode; its cathode to the matching MEM# line. SMEMR# (B12) to MEMR# (C9), SMEMW# (B11) to MEMW# (C10).
+- Low-drop small-signal parts of the BAT54 class, not 1N4148. Never a direct link: below 1 MB the chip drives both lines.
+- **Both jumpers open as delivered.** Then the board behaves as today's. Printed on the board, for example "8-bit high mem".
+- Pull-ups: today each SMEM# line has 4.7k (RN2). Above 1 MB only the pull-up raises the line, which may be too slow for writes: the captured write data stayed about 110 ns after the strobe. So plan a stronger one that is connected only with the jumper. RN2 has unused 4.7k elements on pads 8 to 11; two more for each line make about 1.6k. On the diode side of the jumper they load MEM# a little through the diode when the jumper is open: check that.
+
+**Limits:** the card then sees every memory cycle, also above 1 MB, by its low 20 address bits. Leave the jumpers open with bus master cards, which drive MEMR# and MEMW# themselves. Open only the one window.
+
+**DMA should not reach the card (measured 2026-12-31 on the M93p, high window, no diodes):** MEMR#, MEMW#, SMEMR# and SMEMW# all stayed high while DACK# was low. Only IOW# or IOR# pulsed. The address lines carried the low 20 bits of the buffer (F0000h and up). Seen on 11 bytes to a PicoGUS (DMA 1) and 3 bytes from a floppy (DMA 2). Captures: `isa-dma-gus-1`, `isa-dma-fdc-1` and, as proof that the MEMW# probe works, `isa-memw-check-1`, in `software\testbed\tla\runs`. Not measured: DMA with the diodes fitted, 16-bit DMA, bus masters.
+
+**Without any parts:** `setup low`. It opens D4000h-DFFFFh only (on the M93p), so it does not reach a BIOS at C0000h such as the SerdaVision's.
+
+**To do, before the layout:**
+1. Do the [mod by hand](../isa8888/mod-8bit-memory.md) on one board.
+2. Capture `mem-write 0xD4001` in the high window. SMEMW# and SMEMR# must follow, with a low level under 0.8 V (oscilloscope), SMEMW# must be high again while the data is still valid, and the byte must read back.
+3. The same with the low window.
+4. Then DMA again with the diodes fitted: a sound card and the floppy controller, and 16-bit DMA. An address gate in place of the diodes is needed only if a memory strobe shows up there.
+5. Then draw it: PCI board first, then the male ISA edge version and the PCIe board.
 
 ## Release for end users
 

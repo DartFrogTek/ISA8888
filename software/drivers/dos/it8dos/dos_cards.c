@@ -399,7 +399,7 @@ static int found_n(const isa8888_found *f) { return (f->fdc != 0) + (f->gus != 0
 static void print_pnp(const isa8888_pnp *p) {
   static const char *const why[] = {"off", "set now", "on", "left off: nothing free that it can use", "not switched on: wants card memory",
                                     "left off: it did not take the values"};
-  char id[8], m[96];
+  char id[8], m[128];
   int i, k, j, n;
   for (i = 0; i < p->n_cards; ++i) {
     isa8888_pnp_id(p->card[i].id, id);
@@ -408,7 +408,8 @@ static void print_pnp(const isa8888_pnp *p) {
       const isa8888_pnp_part *t = &p->part[k];
       if (t->card != i) continue;
       m[0] = 0;
-      for (j = n = 0; j < t->n_io; ++j) n += sprintf(m + n, "%s %Xh (%04X)", j ? "," : ": ports", t->io[j], t->base[j]);
+      for (j = n = 0; j < t->n_io; ++j)
+        n += t->io[j] ? sprintf(m + n, "%s %Xh (%04X)", j ? "," : ": ports", t->io[j], t->base[j]) : sprintf(m + n, ", MIDI off");
       if (t->irq) n += sprintf(m + n, ", IRQ %u", t->irq);
       if (t->dma) sprintf(m + n, ", DMA %u", t->dma);
       isa8888_pnp_id(t->id, id);
@@ -552,7 +553,7 @@ static int gus_check(int opened, uint8_t seen[4]) {
   if (k > 0) {
     say(k == 2 ? "    but its ports 340h-347h do not answer: does a SCSI card have them?" : "    but its memory does not answer (%02X %02X, want 55 AA)",
         seen[2], seen[3]);
-    say("    Power off at the wall for 30 seconds. hd8888 and a GUS cannot be used in one boot.");
+    say("    Power off at the wall for 30 seconds.");
   }
   return k;
 }
@@ -767,7 +768,7 @@ int it8_cmd_cards(int argc, char **argv) {
   }
   memset(&s, 0, sizeof s);
   rc = do_setup(&s, vga, scsi, disks, &opened);
-  if (!rc && ((scsi && !(opened & ISA8888_OPEN_SCSI)) || (disks && !(opened & ISA8888_OPEN_NO_280)))) {
+  if (!rc && ((scsi && !(opened & ISA8888_OPEN_SCSI)) || (disks && (!(opened & ISA8888_OPEN_SCSI) || !(opened & ISA8888_OPEN_PGUS))))) {
     say("This boot was set up without \"%s\". Restart the PC, then run setup %s first.", disks ? "disks" : "scsi", disks ? "disks" : "scsi");
     rc = 6;
   }
@@ -973,7 +974,7 @@ static int pgus_ask(su *s, isa8888_found *f) {
   mode_open = opened;
   if (rc)
     return rc;
-  disks = (opened & ISA8888_OPEN_NO_280) != 0;
+  disks = (opened & ISA8888_OPEN_NO_280) && (opened & ISA8888_OPEN_PGUS);
   if (!(opened & ISA8888_OPEN_PGUS)) {
     say("This boot was set up without the PicoGUS's own port. Restart the PC and run this first.");
     return 2;

@@ -48,6 +48,7 @@ typedef struct pnp_used {
   uint16_t irq;
   uint8_t dma;
   uint8_t net;                   /* 300h and IRQ 3 are kept for an NE2000 */
+  uint8_t midi;                  /* a card without Plug and Play has MIDI at 330h (a PicoGUS) */
 } pnp_used;
 
 #define T(x) do { if ((x) != 0) return -1; } while (0)
@@ -226,6 +227,11 @@ static int fits(const pnp_res *always, const pnp_res *r, uint16_t alias, pnp_use
         for (; p <= s->io[i].max; p += s->io[i].align ? s->io[i].align : 1u)
           if (io_free(&w, alias, (unsigned)p, s->io[i].len) && !(kept && p <= 0x31Fu && p + s->io[i].len > 0x300u)) break;
       if (p > s->io[i].max) return 0;
+      if (w.midi && i && p == 0x330 && s->io[i].len <= 2) {   /* another card's MIDI is there: this one's stays off */
+        t->io[t->n_io] = t->base[t->n_io] = 0;
+        ++t->n_io;
+        continue;
+      }
       use_io(&w, (unsigned)p, (unsigned)p + s->io[i].len - 1u);
       t->io[t->n_io] = (uint16_t)p;
       t->base[t->n_io++] = s->io[i].all16 ? isa8888_setup_port(alias, (uint16_t)p) : (uint16_t)p;
@@ -406,8 +412,8 @@ static int part_read(const pnp_ctx *c, isa8888_pnp_part *t)
   for (i = 0; i < ISA8888_PNP_IO; ++i) {
     T(get16(c, (uint8_t)(R_IO + 2 * i), &t->base[i]));
     t->io[i] = (uint16_t)(t->base[i] & 0x3FFu);
-    if (t->base[i] == 0 || t->base[i] == 0xFFFFu) { t->io[i] = t->base[i] = 0; break; }
-    ++t->n_io;
+    if (t->base[i] == 0xFFFFu) { t->io[i] = t->base[i] = 0; break; }
+    if (t->base[i]) t->n_io = (uint8_t)(i + 1);   /* 0 = that range is off, one after it may be on */
   }
   if (irq) {
     T(get(c, R_IRQ, &v));
@@ -425,7 +431,7 @@ static void part_reserve(pnp_used *u, const isa8888_pnp_part *t)
 {
   int i;
   for (i = 0; i < t->n_io; ++i)             /* the length is not in its registers */
-    use_io(u, t->io[i], t->io[i] + (t->io[i] & 0x0Fu ? 7u : 15u));
+    if (t->io[i]) use_io(u, t->io[i], t->io[i] + (t->io[i] & 0x0Fu ? 7u : 15u));
   if (t->irq) u->irq |= (uint16_t)(1u << t->irq);
   if (t->dma) u->dma |= (uint8_t)(1u << t->dma);
 }
@@ -537,6 +543,11 @@ int isa8888_pnp_setup(const isa8888_backend *be, uint16_t alias, isa8888_found *
       u.net = 1;
     } else u.net = 0;
   }
+  if (io_free(&u, alias, 0x330, 2)) {
+    uint8_t v;
+    T(be->port_read(be->ctx, isa8888_setup_port(alias, 0x331), &v));
+    u.midi = v != 0xFF;
+  }
   /* then the others */
   T(key(&c));
   for (i = 0; i < p->n_cards; ++i) {
@@ -571,7 +582,7 @@ int isa8888_pnp_setup(const isa8888_backend *be, uint16_t alias, isa8888_found *
       wait_us(&c, 250);
       T(put(&c, R_PART, t->number));
       T(put(&c, R_ACTIVE, 0));
-      for (j = 0; j < t->n_io; ++j) t->base[j] = isa8888_setup_port(alias, t->io[j]);
+      for (j = 0; j < t->n_io; ++j) if (t->io[j]) t->base[j] = isa8888_setup_port(alias, t->io[j]);
       T(part_write(&c, t));
       T(wait_for_key(&c));
       T(isa8888_find_sb(be, alias, f));
@@ -592,6 +603,15 @@ int isa8888_pnp_switch_on(const isa8888_backend *be, uint16_t alias, const isa88
   c.be = be;
   c.alias = alias;
   c.rd = isa8888_setup_port(alias, p->read_port);
+  /* the part is off, so nothing may answer where it is to go */
+  for (i = 0; i < n_io; ++i) {
+    int k, n = i ? 1 : 8;
+    uint8_t v;
+    for (k = 0; k < n; ++k) {
+      T(be->port_read(be->ctx, (uint16_t)(base[i] + k), &v));
+      if (v != 0xFF) { t->state = ISA8888_PNP_NO_FIT; return 0; }
+    }
+  }
   t->irq = t->dma = 0;
   t->n_io = (uint8_t)n_io;
   for (i = 0; i < n_io; ++i) { t->base[i] = base[i]; t->io[i] = (uint16_t)(base[i] & 0x3FFu); }

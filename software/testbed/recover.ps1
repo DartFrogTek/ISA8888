@@ -81,6 +81,7 @@ function Ctl([string[]]$a) {
     } finally { Pop-Location }
 }
 $off = 'Save your work, shut down, power off at the wall for 30 s, and boot.'
+$script:kind = $(if ($DryRun) { "" } else { Get-IsaMark $isa $boot })      # what this boot was set up for: the setup after the reset is the same kind
 $script:failed = 0; $script:reset = $false; $script:kept = $false
 function Result([string]$name, [bool]$ok, [string]$detail) {
     if ($DryRun) { return }
@@ -100,7 +101,7 @@ function Recover([switch]$Force) {
 # The card setup; returns the cards that answer as one text, $null = it failed.
 function Setup {
     $script:kept = $false
-    $u = Use-IsaSetup $ctl $isa $boot @() { param($s) Log $s; if ($s -match 'SETUP: ALREADY') { $script:kept = $true } } $runDir -DryRun:$DryRun
+    $u = Use-IsaSetup $ctl $isa $boot @() { param($s) Log $s; if ($s -match 'SETUP: ALREADY') { $script:kept = $true } } $runDir -DryRun:$DryRun -Scsi:($script:kind -eq "all") -Disks:($script:kind -eq "all-disks") -Low:($script:kind -eq "all-low")
     if (-not $u.Ok) { Log $u.Why; return $null }
     if ($script:reset -and $script:kept) { Set-IsaMark $isa $boot 'failed'; Log 'The IT8888 still had its old setup: it was not reset.'; return $null }
     return "$(@($u.Fitted) -join ', ')"

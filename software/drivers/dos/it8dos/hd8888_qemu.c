@@ -6,6 +6,8 @@
  * from sector HDQ_AT on, so that DOS sees no partition table there itself.
  * HDQ_LOSE=n: the chip falls off the bus after n accesses; HDQ_LOST: for good.
  * HDQ_DRIVE: another BIOS drive than 81h.
+ * HDQ_GUS: a GUS answers at 246h.
+ * HDQ_OPEN: what the setup opened, ISA8888_OPEN_SCSI_280 = port 280h too.
  * HD_IDE: core/tests/ide_card.h at 1E8h in its place, with the same disk.
  * HD_QEMU=n with n > 1: the access after n of them takes 50 ms, as a card that hangs.
  */
@@ -15,7 +17,10 @@
 #ifndef HDQ_ALIAS
 #define HDQ_ALIAS 0x9000u
 #endif
-#define HDQ_CARD (HDQ_ALIAS + 0x340u)
+#ifndef HDQ_OPEN
+#define HDQ_OPEN 0
+#endif
+#define HDQ_CARD (HDQ_ALIAS + hq.base)     /* where its key put it */
 #ifndef HDQ_DRIVE
 #define HDQ_DRIVE 0x81u
 #endif
@@ -114,6 +119,10 @@ static u8 hw_in8(u16 p) {
     if (!lost && st.accesses >= HDQ_LOSE && !hq.run)
       lost = hq.asleep = 1;
   }
+#endif
+#ifdef HDQ_GUS
+  if (p == HDQ_ALIAS + 0x246u)
+    return 0;
 #endif
   if (p == HDQ_CARD + 9u && hq.run && st.accesses == hq_then)
     hq.asleep = 1;

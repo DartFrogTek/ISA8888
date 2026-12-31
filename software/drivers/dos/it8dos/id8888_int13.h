@@ -242,6 +242,10 @@ static void bt_share(u32 block) {
   unsigned fl = irq_off();
   sh = (it8sh_t)block;
   sh->disks |= IT8SH_BOOT;
+#ifdef HD_BASE
+  if (hd.disk.isa == 0x320u)
+    sh->scsi320 = 1;
+#endif
   if (!sh->guard)
     sh->guard = BUS_LOOK;
   be.port_read = p_r8;

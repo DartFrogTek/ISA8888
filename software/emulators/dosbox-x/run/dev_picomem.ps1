@@ -14,7 +14,7 @@
 #   .\dev_picomem.ps1                      # DOSBox-X's DOS with the PicoMEM's memory
 #   .\dev_picomem.ps1 -Net                 # and its network card (WiFi)
 #   .\dev_picomem.ps1 -Boot                # boot from the disk images on the card
-#   .\dev_picomem.ps1 -Irq 5               # the IRQ jumper on the card (default 7)
+#   .\dev_picomem.ps1 -Irq 5               # the interrupt the guest sees (default 7); no jumper on the card is needed
 #   .\dev_picomem.ps1 -Slot asm1083        # which ISA8888, when there are several
 #   .\dev_picomem.ps1 -Sim <bios.bin> [-Floppy <image>]   # a simulated card: no card, no driver
 #

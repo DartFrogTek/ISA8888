@@ -10,8 +10,8 @@
  *
  * The UDS-IS11 answers at no port after power-on, whatever its jumpers say (seen
  * 2026-12-26): it wants a key at 779h and 379h first, and takes its base port with
- * it.  It has 11 address lines, so its base cannot be where the setup puts
- * 280h-2FFh (680h higher, with A10 on).
+ * it.  It has 11 address lines, so 280h works only where the setup opened 8280h-82FFh for
+ * it (ISA8888_OPEN_SCSI_280), not at 8680h, with A10 on.
  *
  * Port I/O only: no DMA, no interrupt.  By hand every byte takes about five
  * accesses; through the 53C400's own 128-byte buffer (`fast`; Linux calls it

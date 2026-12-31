@@ -16,7 +16,11 @@
  * With isa8888_backend, once the setup has run:
  *   ports   isa8888_setup_port(alias, 0x292), if the card looks at 10 address
  *           bits, as most do (not known for this one)
- *   memory  mem_read and mem_write at the ISA address, D0000h and up
+ *   memory  mem_read and mem_write at the ISA address, D0000h and up, in a
+ *           window below 1 MB only.  In a high window it reads FFh: this is an
+ *           8-bit card, and the IT8888 drives SMEMR# and SMEMW# only for PCI
+ *           addresses under 1 MB (measured with a PicoMEM, 2026-12-31; this
+ *           card's owner saw no answer at C00D0000h and F00D0000h)
  */
 #ifndef ISA8888_ORTEC_H
 #define ISA8888_ORTEC_H

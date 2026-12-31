@@ -296,6 +296,8 @@ typedef struct IT8888_INFO
 #define IT8888_FEATURE_HW_IRQ          0x00100000u /* IOCTL_IT8888_IRQ_FIND / SET / ARM / DISARM / INFO: a real interrupt from the ISA cards */
 #define IT8888_FEATURE_IRQ_GENERIC     0x00200000u /* IT8888_IRQ_GENERIC and IOCTL_IT8888_IRQ_RESUME */
 
+#define IT8888_FEATURE_MEM_LOW         0x00400000u /* IT8888_MEM_LOW in MEM_MAP: ISA memory at its own address, for 8-bit cards */
+
 /* A real hardware interrupt from the ISA cards (contract 6, 2026-12-25), for an
    ISA8888 with the small board that pulls the slot's INTA# from the ISA IRQs.
    IRQ_FIND: which interrupt number the slot's INTA# has in this PC, from the
@@ -559,12 +561,22 @@ typedef struct IT8888_CHANNELS
 #define IT8888_MEM_LAST    0x000FFFFFu
 #define IT8888_MEM_MAX     4096u        /* bytes in one call: about 5 ms of ISA bus */
 #define IT8888_MEM_UNMAP   0x00000001u
+/* Contract 8 (2026-12-30), IT8888_FEATURE_MEM_LOW: MEM_MAP with this flag,
+   HostBase 0 and First..Last = a part of C0000h-DFFFFh in 16 KB steps maps the
+   ISA addresses themselves, for 8-bit cards (SMEMR#/SMEMW# work only for PCI
+   addresses below 1 MB).  Reading back, the flag is set, HostBase is 0 and
+   First..Last is all that MEM_READ and MEM_WRITE let through.  The caller must
+   know that the PC passes that part to its slots (`it8888ctl mem-open low`).
+     ERROR_INVALID_ADDRESS when no bridge above this IT8888 has it open, or
+     another card has a low part.  ERROR_BUSY when the DMA buffer is below
+     1 MB: the bridges would not pass the card's DMA up to it. */
+#define IT8888_MEM_LOW     0x00000002u
 typedef struct IT8888_MEM_MAP
 {
   uint32_t Version;       /* IT8888_MEM_VERSION */
-  uint32_t Flags;         /* in: IT8888_MEM_UNMAP */
+  uint32_t Flags;         /* in: IT8888_MEM_UNMAP or IT8888_MEM_LOW; out: IT8888_MEM_LOW */
   uint32_t HostBase;      /* in/out; out 0 = not mapped */
-  uint32_t First, Last;   /* out: IT8888_MEM_FIRST / LAST */
+  uint32_t First, Last;   /* out: IT8888_MEM_FIRST / LAST; in and out with IT8888_MEM_LOW: the part */
   uint32_t Reads, Writes; /* out: bytes since the driver started */
   uint32_t Reserved;
 } IT8888_MEM_MAP, *PIT8888_MEM_MAP;
@@ -794,7 +806,7 @@ typedef struct IT8888_ASPM
 
    IT8888_VERSION never grows (callers pass exactly its size); new fields
    take the Reserved words. */
-#define IT8888_CONTRACT_VERSION 7u
+#define IT8888_CONTRACT_VERSION 8u
 #define IT8888_CONTRACT_OLDEST  1u
 #define IOCTL_IT8888_GET_VERSION \
   IT8888_IOCTL(0x894, METHOD_BUFFERED, FILE_ANY_ACCESS)

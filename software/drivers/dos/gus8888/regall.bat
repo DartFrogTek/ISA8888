@@ -34,8 +34,6 @@ echo set IDE=yes>> cards.bat
 id8888 /u
 :noide
 if "%SU%"=="" goto noscsi
-call cards
-if not "%GUS%"=="" goto noscsi
 echo Looking for a disk on a SCSI card ...
 hd8888
 if errorlevel 1 goto noscsi

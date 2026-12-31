@@ -27,6 +27,7 @@
 
 typedef struct win32_ctx {
   HANDLE dev;
+  uint32_t mem_first, mem_last;          /* the ISA memory that is open */
   CRITICAL_SECTION lock; /* armed / deadline, and arm+finish ordering */
   HANDLE wd_thread;
   HANDLE wd_stop;
@@ -312,11 +313,17 @@ static int w_port_write32(void *ctx, uint16_t port, uint32_t val) {
                                                                           : -1;
 }
 
-/* ISA memory (contract 4): one driver call per IT8888_MEM_MAX bytes. */
+/* ISA memory (contract 4): one driver call per IT8888_MEM_MAX bytes.  After
+   `mem-open low` (contract 8) only a part is open: a read that is not all
+   inside it gives FFh, as an empty bus does, and a write is refused. */
+static int w_mem_inside(const win32_ctx *c, uint32_t addr, uint32_t n) {
+  return addr >= c->mem_first && addr <= c->mem_last && n && n - 1u <= c->mem_last - addr;
+}
 static int w_mem_read(void *ctx, uint32_t addr, unsigned width, uint8_t *data, uint32_t n) {
   win32_ctx *c = (win32_ctx *)ctx;
   uint32_t buf[(sizeof(IT8888_MEM_ACCESS) + 3) / 4];
   IT8888_MEM_ACCESS *a = (IT8888_MEM_ACCESS *)buf;
+  if (!w_mem_inside(c, addr, n)) { memset(data, 0xFF, n); return 0; }
   while (n) {
     memset(a, 0, sizeof(*a));
     a->Address = addr;
@@ -335,6 +342,7 @@ static int w_mem_read(void *ctx, uint32_t addr, unsigned width, uint8_t *data, u
 static int w_mem_write(void *ctx, uint32_t addr, unsigned width, const uint8_t *data, uint32_t n) {
   win32_ctx *c = (win32_ctx *)ctx;
   uint8_t buf[sizeof(IT8888_MEM_ACCESS) + IT8888_MEM_MAX];
+  if (!w_mem_inside(c, addr, n)) return -1;
   while (n) {
     IT8888_MEM_ACCESS a;
     memset(&a, 0, sizeof(a));
@@ -1022,7 +1030,10 @@ int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_c
     IT8888_MEM_MAP m;
     memset(&m, 0, sizeof(m));
     m.Version = IT8888_MEM_VERSION;   /* HostBase 0: only read back */
-    if (dev_ioctl(c, IOCTL_IT8888_MEM_MAP, &m, sizeof(m), &m, sizeof(m)) && m.HostBase) {
+    if (dev_ioctl(c, IOCTL_IT8888_MEM_MAP, &m, sizeof(m), &m, sizeof(m)) &&
+        (m.HostBase || (m.Flags & IT8888_MEM_LOW))) {
+      c->mem_first = m.First;
+      c->mem_last = m.Last;
       be->mem_read = w_mem_read;
       be->mem_write = w_mem_write;
     }
@@ -1032,6 +1043,15 @@ int isa8888_win32_open_named(isa8888_backend *be, const char *selector, int no_c
   be->now_us = w_now_us;
   be->sleep_ms = w_sleep_ms;
   return 0;
+}
+
+int isa8888_win32_mem_range(const isa8888_backend *be, uint32_t *first, uint32_t *last) {
+  const win32_ctx *c = (const win32_ctx *)be->ctx;
+  if (!be->mem_read)
+    return 0;
+  *first = c->mem_first;
+  *last = c->mem_last;
+  return 1;
 }
 
 /* The bridge saw a slow card access: from now on no call reaches the driver

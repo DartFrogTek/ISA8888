@@ -1230,7 +1230,9 @@ static int cmd_pgus_write8(HANDLE h, int ac, char **av)
 
 
 
-static int gus_dma_kick_once(HANDLE h, uint16_t base, uint16_t dram_addr, uint8_t ctrl, uint32_t settle_ms)
+/* A read of 41h clears its TC bit (40h).  A transfer that ends within settle_ms shows it only in
+   the read after the settle, so that value goes back in *ctrl_seen, for gus_wait_dma_tc. */
+static int gus_dma_kick_once(HANDLE h, uint16_t base, uint16_t dram_addr, uint8_t ctrl, uint32_t settle_ms, uint8_t *ctrl_seen)
 {
     uint16_t addr_back_before = 0;
     uint16_t addr_back_after = 0;
@@ -1254,6 +1256,7 @@ static int gus_dma_kick_once(HANDLE h, uint16_t base, uint16_t dram_addr, uint8_
         Sleep(settle_ms);
 
     if (isa8888_gf1_read8(gb(h), base, 0x41, &ctrl_after)) return 1;
+    if (ctrl_seen) *ctrl_seen = ctrl_after;
     if (isa8888_gf1_read16(gb(h), base, 0x42, &addr_back_after)) return 1;
 
     printf("gus-dma-kick base=0x%04x dram=0x%04x ctrl=0x%02x settle=%ums\n",
@@ -1278,7 +1281,7 @@ static int cmd_gus_dma_kick(HANDLE h, int ac, char **av)
     uint8_t ctrl = (uint8_t)u32(av[4]);
     uint32_t settle_ms = (ac > 5) ? u32(av[5]) : 100;
 
-    return gus_dma_kick_once(h, base, dram_addr, ctrl, settle_ms);
+    return gus_dma_kick_once(h, base, dram_addr, ctrl, settle_ms, NULL);
 }
 
 
@@ -3186,18 +3189,20 @@ static int cmd_ddma_finish(HANDLE h)
 /*
  * Wait for the GF1 to report DMA terminal count (reg 41h bit 6) using only
  * ISA I/O - never the IT8888 DDMA window.  Returns 0 on TC, 1 on timeout.
+ * *ctrl_io: in = what gus_dma_kick_once saw, out = the last value.
  */
-static int gus_wait_dma_tc(HANDLE h, uint16_t base, uint32_t timeout_ms, uint8_t *ctrl_out)
+static int gus_wait_dma_tc(HANDLE h, uint16_t base, uint32_t timeout_ms, uint8_t *ctrl_io)
 {
     uint32_t waited = 0;
     uint8_t ctrl = 0;
+    if (*ctrl_io & 0x40) return 0;
     while (waited <= timeout_ms) {
         if (isa8888_gf1_read8(gb(h), base, 0x41, &ctrl)) return 1;
-        if (ctrl & 0x40) { if (ctrl_out) *ctrl_out = ctrl; return 0; }
+        if (ctrl & 0x40) { *ctrl_io = ctrl; return 0; }
         Sleep(10);
         waited += 10;
     }
-    if (ctrl_out) *ctrl_out = ctrl;
+    *ctrl_io = ctrl;
     return 1;
 }
 
@@ -3344,7 +3349,8 @@ static int cmd_gus_ddma_tone_test(HANDLE h, int ac, char **av)
     }
 
     /* 4. kick */
-    if (gus_dma_kick_once(h, base, (uint16_t)(dram >> 4), 0x01, 50)) {
+    uint8_t ctrl = 0;
+    if (gus_dma_kick_once(h, base, (uint16_t)(dram >> 4), 0x01, 50, &ctrl)) {
         ddma_finish_once(h, NULL);
         free(wr);
         return 1;
@@ -3352,7 +3358,6 @@ static int cmd_gus_ddma_tone_test(HANDLE h, int ac, char **av)
 
     /* 5. wait for TC (ISA I/O only) */
     {
-        uint8_t ctrl = 0;
         int tmo = gus_wait_dma_tc(h, base, 3000, &ctrl);
         printf("  GF1 ctrl after wait = 0x%02x (%s)\n", ctrl, tmo ? "TIMEOUT - no TC" : "TC");
         /* 6. finish regardless - this is the step that keeps the box alive */
@@ -3506,11 +3511,11 @@ static int cmd_gus_ddma_wav_stream(HANDLE h, int ac, char **av)
            polling the GF1 at a gentle rate.  Polling at t=0 with no settle put
            the IT8888 into the retry-overflow / FF state on 2026-12-01.
         */
-        if (gus_dma_kick_once(h, base, (uint16_t)((dram0 + off) >> 4), ctrl, 50)) { ddma_finish_once(h, NULL); break; }
+        uint8_t c = 0;
+        if (gus_dma_kick_once(h, base, (uint16_t)((dram0 + off) >> 4), ctrl, 50, &c)) { ddma_finish_once(h, NULL); break; }
         {
-            uint8_t c = 0;
             uint32_t expect_ms = (uint32_t)((unsigned long long)n * 1000ull / 120000ull);
-            if (expect_ms > 60) Sleep(expect_ms - 50);
+            if (!(c & 0x40) && expect_ms > 60) Sleep(expect_ms - 50);
             int tmo = gus_wait_dma_tc(h, base, 5000, &c);
             printf("\n  chunk %u: %u bytes, GF1 ctrl=0x%02x %s\n", nchunks, n, c, tmo ? "TIMEOUT" : "TC");
             /*
@@ -9064,8 +9069,9 @@ static int mo_dev_mem(DEVINST di, mo_ranges *r) {
 }
 /* every present device's memory, except the root buses' (they list what they
    pass down).  The bridges above this IT8888 count as used too: a window of
-   theirs that is already open is taken over only when it is the whole block. */
-static int mo_used(mo_ranges *r) {
+   theirs that is already open is taken over only when it is the whole block.
+   skip_board: leave out what the BIOS reserves for the motherboard itself. */
+static int mo_used(mo_ranges *r, int skip_board) {
   ULONG len = 0;
   WCHAR *ids, *p;
   if (CM_Get_Device_ID_List_SizeW(&len, NULL, CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS || !len) return 0;
@@ -9076,6 +9082,7 @@ static int mo_used(mo_ranges *r) {
   for (p = ids; *p; p += wcslen(p) + 1) {
     DEVINST di;
     if (!_wcsnicmp(p, L"ACPI\\PNP0A03", 12) || !_wcsnicmp(p, L"ACPI\\PNP0A08", 12)) continue;
+    if (skip_board && (!_wcsnicmp(p, L"ACPI\\PNP0C01", 12) || !_wcsnicmp(p, L"ACPI\\PNP0C02", 12))) continue;
     if (CM_Locate_DevNodeW(&di, p, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) (void)mo_dev_mem(di, r);
   }
   free(ids);
@@ -9087,34 +9094,58 @@ static int mo_map(HANDLE h, uint32_t host, uint32_t flags, IT8888_MEM_MAP *m) {
   m->Version = IT8888_MEM_VERSION; m->HostBase = host; m->Flags = flags;
   return DeviceIoControl(h, IOCTL_IT8888_MEM_MAP, m, sizeof(*m), m, sizeof(*m), &r, NULL) ? 0 : (int)GetLastError();
 }
+static int mo_map_low(HANDLE h, uint32_t first, uint32_t last, IT8888_MEM_MAP *m) {
+  DWORD r = 0;
+  memset(m, 0, sizeof(*m));
+  m->Version = IT8888_MEM_VERSION; m->Flags = IT8888_MEM_LOW; m->First = first; m->Last = last;
+  return DeviceIoControl(h, IOCTL_IT8888_MEM_MAP, m, sizeof(*m), m, sizeof(*m), &r, NULL) ? 0 : (int)GetLastError();
+}
+#define MO_OPEN(m) ((m)->HostBase || ((m)->Flags & IT8888_MEM_LOW))
 static int cmd_mem_open(HANDLE h, int ac, char **av) {
   isa8888_pci_node nd[ISA8888_PATH_MAX];
   static mo_ranges root, used;
   IT8888_MEM_MAP m;
   uint8_t itbus = 0, p[256];
-  uint32_t host = 0, want = 0, end, word, v;
+  uint32_t host = 0, want = 0, end, word, v, first = 0, last = 0;
   unsigned n = 0, k, writes = 0;
-  int dry = 0, i, rc = 1, e;
+  int dry = 0, low = 0, i, rc = 1, e;
   char logpath[MAX_PATH];
   for (i = 2; i < ac; ++i) {
     if (!strcmp(av[i], "dry")) dry = 1;
+    else if (!strcmp(av[i], "low")) low = 1;
     else if (!strncmp(av[i], "base=", 5)) want = u32(av[i] + 5);
     else {
-      puts("mem-open [base=0xD0000000] [dry]\n"
+      puts("mem-open [base=0xD0000000 | low] [dry]\n"
            "  For cards with memory or a BIOS (VGA, PicoMEM): makes ISA A0000h-FFFFFh reachable.\n"
            "  Finds a free 1 MB PCI block on a 16 MB boundary, opens it on the bridges above the IT8888 and in the\n"
            "  IT8888's memory window 70h, and tells the driver.  Once per boot, after init and bridge-open and before\n"
-           "  any card access.  base=: use this block.  dry: say what it would do, write nothing.");
+           "  any card access.  base=: use this block.  dry: say what it would do, write nothing.\n"
+           "  low: for 8-bit cards. Opens the part of C0000h-DFFFFh that this PC passes to its slots, at its own address\n"
+           "  below 1 MB, in place of the block. Memory outside that part is not reachable in that boot.");
       return 2;
     }
   }
+  if (want && low) { fprintf(stderr, "mem-open: low has no base=\n"); return 2; }
   if (want && !isa8888_cfg_mem_host_valid(want)) { fprintf(stderr, "mem-open: base must be a multiple of 0x01000000\n"); return 2; }
   if ((e = mo_map(h, 0, 0, &m)) != 0) {
     fprintf(stderr, e == ERROR_INVALID_FUNCTION ? "mem-open: this driver has no ISA memory yet: build and install the current one\n"
                                                 : "mem-open: the driver refused (error %d)\n", e);
     return 1;
   }
-  if (m.HostBase && !dry) {
+  if (low) {
+    ULONG ft = 0;
+    DWORD r = 0;
+    if (!DeviceIoControl(h, IOCTL_IT8888_GET_FEATURES, NULL, 0, &ft, sizeof(ft), &r, NULL) || !(ft & IT8888_FEATURE_MEM_LOW)) {
+      fprintf(stderr, "mem-open: this driver cannot do `low` yet: build and install the current one\n");
+      return 1;
+    }
+  }
+  if (MO_OPEN(&m) && !dry && low != !!(m.Flags & IT8888_MEM_LOW)) {
+    fprintf(stderr, "mem-open: ISA memory is open already in this boot, %s. Power off at the wall for 30 s to change it\n",
+            low ? "at a high address" : "below 1 MB (low)");
+    return 1;
+  }
+  if (MO_OPEN(&m) && !dry) {
     printf("mem-open: already open: ISA %05X-%05X at PCI %08X-%08X\n", (unsigned)m.First, (unsigned)m.Last,
            (unsigned)(m.HostBase + m.First), (unsigned)(m.HostBase + m.Last));
     return 0;
@@ -9128,8 +9159,20 @@ static int cmd_mem_open(HANDLE h, int ac, char **av) {
   /* where: free in every list Windows has */
   memset(&root, 0, sizeof(root)); memset(&used, 0, sizeof(used));
   if (!bp_root_di || !mo_dev_mem(bp_root_di, &root)) { PC_SAY("Windows lists no memory ranges for root bus %u; nothing written", bp_root_bus); goto out; }
-  if (!mo_used(&used) || used.full) { PC_SAY("cannot read which PCI memory is in use%s; nothing written", used.full ? " (too many ranges)" : ""); goto out; }
+  if (!mo_used(&used, low) || used.full) { PC_SAY("cannot read which PCI memory is in use%s; nothing written", used.full ? " (too many ranges)" : ""); goto out; }
   for (k = 0; k < root.n; ++k) PC_SAY("root bus %u: memory %08X-%08X", bp_root_bus, root.b[k], root.e[k]);
+  if (low) {
+    if (!isa8888_path_low_mem(root.b, root.e, root.n, used.b, used.e, used.n, &first, &last)) {
+      PC_SAY("Windows lists no free part of C0000-DFFFF that this PC passes to its slots; nothing written");
+      goto out;
+    }
+    word = isa8888_cfg_mem_low_decode(first, last, ISA8888_POS_MEM_SPEED_SLOW);
+    host = 0;   /* bridges pass 1 MB steps: 00000000-000FFFFF. The PC keeps what is RAM to itself */
+    end = ISA8888_MEM_BLOCK - 1u;
+    PC_SAY("IT8888 at %u:%u.%u; %05X-%05X goes to the slots and is free (%u ranges in use checked)%s", itbus, bp_it_dev, bp_it_fn,
+           first, last, used.n, dry ? " (dry run)" : "");
+    goto look;
+  }
   host = isa8888_path_free_mem(root.b, root.e, root.n, used.b, used.e, used.n, want);
   if (!host || (want && host != want)) {
     if (want) PC_SAY("%08X-%08X is not free or not inside the root bus's ranges%s; nothing written", want, want + 0xFFFFF, host ? "" : ", and no other block is");
@@ -9139,6 +9182,7 @@ static int cmd_mem_open(HANDLE h, int ac, char **av) {
   end = host + ISA8888_MEM_BLOCK - 1u;
   word = isa8888_cfg_mem_decode(host, 20, ISA8888_POS_MEM_SPEED_SLOW);
   PC_SAY("IT8888 at %u:%u.%u; block %08X-%08X is free (%u ranges in use checked)%s", itbus, bp_it_dev, bp_it_fn, host, end, used.n, dry ? " (dry run)" : "");
+look:
   /* look at every bridge before the first write */
   for (k = 0; k < n; ++k) {
     uint32_t b, l;
@@ -9166,7 +9210,11 @@ static int cmd_mem_open(HANDLE h, int ac, char **av) {
       if (!dry) { if (!bp_cfgw(h, &nd[k], 0x04, 2, (uint32_t)(c | 2))) goto out; ++writes; }
     }
   }
-  PC_SAY("IT8888 window 70h: %s %08X (1 MB at %08X, slow)", dry ? "would write" : "writing", word, host);
+  {
+    uint32_t b = 0, l = 0;
+    (void)isa8888_cfg_mem_window(word, &b, &l);
+    PC_SAY("IT8888 window 70h: %s %08X (%u KB at %08X, slow)", dry ? "would write" : "writing", word, (unsigned)((l - b + 1u) / 1024u), b);
+  }
   if (dry) { rc = 0; goto out; }
   {
     IT8888_CFG_ACCESS a;
@@ -9181,8 +9229,9 @@ static int cmd_mem_open(HANDLE h, int ac, char **av) {
     if (!ioctl(h, IOCTL_IT8888_CFG_READ, &a, sizeof(a), &a, sizeof(a), &r)) goto out;
     if (a.Value == 0xFFFF || !(a.Value & 2)) { PC_SAY("the IT8888's command register is %04X: memory is off. Run init first", (unsigned)a.Value); goto out; }
   }
-  if ((e = mo_map(h, host, 0, &m)) != 0) {
-    PC_SAY("the driver refused the block (error %d%s)", e, e == ERROR_INVALID_ADDRESS ? ": no bridge above the IT8888 has it in its open window" : "");
+  if ((e = low ? mo_map_low(h, first, last, &m) : mo_map(h, host, 0, &m)) != 0) {
+    PC_SAY("the driver refused the block (error %d%s)", e, e == ERROR_INVALID_ADDRESS ? ": no bridge above the IT8888 has it in its open window, or another ISA8888 has its memory below 1 MB" :
+           e == ERROR_BUSY ? ": its DMA buffer is below 1 MB" : "");
     goto out;
   }
   PC_SAY("mem-open done: ISA %05X-%05X at PCI %08X-%08X, %u bridge write(s)", (unsigned)m.First, (unsigned)m.Last,
@@ -9198,7 +9247,8 @@ out:
    cards/isa8888_find.c.  Here only what each step does on Windows.  Everything
    goes through this one handle: the driver has one owner at a time.  Lines for
    the scripts: "SETUP: <DONE|ALREADY|REFUSED|FAILED> ..." and "FITTED: ...". */
-typedef struct su_ctx { HANDLE h; uint32_t slow0; int have_safety; } su_ctx;
+typedef struct su_ctx { HANDLE h; uint32_t slow0; int have_safety, low; } su_ctx;
+static uint32_t su_mem_first, su_mem_last;   /* what of ISA memory is open */
 static int cmd_alive(HANDLE h);
 static int su_rd(void *c, uint8_t off, uint32_t *v) {
   IT8888_CFG_ACCESS a;
@@ -9238,8 +9288,8 @@ static int su_bridges(void *c) {
   return cmd_bridge_open(((su_ctx *)c)->h, 2, a);
 }
 static int su_memory(void *c) {
-  static char *a[] = {"it8888ctl", "mem-open"};
-  return cmd_mem_open(((su_ctx *)c)->h, 2, a);
+  static char *a[] = {"it8888ctl", "mem-open", "low"};
+  return cmd_mem_open(((su_ctx *)c)->h, ((su_ctx *)c)->low ? 3 : 2, a);
 }
 #endif
 static int su_aspm(void *c) {
@@ -9254,6 +9304,7 @@ static void su_say(void *c, int step, int res) {
 }
 /* the service contract for the card detection */
 static int su_mem_read(void *c, uint32_t addr, unsigned width, uint8_t *data, uint32_t n) {
+  if (addr < su_mem_first || addr > su_mem_last || n - 1u > su_mem_last - addr) { memset(data, 0xFF, n); return 0; }   /* not open: as an empty bus */
   while (n) {
     IT8888_MEM_ACCESS a;
     DWORD r = 0;
@@ -9288,7 +9339,7 @@ static void su_print_pnp(const isa8888_pnp *p) {
       isa8888_pnp_id(t->id, id);
       isa8888_pnp_id(t->compat, c2);
       printf("PNP:   %s%s%s: %s", id, t->compat ? " = " : "", t->compat ? c2 : "", why[t->state % 6u]);
-      for (j = 0; j < t->n_io; ++j) printf("%s %Xh", j ? "," : ", ports", t->io[j]);
+      for (j = 0; j < t->n_io; ++j) { if (t->io[j]) printf("%s %Xh", j ? "," : ", ports", t->io[j]); else printf(", MIDI off (another card has 330h)"); }
       if (t->irq) printf(", IRQ %u", t->irq);
       if (t->dma) printf(", DMA %u", t->dma);
       for (j = 0; j < t->n_io; ++j) printf("%s%04X", j ? " " : " [registers ", t->base[j]);
@@ -9380,9 +9431,11 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   IT8888_MEM_MAP m;
   su_ctx x;
   uint32_t alias = 0x8000, ortec = 0;
-  int i, rc, plan = 0, usage = 0, vga = 0, scsi = 0;
+  int i, rc, plan = 0, usage = 0, vga = 0, scsi = 0, disks = 0, low = 0;
   for (i = 2; i < ac; ++i) {
     if (!strcmp(av[i], "plan")) plan = 1;
+    else if (!strcmp(av[i], "low")) low = 1;
+    else if (!strcmp(av[i], "disks")) disks = 1;
     else if (!strcmp(av[i], "pgus")) continue;   /* needed until 2026-12-26: its control port is always open now */
     else if (!strcmp(av[i], "vga")) vga = 1;
     else if (!strcmp(av[i], "scsi")) scsi = 1;
@@ -9390,12 +9443,14 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
     else usage = 1;
   }
   if (usage) {
-    puts("setup [plan] [pgus] [vga] [scsi] [ortec=c000|d000]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
+    puts("setup [plan] [pgus] [vga] [scsi|disks] [low] [ortec=c000|d000]   the whole card setup of a boot: init, bridges, ISA memory, port windows, DMA buffer; then which cards answer, and their DMA channels\n"
          "  Once per boot, before any card access.  Run again in the same boot it writes nothing and lists the cards again.\n"
          "  plan: print the windows, touch nothing.\n"
          "  pgus: accepted, no effect: the PicoGUS control port (1D0h, at 85D0h) is always opened, except with scsi.\n"
          "  vga: opens port 102h, which some VGA cards need to switch on, in place of the one for Plug and Play cards (A79h).\n"
-         "  scsi: opens port 779h, which wakes a UMAX UDS-IS11 SCSI card (`scsi-test`), in place of the PicoGUS control port and IDE.\n"
+         "  scsi: opens port 779h, which wakes a UMAX UDS-IS11 SCSI card (`scsi-test`), in place of the PicoGUS control port and IDE,\n        and 280h for it alone: no PicoMEM, PicoGFX or VGA in that boot.\n"
+         "  disks: opens port 779h in place of 280h-2FFh and 46E8h: SCSI, IDE and the PicoGUS in one boot, no PicoMEM or PicoGFX, no COM2.\n"
+         "  low: ISA memory at its own address below 1 MB, for 8-bit cards with memory (`mem-open low`). Only the part this PC passes to its slots.\n"
          "  ortec=c000 or ortec=d000: an Ortec card is fitted, with its 64 KB of memory there (its jumper). It cannot be found by itself.\n"
          "  Keeps its ports 292h-2A2h from Plug and Play cards, and stops if a PicoGFX or a PicoMEM has some of them. Nothing is written to it.\n"
          "  Exit 0 = ready, 2 = refused (nothing written; with ortec= also when another card is in its way), 3 = failed (power off at the wall for 30 s)");
@@ -9411,7 +9466,7 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
     return 0;
   }
   memset(&x, 0, sizeof(x));
-  x.h = h;
+  x.h = h; x.low = low;
   x.have_safety = drv_safety(h, &s) == 0;
   if (x.have_safety) {
     x.slow0 = s.SlowCount;
@@ -9440,7 +9495,7 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
 #ifndef IT8888CTL_FAKE
   if (mo_map(h, 0, 0, &m) == 0) o.memory = su_memory;   /* a driver before 0.5 has none */
 #endif
-  o.aspm = su_aspm; o.dma = su_dma; o.stopped = su_stopped; o.say = su_say; o.vga = vga; o.scsi = scsi;
+  o.aspm = su_aspm; o.dma = su_dma; o.stopped = su_stopped; o.say = su_say; o.vga = vga; o.scsi = scsi; o.disks = disks;
   rc = isa8888_setup_run(&o, (uint16_t)alias, &rep);
   if (rc == ISA8888_SETUP_REFUSED) {
     if (rep.state == ISA8888_SETUP_PARTIAL) {
@@ -9451,9 +9506,19 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
     puts("SETUP: REFUSED silent (the IT8888 does not answer). Power off at the wall for 30 s");
     return 3;
   }
+  if (rc == ISA8888_SETUP_ALREADY && disks && (rep.open & (ISA8888_OPEN_SCSI | ISA8888_OPEN_PGUS)) != (ISA8888_OPEN_SCSI | ISA8888_OPEN_PGUS)) {
+    puts("SETUP: REFUSED ports (this boot is set up already, in another way than `disks`, and no window may change now). Nothing was written.\n"
+         "  Power off at the wall for 30 s, then `it8888ctl setup disks` first");
+    return 2;
+  }
   if (rc == ISA8888_SETUP_ALREADY && scsi && !(rep.open & ISA8888_OPEN_SCSI)) {
     puts("SETUP: REFUSED ports (this boot is set up already, without port 779h, and no window may change now). Nothing was written.\n"
          "  Power off at the wall for 30 s, then `it8888ctl setup scsi` first");
+    return 2;
+  }
+  if (rc == ISA8888_SETUP_ALREADY && low && (mo_map(h, 0, 0, &m) != 0 || !(m.Flags & IT8888_MEM_LOW))) {
+    puts("SETUP: REFUSED memory (this boot is set up already, without `low`, and no window may change now). Nothing was written.\n"
+         "  Power off at the wall for 30 s, then `it8888ctl setup low` first");
     return 2;
   }
   if (rc == ISA8888_SETUP_FAILED) {
@@ -9464,7 +9529,16 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
   }
   memset(&be, 0, sizeof(be));
   be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us;
-  if (mo_map(h, 0, 0, &m) == 0 && m.HostBase) be.mem_read = su_mem_read;
+  if (mo_map(h, 0, 0, &m) == 0 && MO_OPEN(&m)) {
+    be.mem_read = su_mem_read;
+    su_mem_first = m.First; su_mem_last = m.Last;
+    if (m.Flags & IT8888_MEM_LOW)
+      printf("MEMORY: low, %05X-%05X only (at its own address, for 8-bit cards)\n", (unsigned)m.First, (unsigned)m.Last);
+    else
+      puts("MEMORY: high (A0000-FFFFF, for 16-bit cards: an 8-bit card's memory reads FF, it needs `setup low`)");
+    if (rc == ISA8888_SETUP_ALREADY && (m.Flags & IT8888_MEM_LOW) && !low)
+      puts("NOTE: this boot was set up with `low` and stays so. For plain `setup`, power off at the wall for 30 s first");
+  }
   puts("-- cards");
   if (isa8888_find_cards(&be, (uint16_t)alias, rep.open, &f) != 0 || su_stopped(&x)) {
     puts("SETUP: FAILED at cards (an access was refused or slow). Nothing more was sent. Power off at the wall for 30 s");
@@ -9485,6 +9559,7 @@ static int cmd_setup(HANDLE h, int ac, char **av) {
     puts("SETUP: FAILED at cards (an access was refused or slow). Nothing more was sent. Power off at the wall for 30 s");
     return 3;
   }
+  printf("SETUP KIND: %s\n", rep.open & ISA8888_OPEN_SCSI ? rep.open & ISA8888_OPEN_PGUS ? "disks" : "scsi" : rep.open & ISA8888_OPEN_VGA ? "vga" : "normal");
   if (rep.open & ISA8888_OPEN_PGUS) printf("PICOGUS PORT: %04X\n", isa8888_setup_port((uint16_t)alias, 0x1D0));
   else if (rep.open & ISA8888_OPEN_SCSI) printf("PICOGUS PORT: closed, in favour of the SCSI card's wake-up port 779h (%04X)\n", isa8888_setup_scsi_port((uint16_t)alias));
   else puts("PICOGUS PORT: closed (this boot was set up by an older it8888ctl)");
@@ -9581,6 +9656,7 @@ static int md_find(HANDLE h, uint32_t port, md_ctx *m) {
   m->h = h;
   for (i = 0; i < (port ? 1 : 3); ++i) {
     uint16_t p = port ? (uint16_t)port : com[i];
+    if ((open & ISA8888_OPEN_NO_280) && p >= 0x280 && p < 0x300) { printf("serial port at %Xh: not looked for, 280h-2FFh are closed in this boot\n", p); continue; }
     m->base = isa8888_setup_port((uint16_t)alias, p);
     ok = md_there(m);
     printf("serial port at %Xh (%04X): %s\n", p, m->base, ok ? "answers" : "nothing");
@@ -9954,6 +10030,57 @@ static int sc_write_test(isa8888_scsi *s, int id, int *fast) {
   }
   return bad;
 }
+/* The card's 32 ports.  Returns 1 if something answers in the first 16, 2 in the last 16, or both; -1 = stopped. */
+static int sc_look(HANDLE h, uint16_t hp, uint8_t v[32]) {
+  int k, busy = 0;
+  for (k = 0; k < 32; ++k) {
+    if (gb_rd(h, (uint16_t)(hp + k), &v[k]) != 0) return -1;
+    if (v[k] != 0xFF) busy |= k < 16 ? 1 : 2;
+  }
+  return busy;
+}
+static void sc_bytes(const uint8_t *v) {
+  int k;
+  for (k = 0; k < 16; ++k) printf(" %02X", v[k]);
+}
+/* Port 779h is open: the chip goes off, then on again at `port`, or without one at the first of `at`
+   that no other card has (`own`: this boot opened 280h for it).  0 = it answers there (sc_host, sc_isa), 1 = it does not, 2 = no free port, -1 = stopped. */
+static int sc_place(HANDLE h, const isa8888_backend *be, uint16_t alias, uint16_t port, int own, isa8888_scsi *s) {
+  static const uint16_t at[4] = {0x280, 0x340, 0x220, 0x320};
+  const uint16_t wake = isa8888_setup_scsi_port(alias), p379 = isa8888_setup_port(alias, 0x379), h340 = isa8888_setup_scsi_base(alias, 0x340);
+  uint8_t v[32], was[32], now[32], gus = 0xFF;
+  uint16_t p = 0, hp = 0;
+  int i, k = 0, rc;
+  if (isa8888_scsi_off(be, wake, p379, h340) != 0) return -1;
+  for (i = own || port ? 0 : 1; i < (port ? 1 : 4); ++i) {
+    p = port ? port : at[i]; hp = isa8888_setup_scsi_base(alias, p);
+    if ((k = sc_look(h, hp, v)) < 0) return -1;
+    if (p == 0x340 && gb_rd(h, isa8888_setup_port(alias, 0x246), &gus) != 0) return -1;
+    if (p == 0x340 && gus != 0xFF) { printf("340h is taken by a GUS: one answers at 240h (246h reads %02X)\n", gus); p = 0; continue; }
+    if (!(k & 1)) break;
+    printf("%Xh is taken by another card:", p); sc_bytes(v); puts("");
+    p = 0;
+  }
+  if (!p) return 2;
+  if (k & 2) { printf("note: something answers at %Xh:", p + 16); sc_bytes(v + 16); puts(p == 0x320 ? "  (a MIDI port? Do not use it in this boot)" : ""); }
+  if (sc_look(h, h340, was) < 0) return -1;
+  if (isa8888_scsi_wake(be, wake, p379, p, hp) != 0) return -1;
+  printf("wake-up sent through 779h (%04X), for port %Xh\n", wake, p);
+  if (sc_look(h, hp, v) < 0) return -1;
+  printf("card at %Xh (%04X):", p, hp); sc_bytes(v);
+  if ((rc = isa8888_scsi_open(s, be, hp)) < 0) { puts(""); return -1; }
+  printf(": %s\n", rc ? "no 5380" : s->plain400 ? "a 5380 at +8 (53C400)" : "a 5380 at +0 (53C400A, DTCT-436)");
+  if (!rc) {
+    printf("     and %Xh:", p + 16); sc_bytes(v + 16); puts("");
+    sc_host = hp; sc_isa = p; sc_wake_at = wake; sc_379_at = p379;
+    return 0;
+  }
+  if (p != 0x340) {
+    if (sc_look(h, h340, now) < 0) return -1;
+    if (memcmp(was, now, 16)) { printf("340h changed with the wake-up:"); sc_bytes(now); puts("\n  The card goes to 340h whatever it is told: its jumpers decide"); }
+  }
+  return isa8888_scsi_off(be, wake, p379, h340) != 0 ? -1 : 1;
+}
 static int cmd_scsi_test(HANDLE h, int ac, char **av) {
   static const uint16_t at[2] = {0x340, 0x320};
   static const uint8_t inq[6] = {0x12, 0, 0, 0, 36, 0};
@@ -9966,7 +10093,7 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
   long looks, bad;
   int noisy = 0;
   uint8_t d[36], st, v;
-  int i, k, rc = 1, open = 0, found = 0, poor = 0, turn, mute = 0, wid = -1, wrote = -2, usage = 0, fast = -1, f;
+  int i, k, rc = 1, open = 0, found = 0, poor = 0, mute = 0, wid = -1, wrote = -2, usage = 0, fast = -1, f;
   for (i = 2; i < ac; ++i) {
     if (!strncmp(av[i], "write=", 6) && av[i][6] >= '0' && av[i][6] <= '6' && !av[i][7]) wid = av[i][6] - '0';
     else if (port || (port = u32(av[i])) < 0x200 || port > 0x3E0 || (port & 15)) usage = 1;
@@ -9976,7 +10103,9 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
          "  SCSI bus, then every drive on the cable: its name, its size, and 64 KB read twice, then once more in the\n"
          "  chip's fast mode (through its 128-byte buffer).  Works without a drive too.\n"
          "  A UDS-IS11 sleeps after power-on and is woken through port 779h: needs `setup scsi` in this boot.\n"
-         "  port: where it goes, 0x340 (without it) or 0x320.  No interrupt, no DMA, and nothing is written to a drive without write=.\n"
+         "  port: where it is told to answer: 0x280 (no other card's), 0x340 (a GUS's), 0x220 (a Sound Blaster's) or 0x320 (over the MIDI port 330h).\n"
+         "  Without it: the first of these that no other card has.\n"
+         "  No interrupt, no DMA, and nothing is written to a drive without write=.\n"
          "  write=1: then also writes to the drive with ID 1, only if it is blank there: 64 KB at block 2048 and in its last\n"
          "  128 blocks, reads them back, the same in the fast mode, and writes the zeros again.  Not for a disk with anything on it that you need.\n"
          "  Exit 0 = the card works, and so does each drive found, 1 = a fault, 2 = not started, 3 = a card access failed\n"
@@ -9984,22 +10113,30 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
     return 2;
   }
   setvbuf(stdout, NULL, _IONBF, 0);
+  if (port && port != 0x280 && port != 0x340 && port != 0x320 && port != 0x220) { printf("RESULT: NOT STARTED: not at %lXh; use 0x280, 0x340, 0x220 or 0x320\n", (unsigned long)port); return 2; }
   (void)alias_get(h, &alias);
   memset(&x, 0, sizeof(x)); x.h = h;
   memset(&o, 0, sizeof(o)); o.ctx = &x; o.cfg_read = su_rd;
   if (isa8888_setup_state(&o, (uint16_t)alias, &open) != ISA8888_SETUP_READY) { puts("RESULT: NOT STARTED: run `it8888ctl setup` first"); return 2; }
+  if (port == 0x220 && !(open & ISA8888_OPEN_SCSI)) {       /* looking for the chip writes to the port */
+    puts("RESULT: NOT STARTED: 0x220 needs `it8888ctl setup scsi` as the first setup after the power was off for 30 s");
+    return 2;
+  }
+  if (port == 0x280 && !(open & ISA8888_OPEN_SCSI_280)) {
+    puts("RESULT: NOT STARTED: port 280h is closed in this boot. It needs `it8888ctl setup scsi`, of a tool from 2026-12-30 or later,\n"
+         "  as the first setup after the power was off for 30 s");
+    return 2;
+  }
   memset(&be, 0, sizeof(be));
   be.ctx = h; be.port_read = gb_rd; be.port_write = gb_wr; be.now_us = su_now_us; be.port_read16 = ide_rd16; be.port_write16 = ide_wr16;
-  for (turn = 0; turn < 2 && rc == 1; ++turn) {
-   if (turn) {
-    uint16_t p = port ? (uint16_t)port : at[0];
-    if (!(open & ISA8888_OPEN_SCSI)) break;
-    k = isa8888_scsi_wake(&be, isa8888_setup_scsi_port((uint16_t)alias), isa8888_setup_port((uint16_t)alias, 0x379), p, isa8888_setup_port((uint16_t)alias, p));
-    if (k < 0) return sc_stop();
-    if (k) { printf("RESULT: NOT STARTED: the chip cannot be put at %Xh; use 0x340 or 0x320\n", p); return 2; }
-    printf("wake-up sent through 779h (%04X), for port %Xh\n", isa8888_setup_scsi_port((uint16_t)alias), p);
-   }
-   for (i = 0; i < (port || turn ? 1 : 2) && rc == 1; ++i) {
+  if (open & ISA8888_OPEN_SCSI) {
+    if ((rc = sc_place(h, &be, (uint16_t)alias, (uint16_t)port, (open & ISA8888_OPEN_SCSI_280) != 0, &s)) < 0) return sc_stop();
+    if (rc == 2) {
+      puts(port ? "RESULT: NOT STARTED: another card has that port. Leave the port out to have a free one looked for" :
+                  "RESULT: NOT STARTED: no port is free for the SCSI card. Take one of the others out");
+      return 2;
+    }
+  } else for (i = 0; i < (port ? 1 : 2) && rc == 1; ++i) {
     uint16_t p = port ? (uint16_t)port : at[i], hp = isa8888_setup_port((uint16_t)alias, p);
     printf("card at %Xh (%04X):", p, hp);
     for (k = 0; k < 16; ++k) {
@@ -10008,13 +10145,8 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
     }
     rc = isa8888_scsi_open(&s, &be, hp);
     if (rc < 0) { puts(""); return sc_stop(); }
-    if (!rc) {
-      sc_host = hp; sc_isa = p;
-      sc_wake_at = open & ISA8888_OPEN_SCSI ? isa8888_setup_scsi_port((uint16_t)alias) : 0;
-      sc_379_at = isa8888_setup_port((uint16_t)alias, 0x379);
-    }
+    if (!rc) { sc_host = hp; sc_isa = p; sc_wake_at = 0; sc_379_at = isa8888_setup_port((uint16_t)alias, 0x379); }
     printf(": %s\n", rc ? "no 5380" : s.plain400 ? "a 5380 at +8 (53C400)" : "a 5380 at +0 (53C400A, DTCT-436)");
-   }
   }
   if (rc && !(open & ISA8888_OPEN_SCSI)) {
     puts("RESULT: FAIL: no SCSI chip answers. It may be asleep, and port 779h, which wakes it, is closed in this boot.\n"
@@ -10022,7 +10154,7 @@ static int cmd_scsi_test(HANDLE h, int ac, char **av) {
     return 1;
   }
   if (rc) {
-    puts("RESULT: FAIL: no SCSI chip answers, not after its wake-up either. A PicoGUS in GUS mode would be in its way at 340h; without one, send this output");
+    puts("RESULT: FAIL: no SCSI chip answers after its wake-up. Send this output");
     return 1;
   }
   rc = isa8888_scsi_lines(&s, &r);
@@ -10220,8 +10352,12 @@ static int cmd_ide_test(HANDLE h, int ac, char **av) {
       want[1] = isa8888_setup_port((uint16_t)alias, at[0][1]);
       if (isa8888_pnp_switch_on(&be, (uint16_t)alias, &pnp, t, want, 2) != 0) return sc_stop();
       printf("IDE part %s of \"%s\": %s, ports %Xh and %Xh [registers %04X %04X; wanted %04X %04X]\n", id, pnp.card[t->card].name,
-             t->state == ISA8888_PNP_SET ? "switched on now" : t->state == ISA8888_PNP_ON ? "on already" : "it did NOT take the values",
+             t->state == ISA8888_PNP_SET ? "switched on now" : t->state == ISA8888_PNP_ON ? "on already" : t->state == ISA8888_PNP_NO_FIT ? "left off" : "it did NOT take the values",
              t->io[0], t->io[1], t->base[0], t->base[1], want[0], want[1]);
+      if (t->state == ISA8888_PNP_NO_FIT) {
+        puts("RESULT: NOT STARTED: another card answers at 1E8h or 3EEh, so this IDE port stays off. Nothing was written there");
+        return 2;
+      }
       if (t->state != ISA8888_PNP_SET && t->state != ISA8888_PNP_ON) {
         puts("RESULT: FAIL: the card keeps its IDE port off. Please send this output");
         return 1;
@@ -10289,6 +10425,7 @@ static int cmd_io_test(HANDLE h, int ac, char **av) {
   if (isa8888_find_cards(&be, (uint16_t)alias, open, &f) != 0) return sc_stop();
   for (i = 0; i < 4; ++i) {
     int bad;
+    if ((open & ISA8888_OPEN_NO_280) && (com[i] & 0x380) == 0x280) { printf("serial port at %Xh: not looked for, 280h-2FFh are closed in this boot\n", com[i]); continue; }
     if (com[i] == 0x2E8 && f.video) { puts("serial port at 2E8h: not looked for next to a video card, which may use it"); continue; }
     if ((rc = isa8888_uart_test(&be, isa8888_setup_port((uint16_t)alias, com[i]), &u)) < 0) return sc_stop();
     if (rc) { printf("serial port at %Xh: none\n", com[i]); continue; }
@@ -10347,12 +10484,13 @@ static const struct { const char *name, *what; unsigned bit; const char *modes; 
   {"joy", "joystick", ISA8888_PGUS_JOY, "every mode"},
   {"mouse", "serial mouse", ISA8888_PGUS_MOUSE, "usb, psg or adlib"}};
 #define PGT_N (int)(sizeof(PGT) / sizeof(PGT[0]))
-typedef struct pgt { isa8888_backend be; uint16_t alias, ctrl; isa8888_found f; unsigned mode; } pgt;
+typedef struct pgt { isa8888_backend be; uint16_t alias, ctrl; isa8888_found f; unsigned mode; } pgt;   /* ctrl 0 = the control port is closed: only MIDI */
 #define PGT_FAULT 1
 #define PGT_ABSENT 2
 static uint16_t pgt_port(const pgt *t, uint16_t p) { return isa8888_setup_port(t->alias, p); }
-/* 0 = a PicoGUS is there; else the exit code */
-static int pgt_begin(HANDLE h, pgt *t, su_ctx *x) {
+/* 0 = a PicoGUS is there; else the exit code.  midi: only MIDI is wanted, which
+   works with the control port closed, too (`setup scsi`). */
+static int pgt_begin(HANDLE h, pgt *t, su_ctx *x, int midi) {
   isa8888_setup_ops o;
   uint32_t alias = 0x8000;
   int open = 0;
@@ -10362,10 +10500,24 @@ static int pgt_begin(HANDLE h, pgt *t, su_ctx *x) {
   memset(x, 0, sizeof(*x)); x->h = h;
   memset(&o, 0, sizeof(o)); o.ctx = x; o.cfg_read = su_rd;
   if (isa8888_setup_state(&o, (uint16_t)alias, &open) != ISA8888_SETUP_READY) { puts("RESULT: NOT STARTED: run `it8888ctl setup` first"); return 2; }
-  if (!(open & ISA8888_OPEN_PGUS)) { puts("RESULT: NOT STARTED: the PicoGUS control port is closed in this boot (`setup scsi`, or an older it8888ctl)"); return 2; }
   t->alias = (uint16_t)alias;
-  t->ctrl = isa8888_setup_port(t->alias, 0x1D0);
   t->be.ctx = h; t->be.port_read = gb_rd; t->be.port_write = gb_wr; t->be.now_us = su_now_us;
+  if (!(open & ISA8888_OPEN_PGUS)) {
+    uint8_t v;
+    int k;
+    if (!midi) { puts("RESULT: NOT STARTED: the PicoGUS control port is closed in this boot (`setup scsi`, or an older it8888ctl). Only `pgus-test midi` works"); return 2; }
+    /* MIDI has two ports.  More than that is the SCSI card at 320h, and a reset must not go to its registers */
+    for (k = 2; k < 16; ++k) {
+      if (gb_rd(h, pgt_port(t, (uint16_t)(0x330 + k)), &v) != 0) return sc_stop();
+      if (v == 0xFF) continue;
+      printf("RESULT: NOT STARTED: %Xh answers, too (%02X), so this is not only MIDI: the SCSI card at 320h? Move it: `scsi-test 0x280`\n", 0x330 + k, v);
+      return 2;
+    }
+    t->mode = ISA8888_PGUS_MODE_GUS;
+    puts("PicoGUS: its control port is closed in this boot, so its mode is not known");
+    return 0;
+  }
+  t->ctrl = isa8888_setup_port(t->alias, 0x1D0);
   if (isa8888_find_cards(&t->be, t->alias, open, &t->f) != 0) return sc_stop();
   if (!t->f.pgus) { puts("RESULT: FAIL: no PicoGUS answers"); return 1; }
   t->mode = isa8888_pgus_mode_now(t->f.pgus_fw, t->f.pgus_mode);
@@ -10375,11 +10527,15 @@ static int pgt_begin(HANDLE h, pgt *t, su_ctx *x) {
 static int pgt_midi(pgt *t) {
   static const uint8_t note[5] = {60, 64, 67, 72, 60}, prog[2] = {0xC0, 0};
   isa8888_mpu m;
-  uint16_t p;
+  uint16_t p = 0x330;
   uint8_t b[3];
   int rc, i;
-  if (isa8888_pgus_get(&t->be, t->ctrl, ISA8888_PGUS_SET_MPUPORT, &p) != 0) return -1;
+  if (t->ctrl && isa8888_pgus_get(&t->be, t->ctrl, ISA8888_PGUS_SET_MPUPORT, &p) != 0) return -1;
   if (!p) { puts("  switched off in the card (`pgus-set midi=330` switches it on)"); return PGT_ABSENT; }
+  if (!t->ctrl) {
+    if (t->be.port_read(t->be.ctx, pgt_port(t, 0x331), &b[0]) != 0) return -1;
+    if (b[0] == 0xFF) { puts("  nothing answers at 330h"); return PGT_ABSENT; }
+  }
   if ((rc = isa8888_mpu_open(&t->be, pgt_port(t, p), &m)) < 0) return -1;
   if (rc) { printf("  port %Xh: no answer to a reset: FAULT\n", p); return PGT_FAULT; }
   printf("  port %Xh: answers", p);
@@ -10551,22 +10707,24 @@ static int cmd_pgus_test(HANDLE h, int ac, char **av) {
          "    adlib AdLib, MIDI, joystick, mouse            usb  CD-ROM, MIDI, joystick, mouse\n"
          "    sb    also AdLib, CD-ROM, MIDI, joystick      gus  also MIDI, joystick\n"
          "  Joystick, mouse and the CD's memory stick go into the PicoGUS's own USB socket.  seconds= is the time to move them (10).\n"
-         "  Needs `setup` in this boot.  A setting it changes gets its old value back.\n"
+         "  Needs `setup` in this boot (`setup scsi` is enough for midi alone).  A setting it changes gets its old value back.\n"
          "  Exit 0 = all found parts work, 1 = a fault, or a named part is not there, 2 = not started, 3 = a card access failed\n"
          "  (power off at the wall for 30 s)");
     return 2;
   }
-  if ((rc = pgt_begin(h, &t, &x)) != 0) return rc;
+  if ((rc = pgt_begin(h, &t, &x, ask == ISA8888_PGUS_MPU)) != 0) return rc;
   has = isa8888_pgus_has(t.mode);
   for (k = 0; k < PGT_N; ++k) {
     if (ask ? !(ask & PGT[k].bit) : !(has & PGT[k].bit)) continue;
     printf("%s:\n", PGT[k].what);
     if (!(has & PGT[k].bit)) { printf("  not in this mode; it is in: %s\n", PGT[k].modes); ++none; continue; }
-    if (t.f.sb && t.mode != ISA8888_PGUS_MODE_SB && (PGT[k].bit & (ISA8888_PGUS_MPU | ISA8888_PGUS_CMS | ISA8888_PGUS_OPL))) {
+    if (t.f.sb && t.mode != ISA8888_PGUS_MODE_SB && (PGT[k].bit & (ISA8888_PGUS_CMS | ISA8888_PGUS_OPL))) {
       puts("  not tested: the Sound Blaster next to it has the same ports"); ++none; continue;
     }
     switch (PGT[k].bit) {
-    case ISA8888_PGUS_MPU: rc = pgt_midi(&t); break;
+    case ISA8888_PGUS_MPU:
+      if (t.f.sb && t.mode != ISA8888_PGUS_MODE_SB) puts("  note: there is a Sound Blaster, too. If its MIDI is on, it is at the same port and may answer");
+      rc = pgt_midi(&t); break;
     case ISA8888_PGUS_TANDY: rc = pgt_tones(&t, 0); break;
     case ISA8888_PGUS_CMS: rc = pgt_tones(&t, 1); break;
     case ISA8888_PGUS_OPL: rc = pgt_tones(&t, 2); break;
@@ -10608,7 +10766,7 @@ static int cmd_pgus_set(HANDLE h, int ac, char **av) {
          "  its USB stick, by name, 0 = none.  They hold until the card starts again, or for good with `save`.");
     return 2;
   }
-  if ((rc = pgt_begin(h, &t, &x)) != 0) return rc;
+  if ((rc = pgt_begin(h, &t, &x, 0)) != 0) return rc;
   for (k = 0; k < n; ++k)
     if (have[k] && (s[k].bits == 16 ? isa8888_pgus_set(&t.be, t.ctrl, s[k].cmd, (uint16_t)v[k]) : isa8888_pgus_set8(&t.be, t.ctrl, s[k].cmd, (uint8_t)v[k])) != 0) return sc_stop();
   if (have[7]) Sleep(1500);
@@ -10870,6 +11028,14 @@ static int mem_core(isa8888_backend *be) {
   }
   return 0;
 }
+/* 1 = not all of it is open in this boot (`mem-open low`): said, and closed */
+static int mem_outside(isa8888_backend *be, uint32_t first, uint32_t last) {
+  uint32_t a, b;
+  if (!isa8888_win32_mem_range(be, &a, &b) || (first >= a && last <= b)) return 0;
+  fprintf(stderr, "only ISA %05X-%05X is open in this boot (setup low)\n", (unsigned)a, (unsigned)b);
+  ctl_core_close(be);
+  return 1;
+}
 /* first last (the last address, not a length), 5 or 6 hex digits with 0x */
 static int mem_span(int ac, char **av, uint32_t *a, uint32_t *b, uint32_t unit) {
   if (ac < 4) return 0;
@@ -10887,10 +11053,12 @@ static int cmd_mem_scan(HANDLE h, int ac, char **av) {
   int n, i;
   (void)h;
   if (ac > 2 && !mem_span(ac, av, &first, &last, ISA8888_MEM_STEP)) {
-    puts("mem-scan [first last]   what is in memory on the ISA bus (default 0xA0000 0xFFFFF); reads only");
+    puts("mem-scan [first last]   what is in memory on the ISA bus (default: all that is open); reads only");
     return 2;
   }
   if (mem_core(&be)) return 1;
+  if (ac <= 2) (void)isa8888_win32_mem_range(&be, &first, &last);
+  else if (mem_outside(&be, first, last)) return 1;
   n = isa8888_mem_scan(&be, first, last, a, 32);
   ctl_core_close(&be);
   if (n < 0) { puts("RESULT: STOPPED: a memory read failed: power off at the wall for 30 s before anything else"); return 3; }
@@ -10916,7 +11084,7 @@ static int cmd_mem_read(HANDLE h, int ac, char **av) {
   n = last - first + 1;
   b = (uint8_t *)malloc(n);
   if (!b) return 1;
-  if (mem_core(&be)) { free(b); return 1; }
+  if (mem_core(&be) || mem_outside(&be, first, last)) { free(b); return 1; }
   if (be.mem_read(be.ctx, first, 1, b, n) != 0) {
     puts("RESULT: STOPPED: a memory read failed: power off at the wall for 30 s before anything else");
     rc = 3;
@@ -10941,6 +11109,25 @@ static int cmd_mem_read(HANDLE h, int ac, char **av) {
   free(b);
   return rc;
 }
+/* one byte, and the read of it that follows every card write */
+static int cmd_mem_write(HANDLE h, int ac, char **av) {
+  isa8888_backend be;
+  uint32_t at = ac > 2 ? u32(av[2]) : 0, val = ac > 3 ? u32(av[3]) : 256;
+  uint8_t v = (uint8_t)val, back = 0;
+  int bad;
+  (void)h;
+  if (ac != 4 || val > 255 || at < IT8888_MEM_FIRST || at > IT8888_MEM_LAST) {
+    puts("mem-write <address> <byte>   e.g. mem-write 0xD4001 0xA5\n"
+         "  Writes one byte to memory on a card and reads it back. It can switch something on another card: know what is there.");
+    return 2;
+  }
+  if (mem_core(&be) || mem_outside(&be, at, at)) return 1;
+  bad = be.mem_write(be.ctx, at, 1, &v, 1) != 0 || be.mem_read(be.ctx, at, 1, &back, 1) != 0;
+  ctl_core_close(&be);
+  if (bad) { puts("RESULT: STOPPED: a memory access failed: power off at the wall for 30 s before anything else"); return 3; }
+  printf("%05X: wrote %02X, reads %02X\n", (unsigned)at, v, back);
+  return 0;
+}
 static int cmd_mem_test(HANDLE h, int ac, char **av) {
   isa8888_backend be;
   isa8888_mem_test t;
@@ -10958,7 +11145,7 @@ static int cmd_mem_test(HANDLE h, int ac, char **av) {
   n = last - first + 1;
   save = (uint8_t *)malloc(n);
   if (!save) return 1;
-  if (mem_core(&be)) { free(save); return 1; }
+  if (mem_core(&be) || mem_outside(&be, first, last)) { free(save); return 1; }
   for (w = 1; w <= 4 && rc != 3; w *= 2) {
     k = isa8888_mem_ram_test(&be, first, n, w, save, &t);
     if (k < 0) { puts("RESULT: STOPPED: a memory access failed: power off at the wall for 30 s before anything else"); rc = 3; break; }
@@ -13295,6 +13482,8 @@ int main(int ac, char **av) {
     rc = cmd_mem_scan(h, ac, av);
   else if (IS("mem-read"))
     rc = cmd_mem_read(h, ac, av);
+  else if (IS("mem-write"))
+    rc = cmd_mem_write(h, ac, av);
   else if (IS("mem-test"))
     rc = cmd_mem_test(h, ac, av);
   else if (IS("bridge-reset"))

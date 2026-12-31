@@ -29,7 +29,7 @@
    as DriverVer in it8888vdma.inf. */
 #define IT8888_DRIVER_VERSION_MAJOR 0
 #define IT8888_DRIVER_VERSION_MINOR 7
-#define IT8888_DRIVER_VERSION_PATCH 4
+#define IT8888_DRIVER_VERSION_PATCH 5
 #define IT8888_DRIVER_VERSION_BUILD 0
 
 #define IT8888_POOL_TAG '8tII'
@@ -192,8 +192,9 @@ typedef struct _IT8888_TRACE_RING
 /* ISA memory (mem.c): the PCI block MEM_MAP was given, and its mapping. */
 typedef struct _IT8888_MEM_STATE
 {
-  PUCHAR Va;                    /* ISA IT8888_MEM_FIRST; NULL = not mapped */
-  ULONG Host;
+  PUCHAR Va;                    /* ISA First; NULL = not mapped */
+  ULONG Host;                   /* 0 with Va set: a part below 1 MB (IT8888_MEM_LOW) */
+  ULONG First, Last;            /* the ISA addresses that are mapped */
   ULONG Reads, Writes;
 } IT8888_MEM_STATE;
 
@@ -449,6 +450,7 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP It8888EvtDeviceCleanup;
 NTSTATUS It8888MemMap(PDEVICE_CONTEXT ctx, PIT8888_MEM_MAP io);
 NTSTATUS It8888MemAccess(PDEVICE_CONTEXT ctx, const IT8888_MEM_ACCESS *req, PUCHAR data, BOOLEAN write);
 VOID It8888MemUnmap(PDEVICE_CONTEXT ctx);
+BOOLEAN It8888CardMemLowOk(PDEVICE_CONTEXT ctx);   /* cards.c, takes the lock */
 BOOLEAN It8888PathHoldsMem(PDEVICE_CONTEXT ctx, ULONG base, ULONG limit);
 /* automatic ASPM (aspm.c) */
 NTSTATUS It8888AspmInit(PDEVICE_CONTEXT ctx);

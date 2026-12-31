@@ -63,6 +63,54 @@ A result with no known-good value yet shows as NEW. Check it, then run again wit
 
 The `gus` run leaves ASPM off on the root port, as `dev_gus_doom.ps1` does. A reboot or `it8888ctl aspm restore` puts it back.
 
+## Card sets: which cards go together
+
+A set is a small file in `software\testbed\sets\` that says which cards are behind which ISA8888. What every card has on the bus (ports, IRQ, DMA, memory) is in `sets\cards.cfg`. `card_sets.ps1` works out where each card goes, or which ones collide; looking needs no hardware and touches no card.
+
+```powershell
+cd software\testbed
+.\card_sets.ps1                                  # every set: does it fit?
+.\card_sets.ps1 two-boards-all                   # one set: ports, IRQ and DMA of each card
+.\card_sets.ps1 -Cards floppy,picogus,scsi       # cards of your choice on one ISA8888
+.\regress.ps1 -Set now -Disk dos33               # test the cards of a set (elevated)
+.\regress.ps1 -Set two-boards-all -Disk dos33 -DryRun   # what that would run
+```
+
+| Set | Cards | |
+|---|---|---|
+| `now` | floppy, PicoGUS, Sound Blaster PnP, NE2000, SCSI at 280h | MIDI works |
+| `new-cards` | floppy, PicoGUS, Sound Blaster with IDE, NE2000, SerdaVision, PicoMEM; a SCSI card can stay in, asleep | take all IRQ and DMA jumpers off the PicoMEM. Uses `setup low`, so it needs a power-off first if the boot had another setup. On the M93p it tests the PicoMEM's RAM, and only the ports of the SerdaVision. SCSI and a PicoMEM do not work in one boot: for SCSI use `one-board-all` after a power-off |
+| `two-boards-all` | ASM1083: floppy, PicoGUS, NE2000, modem, SerdaVision. IT8893: Sound Blaster with IDE, SCSI at 340h | nothing is left off, no card is swapped |
+| `two-boards-memory` | the same with a PicoMEM; the modem goes to the second board | |
+| `one-board-all` | everything on one ISA8888, SCSI at 320h | MIDI is off; the SerdaVision has to answer without its switch 46E8h |
+| `sound-network` | all but SCSI on one ISA8888 | MIDI and IDE work |
+| `clash-scsi-gus`, `clash-scsi-sb` | the cards of `now`, the SCSI card told to go to 340h or 220h | the tool must refuse and write nothing there, and the other cards must still pass |
+| `clash-irq`, `clash-memory-cards`, `clash-one-board-ide` | cards that cannot be together | found on paper; no card is touched |
+
+A set file:
+
+```ini
+name = everything on two ISA8888s
+expect = ok                    ; or collision
+
+[board1]
+slot = asm1083                 ; which ISA8888: number, root port or adapter
+cards = floppy picogus ne2000 modem? serdavision?
+tests = gus floppy floppy+gus  ; optional: only these, in this order
+
+[board2]
+slot = it8893
+cards = sb16-ide scsi
+```
+
+Cards that come first win: the Sound Blaster's MIDI port stays off if a PicoGUS before it has 330h. `modem?` may be missing. `scsi@340` puts the card there and nowhere else. The names of the tests are those of the cards, and `floppy+gus`, `midi` and `ide`.
+
+The IT8888 has six windows for ports and there are seven uses for them, so a boot is set up in one of four ways, and the script picks the one the set needs: `setup` (no SCSI), `setup low` (the same ports, with card memory below 1 MB: for a PicoMEM), `setup scsi` (SCSI at 280h; no IDE, no PicoMEM, no COM2) or `setup disks` (SCSI and IDE; nothing at 280h-2FFh). Another way needs a power-off, and the script says so before it touches a card.
+
+Protection does not depend on the sets: `scsi-test` and `ide-test` read the ports first and write nothing when something answers there. A card whose jumpers put it on another card's ports cannot be kept off that way: the sets are for finding that before the cards go in.
+
+`now`, `clash-scsi-gus` and `clash-scsi-sb` passed on the M93p on 2026-12-30, in one boot. The others were tried in simulation only.
+
 ## One card setup per boot
 
 Since 2026-12-24 every card script uses the same setup, `it8888ctl setup`. The first script after a power-on runs it, and the others find it done, in any order. It opens the ports of all known card types, ISA memory and the DMA buffer, then lists the cards that answer:
@@ -83,7 +131,7 @@ These are all the port windows the IT8888 has: six of the IT8888 (config 58h-6Ch
 
 Plug and Play cards need port A79h, and since 2026-12-26 it has the place of the VGA's port 102h (simulation only). A VGA card that stays silent without 102h needs `it8888ctl setup vga` (`it8dos setup vga` on DOS) as the first setup after a power-on. The setup says so when it sees a video BIOS and no video card. In such a boot, Plug and Play cards are not looked for.
 
-Passed on the M93p on 2026-12-24 behind the ASM1083: one setup, then `regress.ps1` twice with a floppy controller, a PicoGUS and an NE2000. Not tried yet: a video card, a PicoMEM.
+Passed on the M93p on 2026-12-24 behind the ASM1083: one setup, then `regress.ps1` twice with a floppy controller, a PicoGUS and an NE2000. On 2026-12-30 a SerdaVision and a PicoMEM 2 were found by the setup too, but their memory read FFh ([why](#8-bit-cards-with-memory)).
 
 **DMA channels (2026-12-26, passed on the M93p with a floppy controller, a PicoGUS and an NE2000, and with the PicoGUS as a Sound Blaster 2.0; Sound Blaster 16 only in simulation):** the setup also allows the DMA channels of the cards that answer, and no others, so you no longer set them by hand. Its `CHANNELS:` line shows them.
 
@@ -109,10 +157,26 @@ An 8-bit Ortec ADC card has ports 292h-2A2h and 64 KB of memory at C0000h or D00
 - Its ports are then kept from Plug and Play cards. Without `ortec=` the setup does not know it is there.
 - A PicoGFX (2A0h-2AFh) or a PicoMEM (2A0h-2A7h) has some of the same ports, so neither can be on the same ISA8888. If one answers, or another card's BIOS is inside its 64 KB, the setup stops.
 - With `c000` a video card with a BIOS at C0000h is in its way.
-- After that its ports are at 8692h-86A2h if it looks at 10 address bits only (not known), and `it8888ctl mem-read 0xD0000 0xDFFFF` reads its memory. Do not run `mem-test` there: what a write does is not known.
+- After that its ports are at 8692h-86A2h if it looks at 10 address bits only (not known), and `it8888ctl mem-read 0xD0000 0xDFFFF` reads FFh in the high window of a plain `setup` ([why](#8-bit-cards-with-memory)). Do not run `mem-test` there: what a write does is not known.
 - Its interrupt, if it has one, is not known, and nothing here uses it.
 
-**Status:** the setup with `ortec=` has run in simulation only. On its owner's Windows XP PC the card works behind an IT8888 with its own software, which goes to C0000h or D0000h and 292h directly. For that the bridge's memory window (config 70h) is C2000D00h, 64 KB at D0000h, and the PC's own BIOS must leave that area free: option ROMs of USB, RAID or network adapters land there too. Our Windows driver reaches ISA memory at a high PCI address in place of that, clear of those.
+**Status:** the setup with `ortec=` has run in simulation only. On its owner's Windows XP PC the card works behind an IT8888 with its own software, which goes to C0000h or D0000h and 292h directly. For that the bridge's memory window (config 70h) is C2000D00h, 64 KB at D0000h, and the PC's own BIOS must leave that area free: option ROMs of USB, RAID or network adapters land there too. Our Windows driver reaches ISA memory at a high PCI address in place of that, clear of those, but the card does not answer there: on 2026-12-30 its owner tried windows at C00D0000h and F00D0000h, and it answered only at 000D0000h ([why](#8-bit-cards-with-memory)).
+
+### 8-bit cards with memory
+
+An 8-bit card has only the strobes SMEMR# and SMEMW# (B12, B11). The IT8888 data sheet calls them outputs "for access under 1MB; otherwise, tri-state", and MEMR# and MEMW# (C9, C10, on the 16-bit part of the slot) outputs for all cycles. The chip goes by the PCI address, not the ISA address, so in the high window of `mem-open` such a card sees no strobe and all its memory reads FFh.
+
+**Measured (M93p, 2026-12-31):** with a PicoMEM 2 as the only card, in a logic analyzer's probe card directly in the ISA8888, one write and one read of ISA D4001h through the high window (PCI F00D4001h) pulsed MEMW# and MEMR# for 544 ns each. SMEMW# and SMEMR# stayed high, and the read gave FFh. Through a window below 1 MB (PCI 000D4001h) both pairs pulsed together. The captures are `isa-high-window-1` and `isa-trigger-3` in `software\testbed\tla\runs`.
+
+Two 8-bit cards read the same way before that (M93p, 2026-12-30, behind the ASM1083, seven cards in): a PicoMEM 2 answers at 2A0h and a SerdaVision at its VGA ports, but D0000-D5FFF and C0000-C7FFF both read FFh through the high window. Every other test passed in the same boot.
+
+**Reads and writes work below 1 MB (M93p, 2026-12-31):** with the PicoMEM 2 as the only card, in a logic analyzer's probe card directly in the ISA8888, `setup low` found its RAM at D4000h-D5FFFh, and 5Ah written to D4001h read back as 5Ah. SMEMR# was low for 544 ns, and the card had its byte on the data lines after 104 ns. The day before, on a backplane with six other cards, writes arrived (confirmed through its ports) but every read gave FFh. That did not come back: on 2026-12-31 D4001h read 5Ah on the backplane with other cards in too (which ones was not noted). A card that was not fully in its slot is the likely cause, not shown. The FFh of the two cards above can come from the high window, from this, or from both. `software\testbed\memory_check.ps1`, after the setup of the boot, tells a lost read from a lost write with a PicoMEM.
+
+**Below 1 MB (needs driver 0.7.5):** `it8888ctl setup low`, as the first setup of a boot, opens card memory at its own address in place of the high window. It takes only a part of C0000h-DFFFFh that Windows lists as passed to the PCI bus and that no device uses, which on the M93p is D4000h-DFFFFh. The rest is the PC's RAM and copies of its BIOSes, so a card's memory at C0000h (a VGA BIOS) or D0000h-D3FFFh stays out of reach there. Only one ISA8888 at a time can have it. To see what it would do and write nothing: `it8888ctl mem-open low dry`.
+
+A PicoMEM has 16 KB of BIOS at D0000h and 8 KB of RAM at D4000h, so on the M93p only the RAM is in reach. `BIOS D800` in `config.txt` on its SD card moves both, to D8000h-DDFFFh (from its source code, not tried yet).
+
+So in the high window, FFh from an 8-bit card's memory, or no BIOS found, does not mean that the card is bad. Its ports are not affected. A 16-bit card that uses MEMR# and MEMW# is not affected either.
 
 ## PicoGUS: GUS or Sound Blaster
 
@@ -255,7 +319,7 @@ It also saves the recording as `modem-mic.wav` in the current folder. `modem-sou
 
 ## A SCSI card
 
-**Passed on the M93p on 2026-12-26, with a BlueSCSI v2 and a blank 100 MB disk (38 KB/s).** `it8888ctl scsi-test` is for the UMAX UDS-IS11 (chip DTCT-436) and other cards with an NCR 5380 inside. With no jumper fitted the UDS-IS11 uses ports 340h to 35Fh, so take a PicoGUS in GUS mode out first (it has 340h to 347h). It needs no interrupt and no DMA channel.
+**Passed on the M93p on 2026-12-26, with a BlueSCSI v2 and a blank 100 MB disk (38 KB/s).** `it8888ctl scsi-test` is for the UMAX UDS-IS11 (chip DTCT-436) and other cards with an NCR 5380 inside. With no jumper fitted the UDS-IS11 uses ports 340h to 35Fh, which a PicoGUS in GUS mode has too (340h to 347h): see "Next to the other cards" below. It needs no interrupt and no DMA channel.
 
 ```powershell
 .\it8888ctl.exe setup scsi        # in place of `setup`; "FITTED" does not list the SCSI card
@@ -263,6 +327,17 @@ It also saves the recording as `modem-mic.wav` in the current folder. `modem-sou
 ```
 
 The UDS-IS11 answers at no port after power-on. It is woken through port 779h, which `setup scsi` opens in place of the PicoGUS control port; the other cards work as usual. In a boot that had the normal `setup`, power off first, or run `it8888ctl recover yes` with DOSBox-X closed and then `setup scsi`.
+
+**Next to the other cards (since 2026-12-30).** The wake-up names the port, so the card does not need 340h, or a jumper. `scsi-test` takes the first of these ports that no other card has, and `scsi-test 0x280` or another one picks it:
+
+| Port | Clashes with |
+|---|---|
+| 280h | nothing here (simulation only so far) |
+| 340h | a GUS, or a PicoGUS in GUS mode |
+| 220h | a Sound Blaster |
+| 320h | the MIDI port 330h: the card answers there too. Passed on the M93p on 2026-12-30, next to a PicoGUS, an SB16, an NE2000 and a floppy controller |
+
+For 280h `setup scsi` opens 8280h-82FFh in place of 8680h-86FFh, because this card looks at 11 address bits and not 10. So a PicoMEM, a PicoGFX or a VGA does not work in that boot. If the card goes to 340h whatever it is told, the test says so: then only a jumper moves it (J4 alone should give 320h, not tried). `regress.ps1 -Card scsi -ScsiPort 0x280` does the setup and the test. `regress.ps1 -Card scsi,midi` then plays four notes on the PicoGUS's MIDI port with the SCSI card awake. The setup leaves a Plug and Play Sound Blaster's own MIDI port off if the PicoGUS has 330h.
 
 It switches each of 17 bus lines on and off (all but reset) and looks at all of them, which finds a solder bridge on a new header. It cannot see a pin with no contact: the drive part does that. Then it looks for drives at IDs 0 to 6, prints their name and size and reads the first 64 KB twice. Nothing is written to a drive.
 

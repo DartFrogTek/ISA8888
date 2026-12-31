@@ -41,7 +41,7 @@ it8dos test sha=839D351F1C97
 - `it8dos cards` and `it8dos test` also switch on ISA Plug and Play cards (since 2026-12-26, simulation only) and list what each got. `setup vga` opens port 102h for a VGA card in place of the Plug and Play port.
 - Two ISA8888s in one PC (since 2026-12-27, simulation only): `-c 2` in front of any command means the second one, for example `it8dos -c 2 setup`. They are counted in the order of their PCI places; `it8dos path` and `it8dos -c 2 path` show which is which, and write nothing. The second one's ports are 9000h-9FFFh, unless `-a` gives another block. Both can be on one bridge or on two. `IT8ALIAS` is for the first one.
 - `setup disks` (since 2026-12-30, used on the M93p the same day) opens the SCSI card's wake-up port and also the PicoGUS's and the IDE ports, for `hd8888` and `id8888` in one boot. Ports 280h-2FFh stay closed for it.
-- `setup scsi` is for an ISA8888 with a [SCSI card](#a-disk-on-a-scsi-card-as-a-drive-letter-hd8888): it opens that card's wake-up port in place of the PicoGUS's control port.
+- `setup scsi` is for an ISA8888 with a [SCSI card](#a-disk-on-a-scsi-card-as-a-drive-letter-hd8888): it opens that card's wake-up port in place of the PicoGUS's control port, and since 2026-12-30 port 280h for the card alone, so a PicoMEM, a PicoGFX or a VGA is not found.
 - The setup also opens the PicoGUS's control port (since 2026-12-26, passed on the M93p the same day), so the list shows its firmware and mode. The mode is changed in Windows ([how to](../../../../docs/isa8888/testbed.md#picogus-gus-or-sound-blaster)).
 - `it8dos cards ortec=d000` (or `c000`, also with `test`) is for an [Ortec card](../../../../docs/isa8888/testbed.md#an-ortec-card), which cannot be found by itself (since 2026-12-29, simulation only): its ports 292h-2A2h are kept from Plug and Play cards, and it stops if another card is in its way.
 - DOS has no card memory (A0000h-FFFFFh) through the card yet.
@@ -66,7 +66,7 @@ regress
 
 or `regress sha=839D351F1C97` with the start of the disk's SHA-256, if you know it. It takes about six minutes and needs no key, and up to eight more if the disk is full.
 
-With a UMAX UDS-IS11 SCSI card and a Sound Blaster next to the floppy controller and the network card, and no PicoGUS, type this in its place, as the first thing after the power was off (since 2026-12-29):
+With a UMAX UDS-IS11 SCSI card next to the others, type this in its place, as the first thing after the power was off. A GUS can stay in since 2026-12-30 (simulation only so far): then the sound steps are for the GUS, and MIDI is tested with the SCSI card at 280h. Without a GUS they are for the Sound Blaster:
 
 ```bat
 regress scsi
@@ -84,7 +84,7 @@ regress scsi
 | GUS and floppy in one program | `gusflop` (real mode) and `gusflop4` (DOS4GW) with `fd8888` next to `gus8888`: the files on A: are read in silence and again while the GUS gets about 20 uploads a second from an interrupt handler. Both times the same bytes, and every upload finished (since 2026-12-27, simulation only) |
 | GUS, floppy and SCSI disk in one program | `gusflop E:` and `gusflop4 E:`: as before, and 1 MB read from the SCSI disk and a 256 KB file written to it meanwhile (since 2026-12-27, simulation only) |
 | GUS, floppy and network in one program | `gusflop net` with all three drivers: the same, and about ten pings a second meanwhile (since 2026-12-27, simulation only) |
-| Sound Blaster for DOS programs | when no GUS answers, in place of all GUS steps: `sbtest`, `sbtest4` and `sbtest2`. With `regress scsi` a Sound Blaster 16 also plays over DMA 5 (since 2026-12-29) |
+| Sound Blaster for DOS programs | when no GUS answers, in place of all GUS steps: `sbtest`, `sbtest4` and `sbtest2`. With `regress scsi` and no GUS a Sound Blaster 16 also plays over DMA 5 (since 2026-12-29) |
 | Sound Blaster next to the others in one program | `sbtest4 flop D:` and `sbtest flop net D:` with every driver loaded: the floppy is read with the sound paused, the SCSI disk is written and read while the sound goes on, and pings meanwhile (passed on the M93p on 2026-12-29) |
 | Doom, Duke Nukem 3D, Rise of the Triad | the first level with music and effects for about 45 to 55 seconds each: `gus8888` types the keys, runs forward and fires, and then quits the game. Rise of the Triad waits at its menu for up to 26 seconds first |
 
@@ -125,7 +125,7 @@ regress all
 - A part that froze the PC counts as failed. Switch the PC off at the wall for 30 seconds and start it from the stick: the run goes on with the next part.
 - The first time it copies DOS, the drivers and the games of the stick to the IDE and the SCSI disk, which takes a few minutes. Games that are there already stay as they are. A SCSI disk also gets the code to start from (`hd8888 /sys`); its files stay.
 - While it runs, the stick's `AUTOEXEC.BAT` has a line more at its end. It is taken out when the run is over.
-- The PicoGUS changes its mode for some parts and gets its old one back at the end. While the SCSI disk is used it is not a GUS, because both have port 340h.
+- The PicoGUS changes its mode for some parts and gets its old one back at the end. Next to a GUS the SCSI card is at 320h here, so there is no MIDI in those parts; `regress scsi` tests both together.
 - It uses `it8dos setup disks`, which opens the ports of the SCSI card, the IDE port and the PicoGUS in one boot. Ports 280h-2FFh are closed then, so a PicoGFX and a PicoMEM are not found.
 - What only you can hear or see is not in the report: whether it sounds right.
 
@@ -269,7 +269,7 @@ The two drivers take turns on the card. The rules are those of the floppy next t
 - One access of 20 ms or more stops both drivers.
 - A Sound Blaster is different: its DMA stays armed while it plays, so it is [paused for the floppy](#a-sound-blaster-in-dos-games).
 
-`gus8888 /s` and `fd8888 /s` show how often one waited for the other. They find each other through a block of 80 bytes in DOS memory called `IT8SHARE`, which stays until the PC restarts (`it8share.h`).
+`gus8888 /s` and `fd8888 /s` show how often one waited for the other. They find each other through a block of 96 bytes in DOS memory called `IT8SHARE`, which stays until the PC restarts (`it8share.h`).
 
 What was checked, in a simulated PC (QEMU with FreeDOS, JEMMEX and HDPMI32i; its own GUS and floppy controller were the cards, with the time a real track takes): a real-mode and a DOS4GW program read 193 KB from the disk while the GUS got about 200 uploads. Every byte was right, on the disk and in the GUS. In the list of all port accesses no upload ran during a track, none fell into a floppy command, and none came less than 20 us after the one before during a track. A slow access of one driver stopped the other.
 
@@ -408,7 +408,7 @@ hd8888
 dir d:
 ```
 
-`it8dos` runs once after the PC was switched on, before `gusload` or JEMMEX, and before any other setup: the wake-up port of the SCSI card takes the place of the PicoGUS's control port for the whole boot. The card's ports (340h) are also the GUS's, so a GUS or a PicoGUS in GUS mode cannot be next to it. With a second ISA8888 for the SCSI card, `it8dos -c 2 setup scsi` sets that one up.
+`it8dos` runs once after the PC was switched on, before `gusload` or JEMMEX, and before any other setup: the wake-up port of the SCSI card takes the place of the PicoGUS's control port for the whole boot. Since 2026-12-30 a GUS can be next to it (simulation only so far): `hd8888` puts the card at 280h, a port that no other card here has. If 280h is closed, as after `setup disks`, it takes 340h, or 320h next to a GUS. At 320h the card answers at the MIDI port 330h too, so `gus8888` leaves MIDI out in that boot; load `hd8888` first then. `/port:280`, `/port:340` and `/port:320` choose one, and the line at loading says where the card is. With a second ISA8888 for the SCSI card, `it8dos -c 2 setup scsi` sets that one up.
 
 | Command | What it does |
 |---|---|
@@ -468,7 +468,7 @@ To have it without typing, put the line `ideboot` at the end of the stick's `AUT
 
 [`regress ide`](#started-from-the-ide-disk-regress-ide) tests all of this in one go.
 
-**From a SCSI disk** (since 2026-12-30, simulation only): `scsiboot` does the same with the disk on a SCSI card, and `hd8888 /boot` is its last step. First of all after a power-off, and not with a PicoGUS in GUS mode. If the disk was formatted before 2026-12-29 it has no code to start from yet: `hd8888 /sys` puts it there, which `scsiboot` does each time. Files and the partition stay as they are.
+**From a SCSI disk** (since 2026-12-30, simulation only): `scsiboot` does the same with the disk on a SCSI card, and `hd8888 /boot` is its last step. First of all after a power-off. If the disk was formatted before 2026-12-29 it has no code to start from yet: `hd8888 /sys` puts it there, which `scsiboot` does each time. Files and the partition stay as they are.
 
 **The IT8888's own EEPROM does not replace the stick.** It holds up to 51 of the chip's register values, which the chip loads at power-on. It cannot hold a program, the IT8888 has no register for a boot ROM, and neither the bridges above it nor the Sound Blaster's IDE part get set up by it. With the port windows already in the EEPROM, the setup's test for "ran in this boot" would also have to change first.
 

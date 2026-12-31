@@ -113,6 +113,21 @@ int isa8888_cfg_mem_host_valid(uint32_t host)
   return host != 0 && (host & 0x00FFFFFFul) == 0;
 }
 
+int isa8888_cfg_mem_low_valid(uint32_t first, uint32_t last)
+{
+  return first >= ISA8888_MEM_LOW_FIRST && last <= ISA8888_MEM_LOW_LAST && first < last &&
+         (first & (ISA8888_MEM_LOW_STEP - 1ul)) == 0 && ((last + 1ul) & (ISA8888_MEM_LOW_STEP - 1ul)) == 0;
+}
+
+uint32_t isa8888_cfg_mem_low_decode(uint32_t first, uint32_t last, uint8_t speed)
+{
+  uint8_t n;
+  if (!isa8888_cfg_mem_low_valid(first, last))
+    return 0;
+  for (n = 14; ((first ^ last) >> n) != 0; ++n) {}
+  return isa8888_cfg_mem_decode((first >> n) << n, n, speed);
+}
+
 int isa8888_cfg_memwin_valid(uint32_t base, uint32_t limit)
 {
   return base != 0 && (base & 0xFFFFFul) == 0 && (limit & 0xFFFFFul) == 0xFFFFFul && base <= limit;

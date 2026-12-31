@@ -5,7 +5,7 @@ rem   regress [sha=839D351F1C97]     the start of the disk's SHA-256, if known
 rem   regress nonet                  no network cable, or no DHCP on the network
 rem   regress scsi                   with a SCSI card (UMAX UDS-IS11) next to the others.
 rem                                  First of all after the power was off for 30 seconds.
-rem                                  Its ports are the GUS's, so the sound card is a Sound Blaster
+rem                                  Its port is 280h then, so a GUS and its MIDI port can be there too
 rem   regress ide                    starts the PC from the disk on a Sound Blaster's IDE port and
 rem                                  tests everything from there (regide.bat, REGIDE.TXT)
 rem   regress all                    looks which cards are there and runs everything that fits them,
@@ -37,6 +37,7 @@ if exist fd2.txt del fd2.txt
 if exist ne.txt del ne.txt
 if exist ne2.txt del ne2.txt
 if exist hd.txt del hd.txt
+if exist regcards.bat del regcards.bat
 set HD=
 if exist regress.txt ren regress.txt regress.old
 echo ISA8888 regression on DOS > regress.txt
@@ -50,7 +51,7 @@ it8dos setup scsi
 if errorlevel 1 goto noscsi
 :cards
 echo .... cards: started >> regress.txt
-it8dos test sum=regress.txt %1 %2
+it8dos test sum=regress.txt list=regcards.bat %1 %2
 if errorlevel 6 goto dead
 rem 5 = a test failed: the other cards are tested all the same.  4 = JEMMEX or EMM386
 if errorlevel 5 goto cardbad
@@ -137,8 +138,17 @@ set BAD=1
 echo .... GUS for DOS programs: started >> regress.txt
 set X2=
 if exist hdpmi16i.exe set X2=/16
-if "%SC%"=="" call gusload %X2% /joy
-if not "%SC%"=="" call gusload %X2% /dma16
+rem with a SCSI card and no GUS: a Sound Blaster 16 also over DMA 5
+set KIND=/joy
+if "%SC%"=="" goto kind
+set GUS=1
+if exist regcards.bat call regcards
+if "%GUS%"=="" set KIND=/dma16
+if not "%GUS%"=="" set KIND=
+for %%v in (FDC NE2K GUS PGUS SB SBPNP) do set %%v=
+:kind
+call gusload %X2% %KIND%
+set KIND=
 gus8888 /s >nul
 if errorlevel 1 goto nogus
 gus8888 /set >nul

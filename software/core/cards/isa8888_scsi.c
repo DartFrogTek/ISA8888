@@ -142,7 +142,7 @@ int isa8888_scsi_wake(const isa8888_backend *be, uint16_t wake, uint16_t p379, u
   static const uint16_t base[8] = { 0x220, 0x240, 0x280, 0x2A0, 0x2C0, 0x300, 0x320, 0x340 };
   int i;
   for (i = 0; i < 8 && base[i] != isa_port; ++i) { }
-  if (i == 8 || (i > 1 && i < 5)) return 1;
+  if (i == 8 || i == 3 || i == 4) return 1;
   if (nc_config(be, wake, p379, 0, port) != 0) return -1;
   return nc_config(be, wake, p379, (uint8_t)(0x80 | i), port);
 }
