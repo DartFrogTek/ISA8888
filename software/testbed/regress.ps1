@@ -18,6 +18,8 @@
 #   .\regress.ps1 -Card sb,ide,modem            # these tests, in this order (2026-12-30)
 #   ... -Slot it8893                           # which ISA8888, when there are several
 #   ... -Accept                                # save this run's values as known-good
+#   ... -Tla                                   # a TLA714 captures the bus during the run (2026-12-31)
+#   .\regress.ps1 -TlaCollect                   # after a freeze and reboot: get that capture.  Touches no card
 #
 # Without -Card it tests the cards that answer.  A card that answered at the last
 # -Accept and does not now is a failure.  -Card fdc,ne2k: these, and each has to answer.
@@ -55,6 +57,11 @@
 #
 # After a step that failed on the hardware, no later card step runs.
 #
+# -Tla: starts a capture before the first card step, with the trigger that is set on the
+# TLA, and puts tla-isa.csv and tla-pci.csv into the run's folder at the end.  It replaces
+# the capture that is in the TLA.  Without an answer from the TLA the run goes on without
+# it, and nothing about the TLA changes a result.  tla\README.md.
+#
 # Known-good values: regress\known-good\<computer>.json, and floppy images next
 # to it.  Logs: regress\runs\<time>-<cards>\.  Neither is in git.
 #
@@ -77,6 +84,10 @@ param(
     [string[]]$Optional = @(),        # of -Card: may be missing
     [int[]]$Refuse = @(),             # ports of another card: the SCSI test must refuse them and write nothing
     [switch]$Accept,                  # save this run's values as known-good (only if nothing failed)
+    [switch]$Tla,                     # capture the run with the TLA714 (tla\README.md)
+    [int]$TlaSamples = 65536,         # -Tla, -TlaCollect: how many samples of LA 2 (PCI), 0 = all (about 10 minutes for 1M)
+    [switch]$TlaCollect,              # only: put what the TLA holds into the newest -Tla run's folder
+    [string]$TlaFolder = '',          # -TlaCollect: another run's folder, by name or path
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -90,16 +101,31 @@ $goodFile = Join-Path $goodDir "$([Environment]::MachineName).json"
 
 function Quit([string]$why) { Write-Host $why; Write-Host 'NOT RUN'; exit 2 }
 
+# ---- the logic analyzer, alone ----
+if ($Tla -or $TlaCollect) { . (Join-Path $here 'tla\tla_run.ps1'); $tlaRun.Samples = $TlaSamples }
+if ($TlaCollect) {
+    $to = Find-TlaFolder (Join-Path $here 'regress\runs') $TlaFolder
+    if (-not $to) { Quit "No run folder$(if ($TlaFolder) { " $TlaFolder" }) in regress\runs." }
+    function Log([string]$s) { Write-Host $s; if (-not $DryRun) { Add-Content -LiteralPath (Join-Path $to 'run.log') -Value $s -Encoding UTF8 } }
+    if ($DryRun) { Write-Host "Would stop the TLA if it still waits, and save tla-isa.csv and tla-pci.csv in $to"; Write-Host '(dry run: nothing was run)'; exit 0 }
+    Log "=== TLA collected $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') into $to ==="
+    Stop-TlaRun 'when it was collected'
+    if (-not $tlaRun.Ready) { Write-Host 'NOT RUN'; exit 2 }
+    if ((Save-TlaRun $to) -ne 2) { exit 1 }
+    exit 0
+}
+
 # "-Card fdc,gus" from powershell -File comes as one string
 $Card = @($Card | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ -and $_ -ne 'all' })
 $Optional = @($Optional | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
 $tested = 'fdc', 'gus', 'fdc+gus', 'ne2k', 'sb', 'ide', 'scsi', 'midi', 'modem', 'io', 'video', 'picomem', 'picogfx'
 $answer = 'fdc', 'gus', 'ne2k', 'sb', 'video', 'picomem', 'picogfx'       # the setup says whether these are there
 if ($Set) {
-    if ($Card.Count -or $Scsi -or $ScsiPort -or $WriteTest -or $Setup) { Quit '-Set takes its cards and tests from its file. Next to it: -Disk, -NoImage, -Slot, -Accept, -DryRun.' }
+    if ($Card.Count -or $Scsi -or $ScsiPort -or $WriteTest -or $Setup) { Quit '-Set takes its cards and tests from its file. Next to it: -Disk, -NoImage, -Slot, -Accept, -Tla, -TlaSamples, -DryRun.' }
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here 'card_sets.ps1'), $Set, '-Run')
     if ($PSBoundParameters.ContainsKey('Disk')) { $a += '-Disk', $Disk }
     if ($Slot) { $a += '-Slot', $Slot }
+    if ($Tla) { $a += '-Tla', '-TlaSamples', "$TlaSamples" }
     foreach ($x in 'NoImage', 'Accept', 'DryRun') { if ($PSBoundParameters.ContainsKey($x)) { $a += "-$x" } }
     & $psExe @a
     exit $LASTEXITCODE
@@ -272,6 +298,8 @@ if (-not $DryRun -and -not $script:stopped) {
     if ($s0.Exit -ne 0) { Fail-Card 'driver state' $s0 'the driver is not free or not clean' }
     elseif (-not $s0.Parsed) { $script:stopped = $true; Result 'driver state' 'FAIL' 'cannot read the counters from it8888ctl state' }
 }
+
+if ($Tla -and -not $script:stopped) { Start-TlaRun $runDir -DryRun:$DryRun }
 
 # ---- 2. the path to the IT8888, before the card setup ----
 if (-not $script:stopped) {
@@ -605,6 +633,9 @@ foreach ($t in $order) {
     }
 }
 
+if ($Tla -and $DryRun) { Log '> tla.ps1 status, stop if no trigger came, then pull slot 1 and slot 3 into the run''s folder' }
+elseif ($Tla -and $tlaRun.Armed) { Stop-TlaRun }
+
 # ---- 5. driver counters since the start ----
 $s1 = Get-State 'after'
 if ($DryRun) { Write-Host '(dry run: nothing was run)'; exit 0 }
@@ -632,6 +663,7 @@ if ($Accept -and $script:pending.Count) {
         Log "Known-good values saved: $goodFile"
     }
 }
+if ($Tla -and $tlaRun.Ready) { $null = Save-TlaRun $runDir }
 Log "logs: $runDir"
 if ($failed) { Log "RESULT: FAIL ($failed)"; exit 1 }
 Log "RESULT: PASS$(if ($new -and -not $Accept) { " ($new without a known-good value yet: -Accept saves them)" })"

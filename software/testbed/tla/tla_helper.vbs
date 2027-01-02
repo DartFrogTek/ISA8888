@@ -15,7 +15,7 @@
 
 Option Explicit
 
-Const HELPER_VERSION = "1"
+Const HELPER_VERSION = "2"
 Const CHUNK_CHARS = 65536
 
 Dim server, fso, shell, tla, lastSeen
@@ -133,6 +133,8 @@ Function RunCommand(parts, text)
         End If
     Case "pull"
         RunCommand = Pull(sys, parts, text)
+    Case "load"
+        RunCommand = LoadSaved(sys, parts, text)
     Case Else
         text = "unknown command " & parts(1)
     End Select
@@ -218,6 +220,29 @@ Function FindLA(sys, slot, la)
     groups = la.GetGroupNames
     FindLA = (Err.Number = 0)
     Err.Clear
+End Function
+
+' load | name: the saved system triggers\<name>.tla next to this file.  It has the
+' names, the groups and the trigger.  Only from that folder, and only reading.
+Function LoadSaved(sys, parts, text)
+    Dim path, i, c, status
+    LoadSaved = False
+    If UBound(parts) < 2 Then text = "no name": Exit Function
+    If Len(parts(2)) = 0 Or Len(parts(2)) > 40 Then text = "bad name": Exit Function
+    For i = 1 To Len(parts(2))
+        c = Mid(parts(2), i, 1)
+        If InStr("abcdefghijklmnopqrstuvwxyz0123456789-", c) = 0 Then text = "bad name": Exit Function
+    Next
+    path = fso.BuildPath(fso.GetParentFolderName(WScript.ScriptFullName), "triggers\" & parts(2) & ".tla")
+    If Not fso.FileExists(path) Then text = "no file " & path: Exit Function
+    On Error Resume Next
+    status = sys.GetRunStatus
+    If Err.Number <> 0 Then text = Failed("GetRunStatus"): Exit Function
+    If status = 0 Then text = "a capture is running": Exit Function
+    sys.LoadSystem CStr(path)
+    If Err.Number <> 0 Then text = Failed("LoadSystem"): Exit Function
+    text = "loaded " & path
+    LoadSaved = True
 End Function
 
 ' pull | slot (0 = first logic analyzer) | first sample | number of samples (0 = all)

@@ -25,6 +25,7 @@ Leave the helper window open. Later commands need only step 3. Ctrl+C in that wi
 | `start`, `stop`, `status` | control a capture. `start` replaces the last one |
 | `pull` | get the last capture: `-Slot`, `-First`, `-Samples` (0 = all), `-Out` |
 | `test` | `info`, `start`, `stop` and `pull` in one go |
+| `load <name>` | load the saved system `triggers\<name>.tla` next to the helper: names, groups and trigger. Replaces the capture. Needs helper version 2 (2027-01-01); works on the TLA714 |
 
 With two modules fitted, `pull` and `test` read the first one. `info` shows the slot numbers; pick the other with `-Slot`.
 
@@ -35,6 +36,34 @@ Good to know, from the first run:
 - The columns have no names. The TLA returns module and group names in a form VBScript can't read, so `info` shows an error there. It does no harm.
 
 If the TLA has another address, add `-Tla <address>`, also for `firewall`.
+
+## With a regression run
+
+`regress.ps1 -Tla` (2026-12-31) starts a capture before the first card step and saves it in the run's folder. `regress.ps1 -TlaCollect` gets it after a freeze and a reboot. The steps are in `tla_run.ps1`; usage is in [testbed.md](../../../docs/isa8888/testbed.md#with-the-logic-analyzer).
+
+1. TLA: load the saved system `standard` (names and triggers), set the trigger, then start `tla_helper`.
+2. Dev PC: `.\regress.ps1 -Card gus -Tla`
+
+- Run no other `tla.ps1` during it: only one can use port 8714.
+- The trigger is taken to be in the middle of the capture, where the TLA puts it by default. If you moved it, use `-TlaSamples 0`.
+- After Ctrl+C the TLA still waits. `-TlaCollect` stops it and saves what it has, into the newest run with `-Tla`, or into `-TlaFolder <name>`.
+- Leave the TLA on and don't press Run on it after a freeze: a new capture replaces the old one.
+
+### A trigger for a freeze
+
+**Untested idea.** Script commands can't make a trigger, so this is set by hand, on LA 1 (ISA); saved once, `load` may bring it back. It looks for a cycle that starts and never ends. The [TLA7N4 datasheet](https://www.tek.com/en/datasheet/tla7n4-logic-analyzer-module) lists what it needs: several states, two counter/timers and timer values as events. Check in the trigger window that the older TLA7M4 offers the same.
+
+| State | If | Then |
+| --- | --- | --- |
+| 1 | MEMR#, MEMW#, IOR# or IOW# is low | reset and start the timer, go to state 2 |
+| 2 | all four are high | go to state 1 |
+| 2 | otherwise, and the timer is over 100 us | trigger all modules |
+
+The longest normal strobe measured so far is about 3.4 us (IOW# during GUS DMA), so 100 us leaves room for a slow card. It catches only a freeze with a stuck ISA cycle. A freeze on the PCI side with ISA quiet does not fire it.
+
+## Check a capture
+
+`.\tla_check.ps1 <folder>` reads `tla-isa.csv` and `tla-pci.csv` from a run's folder and says what is wrong on the bus. It needs no card and no TLA. `card_capture.ps1` uses it for [one card at a time](../../../docs/isa8888/card-captures.md).
 
 ## If it does not connect
 

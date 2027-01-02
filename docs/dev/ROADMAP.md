@@ -23,7 +23,7 @@ Plug and play comes before native DOS on purpose. It goes in core, so DOS gets i
 8. [Full autoconfiguration without a reboot](#full-autoconfiguration-without-a-reboot): needs the runtime mask, and is safer with recovery.
 9. [Core modules: one module per function](#core-modules-one-module-per-function): autoconfiguration and new card types plug into these. New functions come one at a time.
 10. [ISA Plug and Play cards](#isa-plug-and-play-cards): probably the most common cards users will try.
-11. [Card control app: taskbar icon and volume control](#card-control-app-taskbar-icon-and-volume-control): shows and sets what the items above provide.
+11. [Card control app: taskbar icon and volume control](#card-control-app-taskbar-icon-and-volume-control): shows and sets what the items above provide. Also here: [ISA I/O recovery time](#isa-io-recovery-time-a-setting-for-each-card-setup), for sound cards that are picky about timing.
 12. [Reference board: everything connected, everything optional](#reference-board-everything-connected-everything-optional): added 2026-12-28. The next board revision, before any production run.
 13. [Release for end users](#release-for-end-users): once setup needs no scripts. Start the driver signing paperwork earlier.
 
@@ -115,21 +115,23 @@ Added 2026-12-22.
 
 **Status, 2026-12-22:** the first test passed on the TLA, `software/testbed/tla` ([README](../../software/testbed/tla/README.md)). The dev PC started a capture and read 1000 samples back from LA 1. The probe cards are not here yet, so no bus signal has been captured.
 
-**The TLA714:** Windows 2000 Pro, TLA software 4.4.075, on the dev PC's network. Modules: TLA7M4 and TLA7N4, the 7M4 being the older of the two. The [TLA7N4](https://www.tek.com/en/datasheet/tla7n4-logic-analyzer-module) has 136 channels. Before the first test, LA 1 (slots 1-2) held 32,768 samples and LA 2 (slots 3-4) held 524,306, with the settings the TLA had then. Which of the two is the 7N4 is not recorded yet.
+**The TLA714:** Windows 2000 Pro, TLA software 4.4.075, on the dev PC's network. Modules: TLA7M4 and TLA7N4, the 7M4 being the older of the two. The [TLA7N4](https://www.tek.com/en/datasheet/tla7n4-logic-analyzer-module) has 136 channels. Before the first test, LA 1 (slots 1-2) held 32,768 samples and LA 2 (slots 3-4) held 524,306, with the settings the TLA had then. LA 1 is the TLA7M4 and LA 2 the TLA7N4.
+
+**Status, 2026-12-31:** the probe cards are in use, ISA on LA 1 and PCI on LA 2. The standard setup, with named signals, is saved on the TLA as the system `standard`. One capture holds both buses on one time base: a memory read and GUS DMA were followed from PCI to ISA. `regress.ps1 -Tla` passed its first run with a PicoGUS and saved both buses at its first DMA byte.
 
 **Steps:**
 
-1. Done 2026-12-22: the dev PC starts a capture and gets the data back. LA 1 filled its memory by itself, so `stop` during a capture is not tested yet.
-2. Save one TLA setup each for PCI and ISA, with named signals, once the probe cards are here. Decided 2026-12-22: the TLA7N4 takes PCI and the TLA7M4 takes ISA. Find out if both can run in the same capture, on one time base.
-3. Triggers for our failures, such as a bus that stops in the middle of a cycle. The TLA keeps the cycles from before the trigger.
-4. `regress.ps1` gets an option to arm the TLA before a run and put the capture in the run's folder.
+1. Done 2026-12-22: the dev PC starts a capture and gets the data back. `stop` during a capture works too (2026-12-31).
+2. Done 2026-12-31, both in one capture. Save one TLA setup each for PCI and ISA, with named signals, once the probe cards are here. Decided 2026-12-22: the TLA7N4 takes PCI and the TLA7M4 takes ISA. Find out if both can run in the same capture, on one time base.
+3. Triggers for our failures, such as a bus that stops in the middle of a cycle. The TLA keeps the cycles from before the trigger. An [untested idea](../../software/testbed/tla/README.md#a-trigger-for-a-freeze) is written down: an ISA strobe that stays low for over 100 us.
+4. Done 2026-12-31, passed with a PicoGUS: [`regress.ps1 -Tla`](../isa8888/testbed.md#with-the-logic-analyzer) arms the TLA before a run and puts the capture in the run's folder. `-TlaCollect` gets it after a freeze; it works, but has not been needed after one yet.
 
-**It has to survive a freeze.** The TLA must trigger and keep the capture with no command from the PC under test. If that PC is also the one controlling the TLA, it collects the capture after its reboot.
+**It has to survive a freeze.** The TLA must trigger and keep the capture with no command from the PC under test. If that PC is also the one controlling the TLA, it collects the capture after its reboot. With an ordinary trigger that works only if the trigger fires on the freeze: while it waits, the TLA overwrites its oldest samples.
 
 **To find out first:**
 
 - How to line up the two logs in time. A marker cycle on the bus would do it, but it must follow the wedge rules.
-- The memory depth of the fitted modules, and how long a full export takes. At one sample per 33 MHz PCI clock, 32K samples is about 1 ms and 512K about 16 ms.
+- Measured 2026-12-31: a pull runs at about 1,700 samples a second, so 32K takes 20 s and 1M about 10 minutes. At one sample per 33 MHz PCI clock, 32K samples is about 1 ms and 512K about 16 ms.
 
 **Network safety:** the TLA runs an old Windows. Keep it on a direct cable or a local network with no internet access, and let the helper accept only the dev PC.
 
@@ -360,6 +362,31 @@ Heard again on 2026-12-26 with `dev_sb.ps1 -CardOpl` (Doom, music and effects bo
 - it8888ctl `sb-step-test 2 mixdump=1 [mixset=RR:VV,...]` reads or sets the mixer with the card idle.
 - dev_sb.ps1 `-MixerFm`/`-MixerVoice`.
 - tools\audiocap (record and levels.ps1) to measure with line-in.
+
+### ISA I/O recovery time: a setting for each card setup
+
+Added 2027-01-01, after a question on VOGONS.
+
+**Why:** some cards need a pause between one port access and the next. The poster's experience: an InterWave gets playback hiccups with too little or too much of it, OPL3 cards are affected to a different degree, and an Ad Lib Gold is picky about timing too. None of this is measured here yet. Doom's music on a CT2230, which has a real OPL3, passed at today's 420 ns (2026-12-26).
+
+**What the IT8888 has** (data sheet 6.9 and config 51h), at the normal 8.33 MHz bus clock. The clock itself is always a quarter of the PCI clock.
+
+| Config 50h bits | 00 | 01 | 10 | 11 |
+| --- | --- | --- | --- | --- |
+| 9-8, 8-bit I/O | 3.5 BCLK, 420 ns | 5.5, 660 ns | 7.5, 900 ns | 11.5, 1380 ns |
+| 11-10, 16-bit I/O | 3.5 BCLK, 420 ns | 4.5, 540 ns | 5.5, 660 ns | 7.5, 900 ns |
+
+**Today:** the default setup writes 50h = 01FFF023h, so both are 00, the shortest, which is also the chip's default. Nothing offers another value.
+
+**Limit:** the setting works between two PCI accesses. When the chip splits one wide access into several ISA cycles, the gaps inside it stay at 1.5 BCLK (180 ns). A card that needs more must not get wide accesses.
+
+**To do:**
+
+- A value for 8-bit and one for 16-bit I/O in the card setup, with today's values as the default. Write it with the rest of 50h in the default setup, before any card is used, and change only bits 11-8.
+- Show the values in `it8888ctl` and the control panel in ns.
+- Measure the gap between two port writes with the TLA714 at each setting, and check that the bits do what the data sheet says.
+- Run `regress.ps1` at the longest setting: longer gaps slow down cards that move data through ports.
+- Compare the settings on the CT2230's real OPL3, also in games with badly timed OPL code, and on an InterWave or Ad Lib Gold if one turns up.
 
 ## Reference board: everything connected, everything optional
 

@@ -61,7 +61,23 @@ Every run also checks the driver version and state, the bridges above the IT8888
 
 A result with no known-good value yet shows as NEW. Check it, then run again with `-Accept`. After a step that fails on the hardware, no later card step runs. Known-good values and logs are in `software/testbed/regress/`. The bridge path has one known-good value per adapter (IT8893 or ASM1083), so changing adapters is not a failure.
 
+### With the logic analyzer
+
+`-Tla` (2026-12-31, first run passed with a PicoGUS: both captures show the first DMA bytes) captures the bus on the TLA714 during the run and puts it next to the log. It is off by default, and nothing about the TLA changes a result: without an answer from it within 60 s, the run goes on without it.
+
+```powershell
+.\regress.ps1 -Card gus -Tla              # the run, with a capture
+.\regress.ps1 -Card gus -Tla -DryRun      # print the steps, touch nothing
+.\regress.ps1 -TlaCollect                 # after a freeze and a reboot: get the capture. Touches no card
+```
+
+Set the trigger on the TLA first, by hand, and leave `tla_helper` running there. The capture replaces the one in the TLA. At the end the run's folder has `tla-isa.csv` (all of LA 1) and `tla-pci.csv` (65,536 samples of LA 2, about 40 s; `-TlaSamples 0` gets all, about 10 minutes for 1M). If no trigger came, the TLA is stopped after the last card step and the last samples are saved.
+
+**What it can't do:** an ordinary trigger, such as MEMR# low, fires at the first such cycle, which may be in the card setup. If it never fires, the TLA overwrites the oldest samples while it waits. So after a freeze the last cycles are there only if the trigger fires on the freeze itself: see [a trigger for a freeze](../../software/testbed/tla/README.md#a-trigger-for-a-freeze).
+
 The `gus` run leaves ASPM off on the root port, as `dev_gus_doom.ps1` does. A reboot or `it8888ctl aspm restore` puts it back.
+
+One card alone, with a trigger and a check for each bus operation: [card-captures.md](card-captures.md).
 
 ## Card sets: which cards go together
 
@@ -170,7 +186,7 @@ An 8-bit card has only the strobes SMEMR# and SMEMW# (B12, B11). The IT8888 data
 
 Two 8-bit cards read the same way before that (M93p, 2026-12-30, behind the ASM1083, seven cards in): a PicoMEM 2 answers at 2A0h and a SerdaVision at its VGA ports, but D0000-D5FFF and C0000-C7FFF both read FFh through the high window. Every other test passed in the same boot.
 
-**Reads and writes work below 1 MB (M93p, 2026-12-31):** with the PicoMEM 2 as the only card, in a logic analyzer's probe card directly in the ISA8888, `setup low` found its RAM at D4000h-D5FFFh, and 5Ah written to D4001h read back as 5Ah. SMEMR# was low for 544 ns, and the card had its byte on the data lines after 104 ns. The day before, on a backplane with six other cards, writes arrived (confirmed through its ports) but every read gave FFh. That did not come back: on 2026-12-31 D4001h read 5Ah on the backplane with other cards in too (which ones was not noted). A card that was not fully in its slot is the likely cause, not shown. The FFh of the two cards above can come from the high window, from this, or from both. `software\testbed\memory_check.ps1`, after the setup of the boot, tells a lost read from a lost write with a PicoMEM.
+**Reads and writes work below 1 MB (M93p, 2026-12-31):** with the PicoMEM 2 as the only card, in a logic analyzer's probe card directly in the ISA8888, `setup low` found its RAM at D4000h-D5FFFh, and 5Ah written to D4001h read back as 5Ah. SMEMR# was low for 544 ns, and the card had its byte on the data lines after 104 ns. The day before, on a backplane with six other cards, writes arrived (confirmed through its ports) but every read gave FFh. It comes and goes: on 2026-12-31 D4001h read 5Ah on the backplane with other cards in too, and later that day, after a power-off, again only FFh, with just a floppy controller, a PicoGUS and the PicoMEM in. In that run SMEMR# was low for 540 ns at the probe card, as in the good read, and the PicoMEM never drove the data lines. So NE2000, SerdaVision, SCSI and Sound Blaster are not the cause. An open SMEMR# (B12) between the backplane and the card is suspected, not measured yet. The FFh of the two cards above can come from the high window, from this, or from both. `software\testbed\memory_check.ps1`, after the setup of the boot, tells a lost read from a lost write with a PicoMEM.
 
 **Below 1 MB (needs driver 0.7.5):** `it8888ctl setup low`, as the first setup of a boot, opens card memory at its own address in place of the high window. It takes only a part of C0000h-DFFFFh that Windows lists as passed to the PCI bus and that no device uses, which on the M93p is D4000h-DFFFFh. The rest is the PC's RAM and copies of its BIOSes, so a card's memory at C0000h (a VGA BIOS) or D0000h-D3FFFh stays out of reach there. Only one ISA8888 at a time can have it. To see what it would do and write nothing: `it8888ctl mem-open low dry`.
 

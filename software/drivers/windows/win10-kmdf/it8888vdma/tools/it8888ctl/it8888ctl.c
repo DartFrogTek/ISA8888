@@ -13161,6 +13161,23 @@ static int irq_test_card(HANDLE h, const irq_card *c, unsigned n, int generic) {
     printf("  RESULT %s: Windows did not set the line up as level triggered, active low: disconnected\n", c->name);
     return 1;
   }
+  if (!generic) {
+    /* The card is quiet now.  A line that something else holds low calls the handler about 60000
+       times a second, and the test below would then pass by polling (M93p, 2027-01-02: a jumper
+       on an IRQ without a card).  Another device on a shared line is far below this. */
+    unsigned before;
+    if (irq_info(h, &f)) return 1;
+    before = f.NotOurs;
+    Sleep(50);
+    if (irq_info(h, &f)) return 1;
+    if (f.Quieted || f.NotOurs - before > 1000) {
+      (void)ioctl(h, IOCTL_IT8888_IRQ_DISARM, NULL, 0, NULL, 0, &r);
+      printf("  RESULT %s: the interrupt line is low all the time, with the card quiet: %u calls in 50 ms.\n"
+             "  An IRQ jumper on a line that no card drives? Only this card's may be on. Power off for 30 s to change it\n",
+             c->name, f.NotOurs - before);
+      return 1;
+    }
+  }
   if (generic) held = irq_wait_blocks(h, c->status);
   QueryPerformanceFrequency(&fq);
   for (i = 0; i < n; ++i) {

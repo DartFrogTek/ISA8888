@@ -12,6 +12,7 @@ Test programs, disk images, and card and program profiles, the same for every em
 | `cards/`, `programs/` | card and program profiles |
 | `testkit.ps1`, `sb_games.ps1` | profile loading and per-game sound setup, used by the runners |
 | `regress.ps1` | one regression run on the real card, compared with known-good results (`regress/`, not in git) |
+| `card_capture.ps1` | one card alone, with a logic analyzer capture and a check for each bus operation ([how to](../../docs/isa8888/card-captures.md)); its plan is `card_captures.psd1` |
 | `recover.ps1` | gets the ISA8888 and its cards back after sleep or a slow access, without a power-off; `-Test` finds out if that works |
 | `tla/` | TLA714 logic analyzer captures from the dev PC ([README](tla/README.md)) |
 | `cache/`, `byo/`, `out/` | downloads, your own files, built images (not in git) |

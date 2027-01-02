@@ -4,9 +4,10 @@
 #   .\tla.ps1 info         # TLA version, modules, groups, samples.  Changes nothing
 #   .\tla.ps1 test         # start a capture, stop it, get the data back
 #   .\tla.ps1 start | stop | status
+#   .\tla.ps1 load isa-ior                       # load triggers\isa-ior.tla on the TLA: names, groups and trigger
 #   .\tla.ps1 pull -Samples 0 -Out capture.csv    # 0 = every sample
 #
-# "start" and "test" replace the capture that is in the TLA now.  Save it on
+# "start", "test" and "load" replace the capture that is in the TLA now.  Save it on
 # the TLA first if you want to keep it.
 #
 # How it works: tla_helper.vbs runs on the TLA and asks this script for work
@@ -19,7 +20,8 @@
 
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('firewall', 'info', 'test', 'start', 'stop', 'status', 'pull')][string]$Command = 'info',
+    [ValidateSet('firewall', 'info', 'test', 'start', 'stop', 'status', 'pull', 'load')][string]$Command = 'info',
+    [Parameter(Position = 1)][string]$Name,    # load: a file in the folder triggers next to tla_helper.vbs, without .tla
     [string]$Tla = '192.168.1.118',
     [int]$Port = 8714,
     [int]$Slot = 0,           # pull, test: 0 = the first logic analyzer module
@@ -198,6 +200,7 @@ function Save-Capture {
 }
 
 $code = 0
+if ($Command -eq 'load' -and $Name -notmatch '^[a-z0-9-]{1,40}$') { Write-Host 'load <name>: small letters, digits and - only, without .tla, e.g. .\tla.ps1 load isa-ior'; exit 2 }
 try {
     try { $script:listener.Start() } catch { Fail 2 "Port $Port on $me is not free: $($_.Exception.Message)" }
     Wait-Helper
@@ -214,6 +217,7 @@ try {
             Write-Host $(if ($s -eq 0) { 'Running (0).' } else { "Not running ($s)." })
         }
         'pull'   { Save-Capture }
+        'load'   { Invoke-Tla "load|$Name" 120 | Out-Null; Write-Host "Loaded $Name." }
         'test'   {
             Write-Host (Invoke-Tla 'info')
             Invoke-Tla 'start' | Out-Null

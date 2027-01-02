@@ -22,6 +22,8 @@ param(
     [string]$Disk = '',
     [switch]$NoImage,
     [switch]$Accept,
+    [switch]$Tla,                     # as in regress.ps1: capture each run with the TLA714
+    [int]$TlaSamples = 65536,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -348,6 +350,7 @@ foreach ($b in $go) {
     if ($Disk) { $a += '-Disk', $Disk }
     if ($NoImage) { $a += '-NoImage' }
     if ($Accept) { $a += '-Accept' }
+    if ($Tla) { $a += '-Tla', '-TlaSamples', "$TlaSamples" }
     if ($DryRun) { $a += '-DryRun' }
     Write-Host "--- $($b.Id): regress.ps1 $($a -join ' ')"
     & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'regress.ps1') @a | ForEach-Object { Write-Host $_ }
